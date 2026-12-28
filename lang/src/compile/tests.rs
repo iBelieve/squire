@@ -1772,6 +1772,19 @@ fn world_prints(source: impl Into<Source>, steps: &[Step]) -> Vec<String> {
             },
         )
         .unwrap();
+    let clock = wakers.clone();
+    tickets
+        .func_wrap_concurrent(
+            "numbers",
+            move |_, (all, after): (Vec<wasmtime::component::Resource<Ticket>>, u32)| {
+                let wakers = clock.clone();
+                Box::pin(async move {
+                    tick(wakers, after).await;
+                    Ok((all.iter().map(|ticket| ticket.rep()).sum::<u32>(),))
+                })
+            },
+        )
+        .unwrap();
     let mut waiter = linker.instance(WAITER).unwrap();
     for (name, looks) in [("soon", SOON), ("next", 1)] {
         waiter
@@ -2643,6 +2656,8 @@ interface far {
     };
     let file = of("interface Shop {
     record Box { thing: Far.BigThing, size: U32 }
+    enum Shape { Dot, Image { thing: Far.BigThing, at: U32 } }
+    fn draw(shapes: List<Shape>, last: Option<Far.BigThing>)
     fn look(thing: Far.BigThing) -> U32
     fn sell(own thing: Far.BigThing, own box: Box) -> Result<Far.BigThing, Str>
 }
@@ -2659,6 +2674,19 @@ interface Plain {
     thing: big-thing,
     size: u32,
   }
+
+  variant shape {
+    dot,
+    image(shape-image),
+  }
+
+  /// The fields of `shape`'s `image`.
+  record shape-image {
+    thing: borrow<big-thing>,
+    at: u32,
+  }
+
+  draw: func(shapes: list<shape>, last: option<borrow<big-thing>>);
 
   look: func(thing: borrow<big-thing>) -> u32;
 
@@ -2698,7 +2726,10 @@ interface plain {
             "the file uses test:far/Far but never calls it",
         ),
         ("interface Shop {\n    fn f(thing: Far.Plain)\n}", "Plain"),
-        ("interface Shop {\n    fn f(box: List<Far.BigThing>)\n}", "own"),
+        (
+            "interface Shop {\n    record Box { thing: Far.BigThing }\n    fn f(all: List<Box>)\n    fn g(own box: Option<Box>)\n}",
+            "f: all lends the resources in a Shop.Box, and Shop.g gives them away in one",
+        ),
     ] {
         let err = of(code).err().unwrap_or_default();
         assert!(err.contains(error), "{code}: {err}");
@@ -2947,8 +2978,8 @@ fn a_package_file_is_checked() {
             "line 6: P.R is a resource of a contract only (interface P): nothing here serves it",
         ),
         (
-            "interface P {\n    resource R\n    record Pair { r: R, n: U32 }\n    fn g(p: Pair)\n}\n",
-            "line 5: P.g: p holds resources, which a call cannot lend inside another value: mark it own",
+            "interface P {\n    resource R\n    record Pair { r: R, n: U32 }\n    fn g(p: List<Pair>)\n    fn h() -> Pair\n}\n",
+            "line 5: P.g: p lends the resources in a P.Pair, and P.h gives them away in one",
         ),
         (
             "interface P {\n    resource R\n    record Pair { r: R, n: U32 }\n}\nprovide Q {\n    fn f(own p: P.Pair) -> U32 { p.n }\n}\n",
@@ -2977,10 +3008,6 @@ fn a_package_file_is_checked() {
         (
             "provide P {\n    class C { var x: Int }\n    fn take(own c: C) {}\n}\n",
             "line 4: P.take: c is a class, which is shared, not given: leave out own",
-        ),
-        (
-            "provide P {\n    resource R { x: Int }\n    fn R.new() -> R { R { x: 1 } }\n    fn close_all(rs: List<R>) {}\n}\n",
-            "line 5: P.close_all: rs holds resources, which a call cannot lend inside another value: mark it own",
         ),
         (
             "provide P {\n    class C { var x: Int }\n    fn make() -> C { C { x: 1 } }\n}\nprovide Q {\n    fn f(c: C) {}\n}\n",
@@ -3702,6 +3729,14 @@ enum RArg {
     /// What step `i` gave: a resource, moved or lent as the export's
     /// parameter says.
     Res(usize),
+    /// Those, in a list.
+    All(&'static [usize]),
+    /// Those, in a list of records with a name for each.
+    Named(&'static [usize]),
+    /// Those, in a list of tuples with a number for each.
+    Numbered(&'static [usize]),
+    /// That, in an option.
+    Some(usize),
 }
 
 /// A call of an export (by its WIT name), or of the host's own:
@@ -3884,6 +3919,26 @@ fn res_prints(source: &str, steps: &[RStep]) -> Vec<String> {
         Ok(())
     })
     .unwrap();
+    host.func_new("totals", |mut store, _, params, results| {
+        let Val::List(ps) = &params[0] else {
+            panic!("a list")
+        };
+        let mut shown = Vec::new();
+        for p in ps {
+            let Val::Record(fields) = p else {
+                panic!("a record")
+            };
+            let Val::String(name) = &fields[0].1 else {
+                panic!("a name")
+            };
+            let (rep, owned) = rep(&mut store, &fields[1].1);
+            assert!(!owned, "lent");
+            shown.push(format!("{name}: {}", store.data().tallies.totals[&rep]));
+        }
+        results[0] = Val::String(shown.join(", "));
+        Ok(())
+    })
+    .unwrap();
     host.func_new("flip", |_, _, params, results| {
         let Val::Tuple(t) = &params[0] else {
             panic!("a tuple")
@@ -3941,6 +3996,17 @@ fn res_prints(source: &str, steps: &[RStep]) -> Vec<String> {
                 RArg::U64(n) => Val::U64(n),
                 RArg::Str(s) => Val::String(s.into()),
                 RArg::Res(i) => results[i].clone(),
+                RArg::All(all) => Val::List(all.iter().map(|i| results[*i].clone()).collect()),
+                RArg::Named(all) => {
+                    let name = || ("name".into(), Val::String("p".into()));
+                    let record = |i: &usize| Val::Record(vec![name(), ("tally".into(), results[*i].clone())]);
+                    Val::List(all.iter().map(record).collect())
+                }
+                RArg::Numbered(all) => {
+                    let tuple = |i: &usize| Val::Tuple(vec![results[*i].clone(), Val::U32(7)]);
+                    Val::List(all.iter().map(tuple).collect())
+                }
+                RArg::Some(i) => Val::Option(Some(Box::new(results[i].clone()))),
             })
             .collect();
         let mut out = vec![Val::Bool(false); func.ty(&store).results().len()];
@@ -3993,6 +4059,16 @@ fn res_steps() -> Vec<RStep> {
         ("make-tally", vec![U32(1)]),
         ("peek-later", vec![Res(19)]),
         ("drop", vec![Res(19)]),
+        ("lend-all", vec![]),
+        ("new-tally", vec![U32(50)]),
+        ("new-tally", vec![U32(60)]),
+        ("peek-all", vec![All(&[23, 24, 23])]),
+        ("peek-pairs", vec![Named(&[23, 24])]),
+        ("[constructor]file", vec![Str("c.txt")]),
+        ("[constructor]file", vec![Str("d.txt")]),
+        ("names", vec![All(&[27, 28, 27])]),
+        ("drop", vec![Res(27)]),
+        ("drop", vec![Res(28)]),
     ]
 }
 
@@ -4296,6 +4372,30 @@ fn a_world_passes_resources_both_ways() {
         "host: tally 11 + 0 = 1",
         "peek-later gave 1",
         "host: tally 11 dropped",
+        // Lent in records in a list; one made there drops after the call.
+        "host: tally 12 at 1",
+        "host: tally 13 at 2",
+        "one: 1, two: 2, one again: 1",
+        "host: tally 14 at 3",
+        "host: tally 14 dropped",
+        "made: 3",
+        "pushed: 1, pushed: 2",
+        "host: tally 13 dropped",
+        "host: tally 12 dropped",
+        "host: tally 15 at 50",
+        "host: tally 16 at 60",
+        "host: tally 15 + 0 = 50",
+        "host: tally 16 + 0 = 60",
+        "host: tally 15 + 0 = 50",
+        "peek-all gave 160",
+        "host: tally 15 + 0 = 50",
+        "host: tally 16 + 0 = 60",
+        "peek-pairs gave 110",
+        "opening c.txt",
+        "opening d.txt",
+        "names gave \"c.txt, d.txt, c.txt\"",
+        "closing c.txt",
+        "closing d.txt",
     ];
     assert_eq!(printed, expected);
 }
@@ -4335,6 +4435,9 @@ interface store {
   /// Close a file, given for good.
   close: func(f: file) -> string;
 
+  /// What is open, and where: the files are lent for the call.
+  names: func(open: list<tuple<borrow<file>, u32>>, last: option<borrow<file>>) -> string;
+
   /// Close files, given for good: how many.
   close-all: func(fs: list<file>) -> u32;
 }
@@ -4352,6 +4455,7 @@ interface store {
         ("drop", vec![Res(0)]),
         ("drop", vec![Res(2)]),
         ("[constructor]file", vec![Str("b")]),
+        ("names", vec![Numbered(&[9, 9]), Some(9)]),
         ("drop", vec![Res(9)]),
     ];
     let printed = res_prints(&source, &steps);
@@ -4365,6 +4469,7 @@ interface store {
             "closing a",
             "close gave \"closed a\"",
             "opening b",
+            "names gave \"b at 7, b at 7, b\"",
             "closing b",
         ]
     );

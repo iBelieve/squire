@@ -1,0 +1,263 @@
+// The network stack with others on its network, who send what they want. The input is
+// a list of things that happen: frames that come, time that passes, and what the
+// programs on this machine do.
+//
+// Whatever comes, the stack must not stop, spin, or keep more and more, and what a
+// connection receives is what was sent.
+use @/dhcp/{CLIENT, SERVER, Settings}
+use @/feed/Feed
+use @/stack/{BACKLOG, Listener, Socket, Stack}
+use @/tcp/{Connection, SPARE}
+use @/time/{MILLISECOND, NEVER, SECOND}
+use @/wire/{ACK, Arp, Datagram, Fragment, ICMP, IS_ARP, IS_IP, Packet, SYN, Segment, UDP, framed}
+
+const MINE = bytes([u8(2), 0, 0, 0, 0, 1])
+const THEIRS = bytes([u8(2), 0, 0, 0, 0, 2])
+const ME = u32(0x0a00_0001)
+const PEER = u32(0x0a00_0002)
+const PORT = u16(80)
+
+/// How often the stack may have more to do at one time. `main.sq` lets it work until
+/// it has not.
+const MOST_TURNS = 200
+
+/// The most connections that it may hold: those that programs have, that were left,
+/// that were not accepted, and as many again that end.
+const MOST_CONNECTIONS = 128
+
+class Net {
+    stack: Stack,
+    feed: Feed,
+    var now: Int,
+    listener: Listener,
+    socket: Socket,
+    /// The connections that the programs have, and how much each received.
+    var held: List<Held>,
+    /// The last packets that it sent.
+    var packets: List<Packet>,
+}
+
+class Held { connection: Connection, var received: Int }
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    let feed = Feed(args[0])
+    let stack = Stack(mac: MINE, secret: bytes("secret"), 0)
+    // Otherwise it asks for its address first.
+    if feed.byte() % 4 != 0 {
+        stack.dhcp.next = NEVER
+        stack.settings = Some(Settings { address: ME, prefix: 24, gateway: Some(PEER) })
+        let _ = stack.neighbors.learn(PEER, THEIRS, 0, is_wanted: true)
+    }
+    let net = Net { stack, feed, now: SECOND, listener: stack.listen(PORT)?, socket: stack.bind()?, held: [], packets: [] }
+    net.settle()
+    while !feed.is_over() {
+        net.step()
+        net.settle()
+    }
+    Ok(nil)
+}
+
+/// The next thing that happens.
+fn Net.step(self) {
+    let feed = self.feed
+    match feed.byte() % 24 {
+        0 => self.arrive(framed(u16(feed.number(2)), source: THEIRS, target: MINE, data: feed.part())),
+        1 => self.packet(Packet { source: PEER, target: self.address(), protocol: u8(feed.byte()), data: feed.part() }),
+        2 => self.fragment(),
+        3 => self.dhcp(),
+        4 => self.arp(),
+        5 => self.too_large(),
+        6 => self.pass(feed.number(2) * MILLISECOND),
+        // Until it has something to do.
+        7 | 8 => self.pass(min(max(self.stack.next_due() - self.now, 0), 100_000 * SECOND)),
+        9 => self.pass(feed.number(3) * SECOND),
+        10 => self.syn(),
+        11 => if let Some(connection) = self.stack.accept(self.listener) { self.hold(connection) }
+        12 => if let Ok(connection) = self.stack.connect(PEER, u16(feed.byte()), self.now) { self.hold(connection) }
+        13 => if let Some(held) = self.one() { let _ = held.connection.send(bytes(feed.number(2))) }
+        14 | 15 => if let Some(held) = self.one() { held.receive(feed.number(2)) }
+        16 => if let Some(held) = self.one() { held.connection.close() }
+        17 => if let Some(held) = self.one() {
+            self.stack.leave(held.connection, self.now)
+            self.held = self.held.iter().filter(fn(other) { !(other === held) }).to_list()
+        }
+        18 => { let _ = self.stack.send_to(self.socket, PEER, PORT, bytes(feed.number(2) % 5000), self.now) }
+        19 => {
+            let datagram = Datagram { source: u16(feed.number(2)), target: self.socket.port, data: feed.part() }
+            self.packet(datagram.packet(source: PEER, target: self.address()))
+            if feed.byte() % 2 == 0 { let _ = self.socket.next() }
+        }
+        _ => self.segment(),
+    }
+}
+
+/// The stack's address, or another if it has none.
+fn Net.address(self) -> U32 { self.stack.settings.map(fn(settings) { settings.address }).unwrap_or(ME) }
+
+fn Net.pass(self, time: Int) { self.now += time }
+
+fn Net.arrive(self, frame: Bytes) { let _ = self.stack.take(frame, self.now) }
+
+fn Net.packet(self, packet: Packet) {
+    for part in packet.split(id: 1, most: 1480) {
+        self.arrive(framed(IS_IP, source: THEIRS, target: MINE, data: part.to_bytes(1)))
+    }
+}
+
+/// A part of a datagram, which can fit the others or not.
+fn Net.fragment(self) {
+    let feed = self.feed
+    let (id, at, more) = (u16(feed.byte()), feed.number(2) % 8192 * 8, feed.byte())
+    let data = bytes(min(feed.number(2), 1480))
+    let size = if more % 2 == 1 { data.len() / 8 * 8 } else { data.len() }
+    let fragment = Fragment { id, at, has_more: more % 2 == 1 }
+    let source = PEER + u32(more / 2)
+    self.packet(Packet { source, target: self.address(), protocol: UDP, data: data[0..size], fragment: Some(fragment) })
+}
+
+/// What a server for addresses says to this machine. The options are the input's.
+fn Net.dhcp(self) {
+    var raw = bytes(240)
+    raw[0] = 2
+    raw.set_be(4, self.stack.dhcp.id)
+    raw.set_be(16, u32(self.feed.number(4)))
+    raw.set_bytes(28, MINE)
+    raw.set_be(236, u32(0x6382_5363))
+    raw.push_bytes(self.feed.part())
+    self.packet(Datagram { source: SERVER, target: CLIENT, data: raw }.packet(source: PEER, target: self.address()))
+}
+
+fn Net.arp(self) {
+    let feed = self.feed
+    let (operation, source, target) = (u16(feed.byte() % 4), PEER + u32(feed.number(2)), self.address() + u32(feed.byte() % 2))
+    let arp = Arp { operation, source_mac: THEIRS, source, target_mac: MINE, target }
+    self.arrive(framed(IS_ARP, source: THEIRS, target: MINE, data: arp.to_bytes()))
+}
+
+/// A router says that a packet that the stack sent was too large.
+fn Net.too_large(self) {
+    let limit = self.feed.number(2)
+    let which = self.feed.byte()
+    if self.packets.len() == 0 { return nil }
+    let packet = self.packets[which % self.packets.len()]
+    var raw = bytes([u8(3), 4, 0, 0, 0, 0, 0, 0])
+    raw.set_be(6, u16(limit))
+    raw.push_bytes(Packet { data: packet.data[0..min(packet.data.len(), 28)], ..packet }.to_bytes(1))
+    // The size that the packet had is in its header, and nothing checks the sum there.
+    raw.set_be(10, u16(20 + packet.data.len()))
+    raw.set_be(2, sum(raw))
+    self.packet(Packet { source: PEER, target: packet.source, protocol: ICMP, data: raw })
+}
+
+/// The Internet checksum of `raw`.
+fn sum(raw: Bytes) -> U16 {
+    let all = raw.iter().enumerate().map(fn(item) { int(item.1) << (if item.0 % 2 == 0 { 8 } else { 0 }) }).sum()
+    let once = (all & 0xffff) + (all >> 16)
+    u16(0xffff - ((once & 0xffff) + (once >> 16)))
+}
+
+/// Somebody calls.
+fn Net.syn(self) {
+    let feed = self.feed
+    let (port, options) = (u16(feed.byte()), feed.byte())
+    let segment = Segment {
+        source: port,
+        target: PORT,
+        seq: u32(0xffff_ff00) + u32(feed.byte()),
+        flags: SYN,
+        window: feed.number(2),
+        mss: if options & 1 == 0 { None } else { Some(feed.number(2)) },
+        scale: if options & 2 == 0 { None } else { Some(feed.byte()) },
+        may_sack: options & 4 != 0,
+        data: bytes(0),
+    }
+    self.packet(segment.packet(source: PEER, target: self.address()))
+}
+
+/// A segment on a connection that there is, which is just what the stack expects
+/// there but for what the input changes.
+fn Net.segment(self) {
+    let feed = self.feed
+    let (which, how) = (feed.byte(), feed.byte())
+    if self.stack.connections.len() == 0 { return nil }
+    let to = self.stack.connections[which % self.stack.connections.len()]
+    let is_first = to.phase == .Calling
+    let expected = if is_first { 0 } else { to.incoming.end + (if to.has_ended { 1 } else { 0 }) }
+    let near = fn(place: Int, bit: Int) {
+        // Up to 8 MiB before or after that.
+        if how & bit == 0 { place } else { place + feed.number(3) - 0x80_0000 }
+    }
+    let place = near(expected, 1)
+    let flags = if how & 8 == 0 { if is_first { SYN | ACK } else { ACK } } else { u8(feed.byte()) }
+    // SYN has a place too, before that of the data.
+    // The first SYN says what the first place is.
+    let first = if flags & SYN == 0 { place } else if is_first { 1 } else { place + 1 }
+    let size = if how & 4 == 0 { 0 } else { feed.number(2) % 1400 }
+    let segment = Segment {
+        source: to.remote_port,
+        target: to.local_port,
+        seq: number(if is_first { 77 } else { to.their_start }, place),
+        ack: number(to.start, place: near(to.top, 2)),
+        flags,
+        window: if how & 16 == 0 { 0xffff } else { feed.number(2) },
+        scale: if is_first { Some(feed.byte()) } else { None },
+        may_sack: is_first,
+        sacks: if how & 32 == 0 || is_first { [] } else {
+            (0..feed.byte() % 5).iter().map(fn(_) { (number(to.start, place: near(to.top, 32)), number(to.start, place: near(to.top, 32))) }).to_list()
+        },
+        data: bytes((0..size).iter().map(fn(i) { sent_at(first + i) }).to_list()),
+    }
+    self.packet(segment.packet(source: to.remote, target: to.local))
+}
+
+/// The sequence number of `place`, where the first is `start`.
+fn number(start: U32, place: Int) -> U32 { start.wrapping_add(u32(place & 0xffff_ffff)) }
+
+/// What the peer sends at each place, so that it shows whether it got to the program
+/// in order.
+fn sent_at(place: Int) -> U8 { u8((place * 31 + place / 256) & 255) }
+
+fn Net.hold(self, connection: Connection) { self.held.push(Held { connection, received: 0 }) }
+
+/// One of the connections that programs have.
+fn Net.one(self) -> Option<Held> {
+    let which = self.feed.byte()
+    if self.held.len() == 0 { None } else { Some(self.held[which % self.held.len()]) }
+}
+
+fn Held.receive(self, most: Int) {
+    if let Ok(Some(data)) = self.connection.receive(most) {
+        for i in 0..data.len() {
+            assert(data[i] == sent_at(self.received + 1 + i), "byte {self.received + i} is not what was sent")
+        }
+        self.received += data.len()
+    }
+}
+
+/// Let the stack do what is due now, and look at what it keeps.
+fn Net.settle(self) {
+    let stack = self.stack
+    var turns = 0
+    while true {
+        stack.work(self.now)
+        let _ = stack.take_news()
+        for frame in stack.take_frames() { self.see(frame) }
+        if stack.next_due() > self.now { break }
+        turns += 1
+        assert(turns < MOST_TURNS, "it always has something to do")
+    }
+    let count = stack.connections.len()
+    assert(count <= MOST_CONNECTIONS, "{count} connections")
+    assert(self.listener.called.len() <= BACKLOG, "too many wait to be accepted")
+    assert(stack.spare.left <= SPARE, "more memory came back than was given out")
+    if count == 0 { assert(stack.spare.left == SPARE, "memory for connections got lost") }
+}
+
+/// The stack sent `frame`.
+fn Net.see(self, frame: Bytes) {
+    assert(frame.len() <= 1514, "a frame of {frame.len()} bytes")
+    if let Ok(packet) = Packet.from_bytes(frame, 14) {
+        self.packets.push(packet)
+        if self.packets.len() > 8 { let _ = self.packets.pop_first() }
+    }
+}

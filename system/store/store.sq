@@ -200,5 +200,5 @@ test "only a failure of the disk ends the saves under way" {
 }
 
 fake WallClock {
-    fn now() -> U64 { 1_800_000_000 }
+    fn now() { 1_800_000_000 }
 }

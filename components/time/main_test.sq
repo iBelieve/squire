@@ -13,16 +13,16 @@ fake Sockets {
 
     resource UdpSocket { var answers: List<Datagram> }
 
-    fn current_settings() -> Result<Option<Settings>, Str> {
+    fn current_settings() {
         await yield_now()
         if !has_address { return Ok(None) }
         let dns = address_of(bytes([10, 0, 0, 1]))
         Ok(Some(Settings { address: address_of(bytes([10, 0, 0, 9])), prefix_len: 24, gateway: None, dns_servers: [dns] }))
     }
 
-    fn udp_bind() -> Result<UdpSocket, Str> { Ok(UdpSocket { answers: [] }) }
+    fn udp_bind() { Ok(UdpSocket { answers: [] }) }
 
-    fn UdpSocket.send_to(self, address: Ipv4Address, port: U16, data: Bytes) -> Result<Nil, Str> {
+    fn UdpSocket.send_to(self, address, port, data) {
         await yield_now()
         time += SECOND * u64(send_seconds)
         asked.push("{address.d}:{port}")
@@ -38,7 +38,7 @@ fake Sockets {
         Ok(nil)
     }
 
-    fn UdpSocket.receive_from(self) -> Result<Option<Datagram>, Str> {
+    fn UdpSocket.receive_from(self) {
         await yield_now()
         if self.answers.len() > 0 { return Ok(Some(self.answers.pop())) }
         time += SECOND
@@ -59,28 +59,24 @@ fake Sockets {
 }
 
 fake Entropy {
-    fn read(len: U32) -> Result<Bytes, Str> { Ok(bytes(int(len))) }
+    fn read(len) { Ok(bytes(int(len))) }
 }
 
 fake Clock {
     var time = u64(5)
 
-    fn now() -> U64 { time }
+    fn now() { time }
 }
 
 fake Timer {
-    fn wait_for(_ns: U64) { await yield_now() }
+    fn wait_for() { await yield_now() }
 }
 
 fake WallClock {
-    fn now() -> U64 { 1 }
+    fn now() { 1 }
 }
 
-fake SetClock {
-    var set_to: Option<U64> = None
-
-    fn set(ns: U64) { set_to = Some(ns) }
-}
+fake SetClock {}
 
 // 2027-01-15 08:00.
 const THEN = u64(1_800_000_000) * SECOND
@@ -91,7 +87,7 @@ fn setter(server: List<Str>, dns: Option<Str> = None) -> Setter {
 
 test "a machine with a clock asks nobody" {
     assert_eq(await run(["time", "schema squire:time/config/Config\nserver \"time.test\"\n"]), Ok(nil))
-    assert_eq((asked, set_to), ([], None))
+    assert_eq((asked, SetClock.calls), ([], []))
     assert_eq(await run(["time"]), Err("it needs its configuration"))
 }
 
@@ -99,14 +95,14 @@ test "the first server that answers sets the clock" {
     silent = [2]
     assert_eq(await setter(["10.0.0.2", "time.test"]).step(), AFTER_ANSWER)
     assert_eq(asked, ["2:123", "1:53", "2:123", "3:123"])
-    assert_eq(set_to, Some(THEN))
+    assert_eq(SetClock.calls, [.Set { ns: THEN }])
 }
 
 test "sending may take a while, or not work at once" {
     send_seconds = 3
     jams = 2
     assert_eq(await setter(["time.test"]).step(), AFTER_ANSWER)
-    assert_eq((asked, set_to), (["1:53", "1:53", "1:53", "2:123"], Some(THEN)))
+    assert_eq((asked, SetClock.calls), (["1:53", "1:53", "1:53", "2:123"], [.Set { ns: THEN }]))
     jams = 3
     let setter = setter(["time.test"])
     assert_eq(await setter.step(), AFTER_FAILURE)
@@ -126,7 +122,7 @@ test "without an answer it tries again, later each time" {
     for _ in 0..10 { pauses.push(await setter.step()) }
     assert_eq(pauses, [15, 30, 60, 120, 240, 480, 960, 1920, 3600, 3600])
     assert_eq(setter.failed_last, Some("time.test: the DNS server does not answer"))
-    assert_eq(set_to, None)
+    assert_eq(SetClock.calls, [])
     // Once it works, the next failure starts from the beginning.
     silent = []
     assert_eq(await setter.step(), AFTER_ANSWER)

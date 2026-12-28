@@ -37,6 +37,25 @@ test "functions with comptime type parameters" {
     ])
 }
 
+test "functions of every type" {
+    all_answer([
+        ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nfn T.mk<comptime T>(n: Int) -> Str {{ \"{{T.name}}{{n}}\" }}\nrecord P {{ x: Int }}\nfn P.about(self) -> Int {{ self.x }}\nfn P.mk(n: Int) -> P {{ P {{ x: n }} }}\nfn T.both<comptime T>(self) -> Str {{ self.about() + T.mk(1) }}\nlet p = P.mk(2)\nprint(1.about(), p.about() + 1, List<P>.mk(1), Map<Str, (Int, Int)>.mk(1), [p].both(), 1.both())", "about: fn<T>(T) -> Str; mk: fn<T>(Int) -> Str; record P; P.about: fn(P) -> Int; P.mk: fn(Int) -> P; both: fn<T>(T) -> Str; p: P"),
+        ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nprint(about(1))", "2:7: about is a function of every type, which code calls on a value or a type: write x.about()"),
+        ("fn T.mk<comptime T>(n: Int) -> Str {{ \"{{T.name}}{{n}}\" }}\nlet f = mk\nprint(f)", "2:9: mk is a function of every type, which code calls on a value or a type: write Point.mk(...)"),
+        ("fn T.mk<comptime T>(n: Int) -> Str {{ \"{{T.name}}{{n}}\" }}\nprint(5.mk(1))", "2:9: mk is a function of a type, not of a value: write Int.mk(...)"),
+        ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nprint(Int.about())", "2:11: about is a method: call it on a value, like x.about(), not on the type Int"),
+        ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nlet f = Int.about\nprint(f)", "2:13: about has a copy for each type that it is called with, so code can only call it: write a function that does"),
+        ("print(List<Int>.mk(1))", "1:17: no function of every type is named mk here: a type with <...> before a dot is for those, so leave <...> out for the type's own"),
+        ("fn List<T>.mk(_x: T) -> Int {{ 1 }}\nprint(List<Int>.mk(1))", "2:17: List has a function of its own named mk, for whatever it holds: write List.mk(...)"),
+        ("let x = List<Int>.mk\nprint(x)", "1:9: List<Int> is a type, not a value"),
+        ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nlet f = fn(q) {{ q.about() }}\nprint(f(1))", "2:19: cannot tell the type of this, for its .about(): add a type"),
+        ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nfn T.of<comptime T>(n: Int) -> Str {{ \"{{T.name}}{{n}}\" }}\nresource File {{ n: Int }}\nfn show<U>(own x: U) -> Nil {{ print(5.about(), Int.of(1)); drop(x) }}\nshow(File {{ n: 1 }})", "about: fn<T>(T) -> Str; of: fn<T>(Int) -> Str; resource File; show: fn<U>(U)"),
+        ("fn T.zero<comptime T>(n: Int) -> Str {{ \"{{T.name}}{{n}}\" }}\nrecord Stack<A> {{ items: List<A> }}\nfn Stack<A>.zero(n: Int) -> Str {{ \"own {{n}}\" }}\nfn T.both<comptime T>(self) -> Str {{ T.zero(1) }}\nprint(Stack {{ items: [1] }}.both(), 1.both())", "zero: fn<T>(Int) -> Str; record Stack<A>; Stack.zero: fn<A>(Int) -> Str; both: fn<T>(T) -> Str"),
+        ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nfn show(p: Int, q: Str) {{\n    let about = p.about()\n    print(about, q.about())\n}}\nshow(1, \"a\")", "about: fn<T>(T) -> Str; show: fn(Int, Str)"),
+        ("const MOST = 3\nfn f(LEAST: Int) -> Bool {{ LEAST < MOST }}\nprint(f(1))", "MOST: Int; f: fn(Int) -> Bool"),
+    ])
+}
+
 test "names without their modules" {
     assert_eq(without_modules("geometry/Point<a/b/Line, Int>"), "Point<Line, Int>")
     assert_eq(without_modules("(Int, fn(geometry/Point) -> Str)"), "(Int, fn(Point) -> Str)")
@@ -109,5 +128,22 @@ test "what a copy knows of its type" {
         ("record P {{ x: Int, y: Int = 2 }}\nfn f<comptime T>(_x: T) -> Int {{\n    var n = 0\n    comptime for g in T.fields {{ if g.has_default && g.default > 0 || false {{ n += 1 }} }}\n    n\n}}\nprint(f(P {{ x: 1 }}))", "record P; f: fn<T>(T) -> Int"),
         ("fn f<comptime T>(_x: T) -> Int {{\n    comptime assert(T.has_rules)\n    1\n}}\nprint(f(1))", "2:5: comptime assert takes a condition and a message: comptime assert(x > 0, \"x is positive\")"),
         ("fn f<comptime T>(x: T) -> Bool {{ x.is(y) }}\nprint(f(1))", "1:36: Int has no method is: fn Int.is(self) defines one (in f for Int)"),
+    ])
+}
+
+// Door is a resource. A call gives it to a copy, whose code says whether that can take one.
+test "copies that are given a resource" {
+    let door = "resource Door {{ n: Int }}"
+    all_answer([
+        ("{door}\nfn two<T>(own x: T, comptime n: Int) -> Nil {{ print(n); let p = (x, x); drop(p) }}\ntwo(Door {{ n: 1 }}, n: 3)", "3:1: two cannot take a resource (Door): on line 2, x was moved on line 2, so it cannot be used after that (in two for 3)"),
+        ("{door}\nfn two<comptime A, B>(_a: A, own b: B) -> (B, B) {{ (b, b) }}\nlet d = two(1, Door {{ n: 1 }})", "3:9: two cannot take a resource (Door): on line 2, b was moved on line 2, so it cannot be used after that (in two for Int)"),
+        ("{door}\nfn some<T>(x: T, comptime keep: Bool) -> Option<T> {{ if keep {{ Some(x) }} else {{ None }} }}\nfn go() {{ let d = Door {{ n: 1 }}; print(some(d, keep: false) is Some(_), some(1, keep: true)) }}", "3:40: some cannot take a resource (Door): on line 2, x is lent to this function, which cannot keep it or give it away: take it with own x (in some for false)"),
+        ("{door}\nfn two<T>(own x: T, comptime n: Int) -> Nil {{ print(n); let p = (x, x); drop(p) }}\nfn on<U>(own u: U) -> Nil {{ two(u, n: 3) }}\non(Door {{ n: 1 }})", "4:1: on cannot take a resource (Door): on line 3, it passes one to two for 3, which cannot"),
+        ("{door}\nfn two<T>(own x: T) -> (T, T) {{ (x, x) }}\nfn on<U>(own u: U, comptime n: Int) -> Nil {{ print(n); let p = two(u); drop(p) }}\non(Door {{ n: 1 }}, n: 3)", "4:1: on cannot take a resource (Door): on line 3, it passes one to two, which cannot (in on for 3)"),
+        ("{door}\nfn id<comptime T>(own x: T) -> T {{ x }}\nfn same<comptime A, B>(_a: A, own b: B) -> B {{ b }}\nfn on<U>(own u: U) -> U {{ same(1, u) }}\nprint(id(Door {{ n: 1 }}).n, same(\"a\", same(2, Door {{ n: 2 }})).n, on(Door {{ n: 3 }}).n)", "resource Door; id: fn<T>(T) -> T; same: fn<A, B>(A, B) -> B; on: fn<U>(U) -> U"),
+        ("{door}\nfn T.two<comptime T, U>(self, own u: U) -> (U, U) {{ (u, u) }}\nlet p = 1.two(Door {{ n: 1 }})", "3:11: two cannot take a resource (Door): on line 2, u was moved on line 2, so it cannot be used after that (in two for Int)"),
+        ("{door}\nfn T.two<comptime T, U>(self, own u: U) -> (U, U) {{ (u, u) }}\nfn on<V>(own v: V) -> Nil {{ let p = \"a\".two(v); drop(p) }}\non(Door {{ n: 1 }})", "4:1: on cannot take a resource (Door): on line 3, it passes one to two for Str, which cannot"),
+        ("{door}\nfn T.two<comptime T, U>(own u: U) -> (U, U) {{ (u, u) }}\nfn on<V>(own v: V) -> Nil {{ let p = Int.two(v); drop(p) }}\non(Door {{ n: 1 }})", "4:1: on cannot take a resource (Door): on line 3, it passes one to two for Int, which cannot"),
+        ("{door}\nfn T.same<comptime T, U>(self, own u: U) -> U {{ u }}\nfn T.id<comptime T>(own self) -> T {{ self }}\nfn on<V>(own v: V) -> V {{ 1.same(v) }}\nprint(on(Door {{ n: 1 }}).n, Door {{ n: 2 }}.id().n)", "resource Door; same: fn<T, U>(T, U) -> U; id: fn<T>(T) -> T; on: fn<V>(V) -> V"),
     ])
 }

@@ -46,7 +46,7 @@ fake Clock {
     var looks: U64 = 0
 
     // Half a second goes by between looks.
-    fn now() -> U64 {
+    fn now() {
         looks += 1
         looks * 500_000_000
     }

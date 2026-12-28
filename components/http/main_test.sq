@@ -39,25 +39,25 @@ fake Egress {
 
     resource Connection { var used: Bool, var closed: Bool, var asked: Str }
 
-    fn connect(host: Str, port: U16) -> Result<Connection, Str> {
+    fn connect(host, port) {
         if host != "example.com" { return Err("{host} is not granted") }
         called.push((host, port))
         open += 1
         Ok(Connection { used: false, closed: false, asked: "" })
     }
 
-    fn Connection.write(self, data: Bytes) -> Result<Nil, Str> {
+    fn Connection.write(self, bytes) {
         if hangs_up && self.used { self.closed = true }
         self.used = true
         if takes == 0 || self.closed { return Err("the server closed the connection") }
         takes -= 1
-        let text = data.utf8().unwrap_or("(not UTF-8)")
+        let text = bytes.utf8().unwrap_or("(not UTF-8)")
         requests += text
         self.asked = text.split(" ").get(1).unwrap_or("?")
         Ok(nil)
     }
 
-    fn Connection.read(self) -> Result<Option<Bytes>, Str> {
+    fn Connection.read(self) {
         if echoes {
             waiting += 1
             most_waiting = max(most_waiting, waiting)
@@ -69,7 +69,7 @@ fake Egress {
         Ok(Some(bytes(answers.pop_first())))
     }
 
-    fn Connection.is_quiet(self) -> Bool { !hung_up && !self.closed }
+    fn Connection.is_quiet(self) { !hung_up && !self.closed }
 
     fn Connection.drop(self) { open -= 1 }
 
@@ -85,13 +85,13 @@ fake Egress {
 fake Clock {
     var time = u64(5)
 
-    fn now() -> U64 { time }
+    fn now() { time }
 }
 
 fake Timer {
     // How long each turn of the others takes, as something waits here.
     var turn = u64(10_000_000)
-    fn wait_for(ns: U64) {
+    fn wait_for(ns) {
         let end = time + ns
         while time < end {
             await yield_now()

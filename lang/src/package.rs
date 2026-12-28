@@ -345,6 +345,8 @@ pub struct Faked {
     pub types: Vec<FakedType>,
     /// Whether it has a function `available() -> Bool`.
     pub says_available: bool,
+    /// Whether some code reads the log of its calls, `Egress.calls`.
+    pub is_read: bool,
 }
 
 /// Why a [`Source`] is not a program: an error in its syntax, or every one in
@@ -612,11 +614,15 @@ impl Source {
     /// What the files are besides their code.
     fn read_as(&self, mut outline: Outline, faked: AllFaked) -> Read {
         let mut text = String::new();
+        // Of the line that the text ends in.
+        let mut line = 1;
         for file in &self.sources().files {
-            while text.matches('\n').count() + 1 < file.line as usize {
+            while line < file.line {
                 text.push('\n');
+                line += 1;
             }
             text.push_str(file.text);
+            line += file.text.matches('\n').count() as u32;
         }
         let exports = std::mem::take(&mut outline.exports);
         let header = self.header_of(outline);
@@ -1367,6 +1373,64 @@ mod tests {
         // The programs in a folder: packages by their folders.
         let found = sources(&dir.0, &|p| p.ends_with("near")).unwrap();
         assert_eq!(found, [dir.0.join("geo"), dir.0.join("p")]);
+    }
+
+    /// A module's function with a comptime type parameter makes values of the
+    /// root's own types, also of one named as its parameter is.
+    #[test]
+    fn comptime_functions_make_other_files_types() {
+        let a = "pub fn made<comptime T>(n: U16) -> Option<T> {\n\
+                 \x20   print(T.name)\n\
+                 \x20   match T.kind { .Refined(_) => T.from(n), .Record => Some(T.make(f, n)), _ => None }\n\
+                 }\n";
+        let main = "use @/a/made\ntype Port = U16 where self != 0\nrecord T { n: U16 }\n\
+                    let port: Option<Port> = made(80)\nlet t: Option<T> = made(1)\nprint(port, t)\n";
+        let found = errors(&[("p/main.sq", &format!("{main}{RUN}")), ("p/a.sq", a)]);
+        assert_eq!(found, Vec::<String>::new());
+
+        // A plain type parameter has no functions, and does not stand for the root's type.
+        let a = "pub fn made<T>(x: T) -> Bool {\n    let _ = x\n    T.from(0) is None\n}\n";
+        let main = "use @/a/made\ntype T = U16 where self != 0\nlet t: T = 1\nprint(made(\"s\"), t)\n";
+        let found = errors(&[("p/main.sq", &format!("{main}{RUN}")), ("p/a.sq", a)]);
+        assert!(found[0].contains("T is in p/main.sq, the root"), "{found:?}");
+    }
+
+    /// A file calls a function of every type only if a `use` line gives it, and a line for one
+    /// that it calls is used.
+    #[test]
+    fn functions_of_every_type_need_a_use_line() {
+        let a = "pub fn T.about<comptime T>(self) -> Str { T.name }\n\
+                 pub fn T.made<comptime T>(n: Int) -> Str { \"{T.name}{n}\" }\n";
+        let b = "pub fn b() -> Str { 1.about() }\n";
+        let main = "use @/a/{about, made as make}\n\
+                    print(1.about(), List<Int>.make(2))\n";
+        let found = errors(&[("p/main.sq", &format!("{main}{RUN}")), ("p/a.sq", a)]);
+        assert_eq!(found, Vec::<String>::new());
+        let main = format!("use @/b/b\n{main}print(b())\n{RUN}");
+        let found = errors(&[("p/main.sq", &main), ("p/a.sq", a), ("p/b.sq", b)]);
+        assert!(found[0].contains("Int has no method about"), "{found:?}");
+        // Nor does one in the root reach the modules.
+        let main = format!(
+            "use @/b/b\nfn T.about<comptime T>(self) -> Str {{ T.name }}\nprint(b(), 1.about())\n{RUN}"
+        );
+        let found = errors(&[("p/main.sq", &main), ("p/b.sq", b)]);
+        assert!(found[0].contains("Int has no method about"), "{found:?}");
+        // In a module: from an arm for a kind, from code with no copy, and with a type that only
+        // the call names.
+        let a = "pub fn T.about<comptime T>(self) -> Str { T.name }\n\
+                 pub fn T.schema<comptime T>() -> Str { T.name }\n\
+                 fn T.helper<comptime T>(self) -> Str { \"map\" }\n\
+                 pub fn T.deep<comptime T>(self) -> Str { match T.kind { .Str => \"text\", .Map(_, _) => self.helper(), _ => self.about() } }\n";
+        let main = "use @/a/{deep, schema}\nrecord Point { x: Int }\nprint(5.deep(), List<Point>.schema())\n";
+        let found = errors(&[("p/main.sq", &format!("{main}{RUN}")), ("p/a.sq", a)]);
+        assert_eq!(found, Vec::<String>::new());
+        // One that only another name is called of is not used.
+        let main = format!("use @/a/{{about, schema}}\nprint(1.about())\n{RUN}");
+        let found = errors(&[("p/main.sq", &main), ("p/a.sq", a)]);
+        assert!(
+            found[0].contains("takes schema from @/a but never uses it"),
+            "{found:?}"
+        );
     }
 
     /// A type's rules go with it to the files that use it.

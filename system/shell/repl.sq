@@ -92,7 +92,7 @@ fake Repl {
 
     resource Session { number: Int }
 
-    fn open() -> Result<Session, Str> {
+    fn open() {
         if is_gone {
             return Err("gone")
         }
@@ -100,7 +100,7 @@ fake Repl {
         Ok(Session { number: opened })
     }
 
-    fn Session.eval(self, source: Str) -> Result<Outcome, Str> {
+    fn Session.eval(self, source) {
         if source.ends_with(r"{") {
             Ok(.Incomplete)
         } else if source == "trap" {

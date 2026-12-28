@@ -1,0 +1,26 @@
+// Answers of a time server, which anyone can send who guesses a port. The first
+// byte says whether the answer knows the request's number.
+use @/feed/Feed
+use @/ntp/time_in
+
+const NUMBER = u64(0x0123_4567_89ab_cdef)
+
+/// From when to when an answer can be: 2026-12-01, and when its seconds have
+/// started again and are at their end (2172).
+const EARLIEST = 1_796_083_200
+const LATEST = 6_400_000_000
+
+const SECOND = 1_000_000_000
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    let feed = Feed(args[0])
+    let is_known = feed.byte() % 4 != 0
+    let waited = feed.number(4)
+    var answer = feed.rest()
+    if is_known && answer.len() >= 48 { answer.set_be(24, NUMBER) }
+    if let Ok(Some(time)) = time_in(answer, NUMBER, waited) {
+        assert(is_known || answer.u64_be(24) == NUMBER, "an answer to nothing is believed")
+        assert(time >= EARLIEST * SECOND && time < LATEST * SECOND, "the time is {time}")
+    }
+    Ok(nil)
+}

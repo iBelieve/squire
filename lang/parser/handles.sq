@@ -43,8 +43,12 @@ record Table { put: Int, get: Int, take: Int }
 /// it.
 fn Gen.resource(self, abis: Abis, n: Int) -> Result<(Ty, Int, Bool), Str> { Ok((abis.squire(.Own(n)), self.struct_of(abis, .Own(n))?, abis.defs[n] is .Resource { imported: true, .. })) }
 
-/// Whether the function has it lent, as one that the world imports.
-pub fn Abis.is_lent_import(self, ty: Abi) -> Bool { match ty { .Borrow(n) => self.defs[n] is .Resource { imported: true, .. }, _ => false } }
+/// Whether it is, or holds, a resource that the function is lent.
+pub fn Abis.lends(self, ty: Abi) -> Bool { self.holds(ty, fn(part) { part is .Borrow(_) }) }
+
+/// Whether it is, or holds, a resource that the world imports and the function is lent. If so, all
+/// that it holds are.
+pub fn Abis.lends_import(self, ty: Abi) -> Bool { self.holds(ty, fn(part) { match part { .Borrow(n) => self.defs[n] is .Resource { imported: true, .. }, _ => false } }) }
 
 /// With a handle on the stack (or its slot, for one of the file's that is lent), push the
 /// resource: a new struct for an imported one. One of the file's is in its table, and is

@@ -74,6 +74,7 @@ fi
 if command -v cargo-deny >/dev/null; then
     step "cargo deny"
     cargo deny check
+    tools/fork-advisories.sh
 else
     step "skipping cargo deny (cargo install --locked cargo-deny)"
 fi

@@ -218,7 +218,7 @@ pub fn Gen.end_lends(self, lent: List<(Int, Ty)>) -> Result<Nil, Str> {
 }
 
 /// Drop what waited until nothing used it, if that is so now, throwing the first failure.
-fn Gen.drop_unused(self) {
+pub fn Gen.drop_unused(self) {
     let first = self.settle_unowned()
     self.throw_first(first)
 }

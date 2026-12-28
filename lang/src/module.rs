@@ -132,9 +132,9 @@
 //! slot the handle's representation, until the host drops the handle
 //! (the file's destructor then drops it, if it is a resource) or gives it
 //! back. A parameter the world gives for good (`own<T>`, or a record or
-//! list holding one) is an `own` parameter in Squire; a `borrow<T>` is a
-//! plain one, lent, and an imported one's handle drops once the call
-//! returns.
+//! list holding one) is an `own` parameter in Squire; a `borrow<T>` (or a
+//! record or list holding one) is a plain one, lent, and an imported one's
+//! handle drops once the call returns.
 
 use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef, case_fields};
 use crate::ast::{Block, Constant, Expr, Maker, StmtKind, WHY_MISSING};
@@ -144,6 +144,7 @@ use crate::front::{self, Refusal};
 use crate::lexer::Pos;
 use crate::package::{Faked, Read, Source, short_name};
 use crate::parser::parse;
+use crate::testing::TestCode;
 use crate::types::{Scheme, Ty, Width};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
@@ -812,6 +813,11 @@ impl Descriptor {
         self.holds(ty, &mut |t| matches!(t, AbiType::Own(_) | AbiType::Stream(_)))
     }
 
+    /// Whether a value of `ty` is a borrowed resource, or holds one.
+    fn lends(&self, ty: &AbiType) -> bool {
+        self.holds(ty, &mut |t| matches!(t, AbiType::Borrow(_)))
+    }
+
     /// The Squire type of the error that streams of kind `k` can end with.
     fn stream_error(&self, k: u32) -> Ty {
         let error = self.streams[k as usize].as_ref();
@@ -1009,19 +1015,15 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
     }
 
     /// Fail if the world uses a resource in a way Squire cannot pass yet:
-    /// a borrow anywhere but as a parameter itself, or a resource the
-    /// file defines anywhere but in its exports' parameters and results.
+    /// a parameter with both borrows and other handles in it, or borrows both of what
+    /// it imports and of what it defines, or a resource the file defines
+    /// anywhere but in its exports' parameters and results.
     fn check_resources(&self) -> Result<(), String> {
         let exported = |t: &AbiType| match t {
             AbiType::Own(i) | AbiType::Borrow(i) => {
                 matches!(self.types[*i as usize], TypeDef::Resource { imported: false, .. })
             }
             _ => false,
-        };
-        let borrow = |t: &AbiType| matches!(t, AbiType::Borrow(_));
-        let nested_borrow = |t: &AbiType| match t {
-            AbiType::Borrow(_) => false,
-            t => self.holds(t, &mut |t| matches!(t, AbiType::Borrow(_))),
         };
         for def in &self.types {
             let mut held = Vec::new();
@@ -1034,12 +1036,6 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
                 if self.holds(t, &mut |t| exported(t)) {
                     return Err(format!(
                         "{} holds a resource the world exports: Squire passes those only as an export's parameter or result",
-                        def.name()
-                    ));
-                }
-                if self.holds(t, &mut |t| borrow(t)) {
-                    return Err(format!(
-                        "{} holds a borrow: Squire lends a resource only as a parameter",
                         def.name()
                     ));
                 }
@@ -1059,13 +1055,22 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
             }
         }
         for func in self.imports.iter().chain(&self.exports) {
-            if func.params.iter().any(nested_borrow)
-                || func.result.iter().any(|t| self.holds(t, &mut |t| borrow(t)))
-            {
-                return Err(format!(
-                    "{} has a borrow inside another type: Squire lends a resource only as a parameter itself",
-                    func.name
-                ));
+            for (name, ty) in func.names.iter().zip(&func.params) {
+                if !self.lends(ty) {
+                    continue;
+                }
+                let wrong = |why: &str| Err(format!("{}: {name} {why}", func.name));
+                if self.moves(ty) {
+                    return wrong(
+                        "lends some of what it holds and gives the rest away: Squire passes a value one way or the other",
+                    );
+                }
+                let imported = |t: &AbiType| matches!(t, AbiType::Borrow(_)) && !exported(t);
+                if self.holds(ty, &mut |t| imported(t)) && self.holds(ty, &mut |t| exported(t)) {
+                    return wrong(
+                        "lends both resources of the file's own and others: Squire cannot take those in one value yet",
+                    );
+                }
             }
         }
         Ok(())
@@ -1113,7 +1118,7 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
     }
 
     /// What the checker has to know of the world, but for the code made for it.
-    fn checked_world(&self) -> front::World {
+    fn checked_world(&self, fakes: &[Faked]) -> front::World {
         let optional = self.imports.iter().filter_map(|f| {
             let there = match f.kind {
                 FuncKind::Free | FuncKind::Constructor(_) | FuncKind::Static(_) => true,
@@ -1124,16 +1129,16 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
             let optional = self.optional.iter().any(|(name, _)| name == interface);
             optional.then(|| (self.import_name(f), type_name(interface), there))
         });
-        let param = |f: &Func, at: usize| front::ImportParam {
-            name: f.names[at].clone(),
-            is_named: f.is_named(at),
-            default: f.notes.default_of(&f.names[at]).map(String::from),
-            is_symmetric: f.notes.symmetric.contains(&f.names[at]),
-        };
+        let logs = self.logs(fakes);
         let imports = self.imports.iter().map(|f| front::Import {
             name: self.import_name(f),
-            params: (0..f.names.len()).map(|at| param(f, at)).collect(),
+            signature: self.signature(f),
+            named: (0..f.names.len())
+                .filter(|at| f.is_named(*at))
+                .map(|at| f.names[at].clone())
+                .collect(),
             is_async: f.is_async,
+            recorded: (logs.iter().find_map(|log| log.call_of(self, f))).map(|call| call.given.clone()),
         });
         front::World {
             preamble: String::new(),
@@ -1141,6 +1146,10 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
             waits: self.host_waits(),
             optional: optional.collect(),
             imports: imports.collect(),
+            logs: logs
+                .iter()
+                .map(|log| (log.of.clone(), log.calls.clone()))
+                .collect(),
         }
     }
 
@@ -1197,6 +1206,11 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
                 TypeDef::Resource { imported: false, .. } => {}
             }
         }
+        let logs = self.logs(fakes);
+        for log in &logs {
+            taken(&log.calls)?;
+            out.push_str(&log.code(self));
+        }
         let mut interfaces = BTreeSet::new();
         // Whether the type of why one is missing has its method.
         let mut explained = false;
@@ -1240,6 +1254,14 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
                         "fn {result}.message(self) -> Str {{ match self {{ .NoProvider => \"nothing provides it\", .Unsupported(why) | .Failed(why) => why }} }}"
                     );
                 }
+                continue;
+            }
+            let call = logs.iter().find_map(|log| log.call_of(self, func));
+            if self.has_fake(func, fakes) && crate::fakes::can_be_left_out(func) {
+                let note = call.map_or(String::new(), |call| call.note() + "; ");
+                let wait = if func.is_async { "await yield_now(); " } else { "" };
+                let answer = if func.result.is_some() { "Ok(nil)" } else { "nil" };
+                _ = writeln!(out, "{} {{ {note}{wait}{answer} }}", self.signature(func));
                 continue;
             }
             // Which arguments `__host` takes for good, rather than borrows.
@@ -1366,7 +1388,7 @@ pub const MAX_PART: u32 = 64 << 10;
 /// Whether one of `fakes` defines the world's type `name`: its interface's,
 /// or one that comes along with it from another (`Buffer` with a `Device`
 /// whose queues take buffers).
-fn faked_type(fakes: &[Faked], name: &str) -> bool {
+pub(crate) fn faked_type(fakes: &[Faked], name: &str) -> bool {
     fakes.iter().any(|f| f.types.iter().any(|t| *t.name == *name))
 }
 
@@ -1500,14 +1522,17 @@ pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Check
     };
     let todos = || crate::diag::with_todos(Vec::new(), &checker);
     let mut found = match checked {
-        Ok((blocks, read)) => {
+        Ok((code, read)) => {
             let mistakes = match prove {
                 true => {
-                    let program = blocks.last().expect("the file's own code");
+                    let program = code.last().expect("the file's own code");
                     crate::diag::errors_of_contracts(&desc.source, &checker, program, desc.called_by_glue())
                 }
                 false => Vec::new(),
             };
+            // Without its fakes and its files of tests, the code is what a
+            // build takes. With them, it has to check too.
+            let left_out = read.faked.has_fakes || desc.source.leaves_out_tests();
             let mut called: Vec<String> = desc
                 .called_by_glue()
                 .iter()
@@ -1523,12 +1548,14 @@ pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Check
                 todos: todos(),
                 called: Some(called),
                 with_tests: None,
+                tests: desc.source.is_for_tests().then(|| TestCode {
+                    source: desc.source.clone(),
+                    blocks: code,
+                    world: Some((desc.clone(), read.faked.fakes)),
+                }),
                 mistakes,
-                checker,
+                checker: Rc::new(checker),
             };
-            // Without its fakes and its files of tests, the code is what a
-            // build takes. With them, it has to check too.
-            let left_out = read.faked.has_fakes || desc.source.leaves_out_tests();
             if left_out && !desc.source.is_for_tests() {
                 let tests = Descriptor {
                     source: desc.source.for_tests(),
@@ -1699,7 +1726,7 @@ fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_stat
     // the world passes copies.
     let gives_stream = matches!(want.ty.erased(), Ty::Fn(_, ret, _) if matches!(&*ret, Ty::Named(n, _) if &**n == crate::check::STREAM));
     for (i, param) in func.params.iter().enumerate() {
-        let is_borrow = matches!(param, AbiType::Borrow(_));
+        let is_borrow = desc.lends(param);
         let moves = !is_borrow && checker.affine(&desc.squire_type(param));
         match (moves, code.params.get(i).is_some_and(|p| p.own)) {
             (true, false) => return Some(Misfit::Lends(i + 1)),
@@ -1888,7 +1915,7 @@ fn check_file_in(desc: &Descriptor, checker: &mut Checker, all: bool) -> Result<
     let fakes = &read.faked.fakes;
     typed(wrong_fakes(desc, fakes))?;
     let preamble = desc.preamble(fakes).map_err(Found::Message)?;
-    let mut world = desc.checked_world();
+    let mut world = desc.checked_world(fakes);
     let in_preamble = |e: Refusal, text: &str| {
         Found::Message(format!(
             "{} in the code for the world's imports\n{text}",

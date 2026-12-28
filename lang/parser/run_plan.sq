@@ -11,7 +11,7 @@ use @/notes/Note
 use @/own/map_types
 use @/rules/KEEPER
 use @/run_builtins/{Known as Builtin, all_builtins}
-use @/run_code/{Code, FITS, FITS_NOT, Gives, Global, Held, Owning, Place, Step, Way}
+use @/run_code/{Code, Ending, FITS, FITS_NOT, Gives, Global, Held, Owning, Place, Places, Step, Way}
 use @/scope/owner_of
 use @/run_value/{ERR, Kind, NONE, OK, SOME, Shape}
 use @/tree/{Claim, Expr, Function, Maker, Name, Op as Sign, Pattern, Stmt, StmtKind}
@@ -284,7 +284,7 @@ pub fn Expr.ty(self) -> Ty { self.note.ty.unwrap_or(Ty.Nil).unlent() }
 /// End what the code holds past the first `from`, as it leaves.
 pub fn Plan.leave(self, from: Int) {
     if self.held.len() > from {
-        self.emit_stop(.Flow(.End(self.held.iter().skip(from).to_list())))
+        self.emit_stop(.Flow(.End(Ending { held: self.held.iter().skip(from).to_list() })))
     }
 }
 
@@ -369,10 +369,13 @@ pub fn Plan.discarded_block(self, body: List<Stmt>) -> Result<Nil, Str> {
     })
 }
 
+/// Drop what is in the places, the last first.
+pub fn Plan.drop_places(self, all: List<Int>) { self.emit(.Change(.Keep(.Drop(Places { all })))) }
+
 /// Drop what `expr` gave, which is at the place, if that is anything to drop.
 pub fn Plan.drop_made(self, expr: Expr, at: Int) {
     if self.may_own(expr.ty()) {
-        self.emit(.Change(.Keep(.Drop([at]))))
+        self.drop_places([at])
     }
 }
 
@@ -630,7 +633,7 @@ fn Plan.assign_name(self, name: Str, ty: Ty, op: Option<Sign>, value: Expr) -> R
             }
             self.emit(.Copy { from: new, to: at })
             if owns {
-                self.emit(.Change(.Keep(.Drop([old]))))
+                self.drop_places([old])
             }
         }
         Some(Known { at, .. }) => {
@@ -643,7 +646,7 @@ fn Plan.assign_name(self, name: Str, ty: Ty, op: Option<Sign>, value: Expr) -> R
             }
             self.emit(.Change(.Boxed { box: at, from: new }))
             if owns {
-                self.emit(.Change(.Keep(.Drop([old]))))
+                self.drop_places([old])
             }
         }
         None => {
@@ -674,7 +677,7 @@ fn Plan.assign_field(self, object: Expr, field: Str, op: Option<Sign>, value: Ex
     }
     self.emit(.Change(.Field { of, at, from: new }))
     if self.may_own(ty) {
-        self.emit(.Change(.Keep(.Drop([new]))))
+        self.drop_places([new])
     }
     // A method's own object is checked when it returns.
     if object.variable() != Some("self") {

@@ -167,6 +167,8 @@ interface syntax {
     /// whether that has to be there to call it, or to be missing.
     optional: list<tuple<string, string, bool>>,
     imports: list<%import>,
+    /// The logs of the fakes, of those whose tests read them.
+    logs: list<log>,
   }
 
   /// What it is compiled with, besides its code.
@@ -245,19 +247,22 @@ interface syntax {
   record %import {
     /// `Clock.now`.
     name: string,
-    params: list<import-param>,
+    /// It as code, without a body: `fn Clock.now() -> U64`.
+    signature: string,
+    /// The parameters that a call has to name.
+    named: list<string>,
     /// Whether it can wait.
     is-async: bool,
+    /// The parameters that go in the log of its interface's fake, if its calls do.
+    recorded: option<list<string>>,
   }
 
-  record import-param {
-    name: string,
-    /// Whether a call has to name it.
-    is-named: bool,
-    /// What it is if a call leaves it out, if one can: a constant, as code.
-    default: option<string>,
-    /// Whether a call can swap it with those beside it.
-    is-symmetric: bool,
+  /// The log of a fake that some test reads, `Clock.calls`.
+  record log {
+    /// The interface: `Clock`.
+    of: string,
+    /// The enum of its calls, which the code made for the imports defines: `Clock.Call`.
+    calls: string,
   }
 
   /// What to write instead of the text from `start` to `end`.

@@ -5,6 +5,7 @@ use @/rules/{claims_of, is_check, kept_by, made_by}
 use @/tree/Claim
 use @/auto_traits/auto_named
 use @/checker/Checker
+use @/fakes/NUMBER
 use @/known/{Body, Held, TraitInfo, TraitMethod, TypeInfo}
 use @/lexer/Pos
 use @/scope/{BUILT_IN_TYPES, method_parts, own_name}
@@ -466,11 +467,18 @@ fn TypeBody.types(self) -> List<Type> {
     all
 }
 
+/// Whether the code at `at` was made for a world's imports.
+pub fn Checker.is_made(self, at: Pos) -> Bool { at.line >= self.made_lines.0 && at.line < self.made_lines.1 }
+
+/// Whether the field of `def` is the number that its fake gives each (fakes.sq).
+fn Checker.numbers(self, def: TypeDef, field: Str) -> Bool {
+    field == NUMBER && def.defaults.iter().any(fn(d) { d.name == field && self.is_made(d.value.at) })
+}
+
 /// Give the type what its definition says it holds.
 fn Checker.define_body(self, def: TypeDef) -> Result<Nil, Str> {
     let name = def.name.means
-    let (from, to) = self.made_lines
-    if def.at.line < from || def.at.line >= to and let Some(field) = def.body.all_fields().iter().find(fn(f) { f.name.starts_with("__") }) {
+    if !self.is_made(def.at) and let Some(field) = def.body.all_fields().iter().find(fn(f) { f.name.starts_with("__") && !self.numbers(def, f.name) }) {
         return Err("{field.name}: names starting with __ are for the code made for a world's imports")
     }
     if def.body.types().iter().any(names_iter) {
@@ -668,7 +676,7 @@ fn Checker.set_defaults(self, defs: List<TypeDef>) -> Result<Nil, Str> {
         let info = self.known.types[name]
         let before = replace(self.generics, Generics { names: info.generics, bounds: info.bounds })
         for field in def.defaults {
-            if let .Record(fields) = info.body and let Some((_, ty)) = fields.iter().find(fn(f) { f.0 == field.name }) {
+            if let .Record(fields) = info.body and !self.numbers(def, field.name) and let Some((_, ty)) = fields.iter().find(fn(f) { f.0 == field.name }) {
                 self.constant(field.value, ty, field.name)?
             }
         }

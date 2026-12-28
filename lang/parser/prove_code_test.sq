@@ -1,5 +1,6 @@
 // Tests of the prover on programs that have a little of everything. In each, `sure` says what
 // is so, and here and there what only looks so.
+use @/checks_test/MAPS
 use @/compiling_test/session
 use @/prove_test/{found_in, outcomes}
 
@@ -277,7 +278,7 @@ test "what items and places hold" {
         r"places(c, Pair { xs: [], c }, Map())",
         "signs(1, 2.5, [])",
     ]
-    assert_eq(found_in(session(), program), ([("sure requires is", .InPart { right: 12, all: 16 })], (8, 10)))
+    assert_eq(found_in(session(more: MAPS), program), ([("sure requires is", .InPart { right: 12, all: 16 })], (8, 10)))
 }
 
 test "what items are in a loop" {

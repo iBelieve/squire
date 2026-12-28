@@ -33,9 +33,9 @@ fake Link {
     // How many frames the link took.
     var taken = 0
 
-    fn mac() -> Result<Bytes, Str> { if is_broken { Err("it is broken") } else { Ok(bytes("nearby")) } }
+    fn mac() { if is_broken { Err("it is broken") } else { Ok(bytes("nearby")) } }
 
-    fn send(frame: Bytes) -> Result<Bool, Str> {
+    fn send(frame) {
         if is_broken { return Err("it is broken") }
         if room == 0 { return if fails_when_full { Err("it is full") } else { Ok(false) } }
         room -= 1
@@ -76,7 +76,7 @@ fake Link {
         given = given + far.take_frames()
     }
 
-    fn receive() -> Result<Received, Str> {
+    fn receive() {
         if is_broken { return Err("it is broken") }
         asked += 1
         if is_noisy {
@@ -88,7 +88,7 @@ fake Link {
         Ok(Received { frames, so_far })
     }
 
-    fn arrival(seen: U64) -> Result<Nil, Str> {
+    fn arrival(seen) {
         await until is_broken || is_noisy || given.len() > 0 || seen != so_far
         if is_broken { Err("it is broken") } else { Ok(nil) }
     }
@@ -103,18 +103,18 @@ fake Link {
 }
 
 fake Entropy {
-    fn read(len: U32) -> Result<Bytes, Str> { Ok(bytes(int(len))) }
+    fn read(len) { Ok(bytes(int(len))) }
 }
 
 fake Clock {
     var time = u64(1_000_000_000)
 
-    fn now() -> U64 { time }
+    fn now() { time }
 }
 
 // Time passes only while someone waits for it.
 fake Timer {
-    fn wait_for(ns: U64) {
+    fn wait_for(ns) {
         let end = time + ns
         while time < end {
             time += min(end - time, 1_000_000)

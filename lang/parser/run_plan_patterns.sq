@@ -51,7 +51,7 @@ pub fn Plan.fits(self, pattern: Pattern, at: Int, ty: Ty, is_lent: Bool, misfit:
 /// Drop the parts that a match left out, the last first.
 pub fn Plan.drop_left_out(self, fit: Fit) {
     if fit.left_out.len() > 0 {
-        self.emit(.Change(.Keep(.Drop(fit.left_out))))
+        self.drop_places(fit.left_out)
     }
 }
 

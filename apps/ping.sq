@@ -151,7 +151,7 @@ test "labels name the size of an echo" {
 }
 
 fake Clock {
-    fn now() -> U64 { 0 }
+    fn now() { 0 }
 }
 
 // A pong whose counters count, and which gives `answer` to an echo, if there
@@ -161,11 +161,10 @@ fake Pong {
 
     resource Counter { var total: U64 }
 
-    fn nop() {}
-    fn echo(s: Str) -> Str { answer.unwrap_or(s) }
-    fn Counter.new(start: U64) -> Counter { Counter { total: start } }
+    fn echo(s) { answer.unwrap_or(s) }
+    fn Counter.new(start) { Counter { total: start } }
 
-    fn Counter.add(self, n: U64) -> U64 {
+    fn Counter.add(self, n) {
         self.total += n
         self.total
     }

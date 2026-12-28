@@ -76,6 +76,16 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Text that is not UTF-8, which SQLite lets through. It gives an error, because the language's Str cannot hold it.
 - Check it with SQLite's public sqllogictest files. The tests make up their own queries now.
 
+## JSON in Squire (`lib/json`)
+
+- Use it: nothing in the system does yet. Programs that call web APIs are first.
+- Let a record's field have another name in JSON, such as `maxTokens` for `max_tokens`. They are the same now.
+- Read a case of an enum that the program does not know, which a web API can add at any time, as one that keeps its name. It is an error now.
+- Read records with a `where`: a text that breaks it has to be an error, but making such a record stops the program. A type made from another, such as `type Port = U16 where self != 0`, can be read.
+- Read a list in JSON as a tuple.
+- Read text of more than 100,000 values, in parts as it comes. All of a text is in memory now.
+- Read and write faster. Rust's `serde_json` reads 800 KB as a value about twice as fast, and writes it several times as fast.
+
 ## Regular expressions (`lib/regex`)
 
 - Use it: nothing in the system does yet. The shell could search files with it.
@@ -129,12 +139,12 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Use `const` in `lang/parser` (its keyword list and map, and every top-level `let` of data), once the seed is made from a parser that knows it; then drop `Checker.data_lets` for the package `squire:parser`, which lets its lets of data stay lets.
 - Let `embed_bytes` and `embed_text` read files in the REPL and in the web compiler, which read none: there, a const that embeds a file is an error.
 - Check record layouts as the program is built: `comptime assert(OnDisk.SIZE == 1024, ...)` needs a way to ask a type its size (reflection, step 2 of the comptime design).
-- Let a function with a comptime type parameter be a method, or be written in an impl, a trait or a block. Only a function at the top level can have one now.
+- Let a function with a comptime type parameter be a method of one type, or be written in an impl, a trait or a block. Only a function at the top level can have one now, which can be of every type (`fn T.show<comptime T>(self)`).
 - Let a comptime type parameter have traits (`<comptime T: Show>`), and say a field's type (`f.type`). Each copy is checked with its own type, so neither is needed to be safe, but they would give a clearer error at the call.
-- Call a function with a comptime type parameter whose type is not in its arguments, like `field_names<Point>()`: calls give no type arguments yet, so T has to be the type of an argument.
+- Pass a function of every type as a value: `texts.iter().map(Point.from_json)`. It has to be called now.
+- Make `to_sqd(value)` in the prelude a function of every type, `value.to_sqd()`, and `T.from_sqd(text)` too in place of the compiler's own reader (`data_files.sq`). The seed reads the prelude, so it first has to be one that knows them (`tools/seed.sh`).
 - Show a function with a comptime type parameter as the REPL's prompt defines it, when the same input does not call it: only its copies go to the interpreter, so an input with none shows nothing.
 - Let a comptime type parameter be a function type, or a type that holds one (`named(fn(x: Int) { x })`). A copy's calls are checked as the function's, whose effects then do not line up with the copy's, so it is an error now.
-- Check what a call gives a function with a comptime parameter for its other type parameters, if that is a resource. Only the function's signature is looked at, not its copy, so `fn two<T>(own x: T, comptime n: Int) -> Nil { print(n); let p = (x, x); drop(p) }` can copy a File, and one that returns something else is refused for the wrong reason.
 - Let `break` and `continue` inside a `comptime for` mean the code for one field (`continue` skips to the next field). Each field gets its own copy of the code, with no loop around it, so they are errors now unless a loop inside the `comptime for` holds them.
 - At the REPL's prompt, call a copy that can suspend of a function from an earlier input: its calls were checked as the function's, which had no code then, so it is an error now (define the function again in that input).
 - Let a comptime parameter be a list or a record, and take its value from what a `const` that calls a function was built to (the checker works out literals, consts of them, and operators on those, as it checks).
@@ -183,7 +193,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - See that a function is pure when a closure of its changes only what the function made and passes to it, as in `xs.iter().reduce(StrBuilder(), fn(b, x) { b.push(x); b })`. It counts as not pure now.
 - See what a function in a global `let` does. A call of one counts as not pure now, whatever it does.
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
-- Make the tests of the checker in `lang/parser` quicker. Each one checks a small prelude first, which the interpreter takes most of a second for. Tests could share what a `lazy let` makes.
 - Name the functions of components, so that profiles and backtraces show more than numbers. Programs have a name section, but a world's component leaves it out: it would make its WebAssembly 10 to 20% larger. It could be an option of `squire-mkimage`.
 - Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
@@ -194,10 +203,12 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Wake only the tasks whose condition may have changed. Now each task in an `await until` or waiting for a `Lock` looks again after each turn of another task.
 - `squire fix` leaves a dropped value of one of the program's own functions as it is, even if the function changes something: the value may say how that went, and nothing in the code tells which do. A way for a function to say that its value may be dropped would.
 - Say why a variable of a `fake` cannot use a top-level `let` of the file: it is set before them, since they can call the fake. The error only says that the `let` is not defined, or has no value yet.
+- Put in the log of a `fake` (`Egress.calls`) what it leaves out now: Streams, resources held in a list or record, and the end of a resource, its `drop`.
 - Give `U8x16` more to do, each once some code needs it: writing 16 bytes into Bytes, arithmetic, picking bytes by a table, comparing with another `U8x16`, and wider parts such as four U32s. Checksums, ciphers and drawing need those. It only searches now.
 - Use `U8x16` where the prelude and the compiler's lexer search text one byte at a time (`byte_find`, comments, names), once the seed knows the type. Measure it on a Raspberry Pi too: the numbers so far are from x86.
 - Let a contract pass a record or an enum of another package's interface, as it can a resource. It has to define its own now.
-- Let a call lend a resource inside a list or a record.
+- Let a contract of a package both lend and give away the same record or enum type that holds a resource. WIT says in the type itself whether the resource is lent, so the package needs a type for each now.
+- Let a Rust component be lent resources inside a list. `wit-bindgen` 0.64.1 makes code for that which does not compile: it keeps one handle for the whole list. A record or an enum that is not in a list works.
 - End the loan of a shared buffer when its caller cancels the call. The callee can use it until its call ends now, even if the caller gave the buffer to another component since.
 
 ## Graphics (`components/compositor`, `components/paint`, `drivers/virtio-gpu.sq`, `drivers/virtio-input.sq`)
@@ -234,6 +245,12 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 ## The network stack (`components/netstack`)
 
 - Speak IPv6.
+
+## Fuzzing (`crates/fuzz`)
+
+- Make up what a component says to the kernel, too: handles it does not have, lengths and lists that are wrong, calls that it stops waiting for, in any order. `crates/fuzz` only makes up what comes from the network. The links between components (`crates/link`) and the virtqueues are where a component that was taken over would try to get out.
+- Notice code that copies the same bytes again and again. The fuzzer counts steps, and copying a long list is one, so a server that makes Squire do that a lot goes unnoticed. The one such place found so far, in `lib/tls`, was found by reading.
+- Fuzz SFTP (`components/sftp`). Only those who are logged in can talk to it.
 
 ## The shell and SSH
 

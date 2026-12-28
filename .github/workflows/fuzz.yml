@@ -1,0 +1,44 @@
+# Looks for bytes from the network that Squire's code does not take well
+# (crates/fuzz), with other ones each night. CI tries the ones that are kept.
+name: Fuzzing
+
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: How long to look for faults of each target
+        default: "600"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: fuzzing
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p squire-fuzz
+      - name: Look for faults
+        # As many at once as the runner has cores. The seed is in what it prints,
+        # and what it finds comes to the same input with that.
+        env:
+          SECONDS_EACH: ${{ inputs.seconds || '600' }}
+          SEED: ${{ github.run_id }}
+        run: >
+          printf '%s\n' dns http time x509 tls ssh netstack |
+          xargs -P "$(nproc)" -I TARGET
+          target/release/squire-fuzz TARGET --seconds "$SECONDS_EACH" --seed "$SEED"
+      - name: Keep the inputs with a fault
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: faults
+          path: target/fuzz/

@@ -176,6 +176,12 @@ left:
     number 8
     nobody has it
     ticket 8 is out of use
+    numbers 0
+    one is left, which goes on: 10
+    ticket 20 is out of use
+    played
+    ticket 10 is out of use
+    [10, 1]
     left ends
 stop-and-wait:
     job cleans up

@@ -1,0 +1,133 @@
+// Tests of reading and writing a program's own types.
+use @/value/{Finite, Json}
+
+type Port = U16 where self != 0
+
+enum Role { User, ToolUse }
+
+record Image { url: Str, width: Option<Int> }
+
+/// What a message holds, as web APIs write it: `{"type": "text", ...}`.
+enum Part { Text { text: Str }, Image(Image), LineBreak }
+
+record Message { role: Role, content: List<Part>, port: Port = 80, extra: Option<Map<Str, Json>> }
+
+record Limits { soft: Option<Int> = Some(5), hard: Option<Int> = None }
+
+record Tree { name: Str, children: List<Tree> = [] }
+
+record Numbers { a: Int, b: U8, c: S16, d: U64, e: Float, f: Finite }
+
+const MESSAGE = r#"{"role":"tool_use","content":[{"type":"text","text":"a\"b"},{"type":"image","url":"/x","width":7},{"type":"line_break"}],"port":443,"extra":{"n":[1,null]}}"#
+
+fn message() -> Message {
+    Message {
+        role: .ToolUse,
+        content: [.Text { text: "a\"b" }, .Image(Image { url: "/x", width: Some(7) }), .LineBreak],
+        port: 443,
+        extra: Some(Map.from([("n", Json.List([.Int(1), .Null]))].iter())),
+    }
+}
+
+test "a record is read and written" {
+    assert_eq(Message.from_json(MESSAGE), Ok(message()))
+    assert_eq(message().to_json(), MESSAGE)
+}
+
+test "fields can be in any order, left out, or more than the record has" {
+    let read = Message.from_json(r#" { "new" : {"role": [1, "x"]}, "content" : [ {"url": "u", "more": 1, "type": "image"} ], "r\u006fle" : "user" } "#)?
+    assert_eq(read, Message { role: .User, content: [.Image(Image { url: "u", width: None })], extra: None })
+    // A None is left out, but not of a list.
+    assert_eq(read.to_json(), r#"{"role":"user","content":[{"type":"image","url":"u"}],"port":80}"#)
+    let nulls = List<Option<Bool>>.from_json("[null, true]")?
+    assert_eq((nulls, nulls.to_json()), ([None, Some(true)], "[null,true]"))
+    let image = Image.from_json(r#"{"url": "", "width": null}"#)?
+    assert_eq(image.width, None)
+}
+
+test "a type can hold itself" {
+    let tree = Tree.from_json(r#"{"name": "a", "children": [{"name": "b"}, {"name": "c", "children": []}]}"#)?
+    assert_eq(tree.children.iter().map(fn(child) { child.name }).to_list(), ["b", "c"])
+    assert_eq(tree.children[0].to_json(), r#"{"name":"b","children":[]}"#)
+}
+
+test "numbers of each kind" {
+    let text = r#"{"a":-9223372036854775808,"b":255,"c":-32768,"d":18446744073709551615,"e":2.0,"f":-0.5}"#
+    let read = Numbers.from_json(text)?
+    assert_eq(read, Numbers { a: -9223372036854775807 - 1, b: 255, c: -32768, d: 0xffff_ffff_ffff_ffff, e: 2.0, f: -0.5 })
+    assert_eq(read.to_json(), text)
+    let whole = List<U32>.from_json("[1.0, 2e3, 4294967295]")?
+    assert_eq(whole, [1, 2000, 4294967295])
+    let big = List<U64>.from_json("[0, 9999999999999999999, 1e3, 1000000000000000000]")?
+    assert_eq(big, [0, 9999999999999999999, 1000, 1000000000000000000])
+    let floats = List<Float>.from_json("[1, -2.5e1]")?
+    assert_eq(floats, [1.0, -25.0])
+}
+
+/// The error of reading `text` as a Message.
+fn message_error(text: Str) -> Str {
+    let read = Message.from_json(text)
+    match read {
+        Ok(message) => "{message}",
+        Err(why) => why,
+    }
+}
+
+test "what does not fit says where" {
+    for (text, why) in [
+        ("[]", "the value: expected an object, found a list"),
+        (r"{", "line 1, column 2: expected a field's name in quotes, found the end"),
+        (r#"{"role": "user"}"#, r#"the value: has no field "content""#),
+        (r#"{"role": "admin", "content": []}"#, r#"/role: expected "user" or "tool_use", found "admin""#),
+        (r#"{"role": null, "content": []}"#, r#"/role: expected "user" or "tool_use", found null"#),
+        (r#"{"role": "user", "content": {}}"#, "/content: expected a list, found an object"),
+        (r#"{"role": "user", "content": [{"type": "line_break"}, 5]}"#, "/content/1: expected an object, found 5"),
+        (r#"{"role": "user", "content": [{"text": ""}]}"#, r#"/content/0: has no field "type""#),
+        (r#"{"role": "user", "content": [{"type": "x"}]}"#, r#"/content/0/type: expected "text" or "image" or "line_break", found "x""#),
+        (r#"{"role": "user", "content": [{"type": "text", "text": true}]}"#, "/content/0/text: expected a string, found true"),
+        (r#"{"role": "user", "content": [], "port": 0}"#, "/port: expected a Port, found 0"),
+        (r#"{"role": "user", "content": [], "port": 65536}"#, "/port: expected a U16 (0 to 65535), found 65536"),
+        (r#"{"role": "user", "content": [], "port": null}"#, "/port: expected a whole number that fits in an Int, found null"),
+        (r#"{"role": "user", "role": "user", "content": []}"#, r#"line 1, column 18: the object has "role" already"#),
+        (r#"{"role": "user", "content": [], "extra": {"a": 1, "a": 1}}"#, r#"line 1, column 51: the object has "a" already"#),
+        (r#"{"role": "user", "content": [], "extra": {"a": 1e999}}"#, "line 1, column 48: this number is too big for a Float"),
+    ] {
+        assert_eq(message_error(text), why)
+    }
+    let maps = Map<Str, Map<Str, Bool>>.from_json(r#"{"a/b": {"~": 1}}"#)
+    assert_eq(maps, Err("/a~1b/~0: expected true or false, found 1"))
+}
+
+test "numbers that do not fit are errors" {
+    for text in ["1.5", "9223372036854775808", "\"1\"", "1e999", "[1]"] {
+        let read = Int.from_json(text)
+        assert(read is Err(_), text)
+    }
+    for text in ["-1", "18446744073709551616", "18446744073709551625", "99999999999999999999", "-1000000000000000000", "-100000000000000000", "0.5", "null"] {
+        let read = U64.from_json(text)
+        assert(read is Err(_), text)
+    }
+    let read = Float.from_json("1e999")
+    assert_eq(read, Err("the value: this number is too big for a Float"))
+}
+
+test "a whole number goes by its digits" {
+    let ints = List<Int>.from_json("[9007199254740993.0, -9223372036854775808.0, 9.223372036854775807e18, 120000000000000000000000E-22, -0.0, 0e99999999999999999999, 1e+2]")?
+    assert_eq(ints, [9007199254740993, -9223372036854775807 - 1, 9223372036854775807, 12, 0, 0, 100])
+    for text in ["4503599627370497.5", "0.99999999999999999999", "1e-400", "9223372036854775808.0", "-9223372036854775809.0", "1e20", "1e9223372036854775807", "1e-9223372036854775808", "1e99999999999999999999"] {
+        let read = Int.from_json(text)
+        assert(read is Err(_), text)
+    }
+    let sizes = List<U64>.from_json("[1.00000000000000000, 1.000000000000000000, 18446744073709551615.0, -0]")?
+    assert_eq(sizes, [1, 1, 0xffff_ffff_ffff_ffff, 0])
+}
+
+test "a None that is not the default is written" {
+    let limits = Limits { soft: None, hard: None }
+    assert_eq(limits.to_json(), r#"{"soft":null}"#)
+    assert_eq(Limits.from_json(limits.to_json()), Ok(limits))
+}
+
+test "names of cases" {
+    assert_eq((case_name("User"), case_name("ToolUse"), case_name("Http2")), ("user", "tool_use", "http2"))
+}

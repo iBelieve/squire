@@ -5,6 +5,7 @@ members = [
     "crates/compose",
     "crates/crypto-tests",
     "crates/engine",
+    "crates/fuzz",
     "crates/link",
     "crates/optional",
     "crates/runtime",

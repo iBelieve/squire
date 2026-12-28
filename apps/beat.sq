@@ -43,17 +43,11 @@ fn run(args: List<Str>) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-fake Timer {
-    var waited: List<U64> = []
-
-    fn wait_for(how_long: U64) {
-        await yield_now()
-        waited.push(how_long / millisecond)
-    }
-}
+fake Timer {}
 
 test "it waits before each tick and tock" {
     await run(["beat", "4"])?
+    let waited = Timer.calls.iter().map(fn(call) { match call { .WaitFor { ns } => ns / millisecond } }).to_list()
     assert_eq(waited.sort(), [300, 300, 300, 300, 500, 500])
     assert_eq(await run(["beat", "often"]), Err("not a number of ticks: often"))
 }

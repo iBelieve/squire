@@ -215,6 +215,8 @@ pub class Gen {
     var scratch: List<(Val, Int, Int)>,
     /// Locals that are lent a resource: never moved or dropped here.
     var lent: Set<Int>,
+    /// The locals of `var`s that are lent what they have, which can change.
+    var loans: Set<Int>,
     /// The function's name, for the name section and its closures' names.
     var name: Str,
     /// The first name of each local, for the name section.
@@ -252,6 +254,7 @@ pub fn Gen.new(c: Compiler, name: Str, copy: For, params: List<Val>, ret: Ty) ->
         reading: [],
         scratch: [],
         lent: Set(),
+        loans: Set(),
         name,
         local_names: Map(),
         writer: None,

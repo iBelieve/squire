@@ -103,3 +103,26 @@ fn pause() -> Int {
 }
 
 print(run(1, each: fn() { 2 }), await run("a", each: fn() { await pause() }))
+---
+// A copy suspends only if a function that it is passed does.
+fn T.with<comptime T>(self, g: fn(T) -> Int) -> Int { await g(self) }
+fn inner<comptime T>(x: T, g: fn(Int) -> Int) -> Int {
+    print(x)
+    await g(2)
+}
+fn outer<comptime T>(x: T, g: fn(Int) -> Int, h: fn(Int) -> Int) -> Int { await inner(x, g) + await h(1) + await inner(1, g) }
+fn plain<comptime T>(x: T, g: fn(Int) -> Int) -> fn(Int) -> Int {
+    print(x)
+    g
+}
+fn stays<comptime T>(x: T, g: sync fn(Int) -> Int) -> Int { inner(x, g) }
+
+fn slow(n: Int) -> Int {
+    await yield_now()
+    n
+}
+
+print("abc".with(fn(s) { s.byte_len() }), await 3.with(slow))
+print(await outer("a", g: slow, h: fn(n) { n }), await outer(1, g: fn(n) { n * 2 }, h: slow))
+print(outer("b", g: fn(n) { n * 2 }, h: fn(n) { n }))
+print(plain(1, fn(n) { n })(4), await plain("c", slow)(5), stays(2.5, fn(n) { n + 1 }))

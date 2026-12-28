@@ -27,7 +27,7 @@ fake Shells {
         var answers: U64,
     }
 
-    fn open(is_terminal: Bool) -> Result<Shell, Str> {
+    fn open(is_terminal) {
         await yield_now()
         opened += 1
         Ok(Shell { is_terminal, entered: None, left: 0, is_starting: false, is_stopping: false, is_over: false, is_ended: false, has_failed: false, answers: 0 })
@@ -42,7 +42,7 @@ fake Shells {
         Ok(Shown { text, doing, has_failed: self.has_failed, unread: bytes(0), number })
     }
 
-    fn Shell.typed(self, bytes: Bytes) -> Result<Shown, Str> {
+    fn Shell.typed(self, bytes) {
         let keys = bytes.utf8().ok_or("not text")?
         if keys == "!" { return Err("it trapped") }
         if keys == "\u{3}" {
@@ -55,17 +55,17 @@ fake Shells {
         await self.answer(keys)
     }
 
-    fn Shell.enter(self, line: Str) -> Result<Shown, Str> {
+    fn Shell.enter(self, line) {
         self.entered = Some(line)
         await self.answer("")
     }
 
-    fn Shell.end_input(self) -> Result<Shown, Str> {
+    fn Shell.end_input(self) {
         self.is_ended = true
         await self.answer("")
     }
 
-    fn Shell.more(self) -> Result<Shown, Str> {
+    fn Shell.more(self) {
         let Some(line) = take(self.entered) else {
             if replace(self.is_starting, false) { self.left = 1_000_000 }
             self.left = if replace(self.is_stopping, false) { 0 } else { max(self.left - 1, 0) }
@@ -91,7 +91,7 @@ fake Shells {
 
 /// A server that answers with what it gets, and breaks at `bad`.
 fake Sftp {
-    fn serve(own requests: Stream<Bytes, Str>) -> Result<Stream<Bytes, Str>, Str> { Ok(Sftp.answers(requests)) }
+    fn serve(requests) { Ok(Sftp.answers(requests)) }
 
     fn answers(own requests: Stream<Bytes, Str>) -> Stream<Bytes, Str> {
         for await part in requests {

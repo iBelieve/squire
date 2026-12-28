@@ -1,27 +1,51 @@
 // The functions of a file's fakes, as those they stand in for: how calls give their
-// arguments, and whether they let other tasks run.
+// arguments, whether they let other tasks run, and the logs that their calls go in.
 use @/lexer/Pos
 use @/package/{Placed, Problem, Program, made_code}
-use @/tree/{Expr, Function, Name, Param, Stmt}
+use @/tree/{Arg, Expr, FieldDef, FieldValue, Function, Name, Named, Param, Stmt, Type, TypeDef}
 use @/walk/any_node
 
 /// A function that the world of a file imports, as calls of it go.
 pub record Import {
     /// `Clock.now`.
     name: Str,
-    params: List<ImportParam>,
+    /// It as code, without a body: `fn Clock.now() -> U64`.
+    signature: Str,
+    /// The parameters that a call has to name.
+    named: List<Str>,
     /// Whether it can wait.
     is_async: Bool,
+    /// The parameters that go in the log of its interface's fake, if its calls do.
+    recorded: Option<List<Str>>,
 }
 
-pub record ImportParam {
-    name: Str,
-    /// Whether a call has to name it.
-    is_named: Bool,
-    /// What it is if a call leaves it out, if one can: a constant, as code.
-    default: Option<Str>,
-    /// Whether a call can swap it with those beside it.
-    is_symmetric: Bool,
+/// The log of a fake that some test reads, `Clock.calls`.
+pub record Log {
+    /// The interface: `Clock`.
+    of: Str,
+    /// The enum of its calls, which the code made for the imports defines: `Clock.Call`.
+    calls: Str,
+}
+
+/// What code calls the log of a fake.
+pub let LOG = "calls"
+
+/// The field of a fake's resource that says which one it is, for the log.
+pub let NUMBER = "__number"
+
+/// What the name of the function that puts calls of another in a log has before that one's.
+pub let NOTING = "__note_"
+
+/// The call that puts one of the import `name` in its fake's log: the code made for the
+/// imports has the function, as lang/src/fakes.rs says. What it is `given` is a parameter of
+/// the import and what the fake calls that, each: if its type is not the import's, the error
+/// is at the `fake`'s function.
+fn noting(name: Str, at: Pos, fake: Pos, given: List<(Str, Str)>) -> Expr {
+    let (of, short) = name.rsplit_once(".").unwrap_or(("", name))
+    let args = given.iter().map(fn(one) {
+        Arg { name: Some(Named { at, name: "{one.0}__" }), value: Expr.of(fake, .Var(Name.of(one.1))) }
+    }).to_list()
+    Expr.of(at, .Method { base: Expr.of(at, .Var(Name.of(of))), name: "{NOTING}{short}", args })
 }
 
 /// Why the fake's function `name` cannot wait.
@@ -33,16 +57,32 @@ fn cannot_wait(name: Str) -> Str {
 /// that they stand in for, and those for async ones let other tasks run first, as a call
 /// of another component does. The others cannot wait: the errors have every place where
 /// one does, which would otherwise show as an error of the code that calls it.
-pub fn Program.fit_fakes(self, imports: List<Import>) -> Result<Program, List<Problem>> {
+///
+/// Those with one of the `logs` put their calls in it. What that adds is on the line
+/// `line`, as if it were in the code made for the imports.
+pub fn Program.fit_fakes(self, imports: List<Import>, logs: List<Log>, line: U32) -> Result<Program, List<Problem>> {
+    let at = Pos { line, col: 1 }
     var faked: Set<Str> = Set()
+    var numbered: Set<Str> = Set()
     for fake in self.fakes {
         for one in fake.fns {
             faked.insert(one.name)
+        }
+        if logs.iter().any(fn(log) { log.of == fake.name }) {
+            for ty in fake.types {
+                if ty.is_resource {
+                    numbered.insert(ty.name)
+                }
+            }
         }
     }
     var problems: List<Problem> = []
     var stmts: List<Placed> = []
     for one in self.stmts {
+        if let .Type(def) = one.stmt.kind and numbered.contains(def.name.means) {
+            stmts.push(Placed { stmt: Stmt { kind: .Type(def.numbered(at)), ..one.stmt }, ..one })
+            continue
+        }
         let .Fn(def) = one.stmt.kind else {
             stmts.push(one)
             continue
@@ -64,10 +104,30 @@ pub fn Program.fit_fakes(self, imports: List<Import>) -> Result<Program, List<Pr
         if !of.is_async && waits(def.body) {
             wrong(cannot_wait(name))
         }
-        let body = if of.is_async { with_wait(fitted.body) } else { fitted.body }
+        var body = if of.is_async { with_wait(fitted.body) } else { list(fitted.body) }
+        // One with others is an error of the fake's, which is what to say.
+        if let Some(names) = of.recorded and Some(fitted.params.len()) == of.function().map(fn(wanted) { wanted.params.len() }) {
+            // Before it waits, so that calls are in the order they are made.
+            let note = noting(name, at, fake: one.stmt.at, given: names.iter().map(fn(param) { (param, of.param_of(fitted, param)) }).to_list())
+            body.insert(0, Stmt { at, end: line, public: false, kind: .Expr(note) })
+        }
         stmts.push(Placed { stmt: Stmt { kind: .Fn(Function { body, ..fitted }), ..one.stmt }, ..one })
     }
     if problems.len() > 0 { Err(problems) } else { Ok(Program { stmts, ..self }) }
+}
+
+/// The variable that the log is, which goes before what puts calls in it.
+pub fn Log.starts(self, at: Pos) -> Stmt {
+    let ty: Type = .Named { name: Name.of("List"), args: [.Named { name: Name.of(self.calls), args: [] }] }
+    Stmt { at, end: at.line, public: false, kind: .Let { name: Name.of("{self.of}.{LOG}"), ty: Some(ty), value: Expr.of(at, .List([])), mutable: true } }
+}
+
+/// The resource with a number: 1 for the first of the type that is made.
+fn TypeDef.numbered(self, at: Pos) -> TypeDef {
+    let .Resource(fields) = self.body else { return self }
+    let next = Expr.of(at, .Method { base: Expr.of(at, .Var(Name.of(self.name.means))), name: "__next", args: [] })
+    let number = FieldDef { name: NUMBER, ty: .Named { name: Name.of("Int"), args: [] }, mutable: false }
+    TypeDef { body: .Resource(fields + [number]), defaults: self.defaults + [FieldValue { name: NUMBER, value: next }], ..self }
 }
 
 fn waits(body: List<Stmt>) -> Bool {
@@ -84,12 +144,10 @@ fn with_wait(body: List<Stmt>) -> List<Stmt> {
 }
 
 /// The function with what calls of the import go by: its defaults, and which parameters
-/// it treats alike. Fails if it has others of its own, or other names.
+/// it treats alike. One that says no types has the import's, and only the parameters it
+/// wants. Fails if it has others of its own, or other names.
 fn Function.as_faked(self, import: Import) -> Result<Function, Str> {
-    // Its type is not the import's either then, which is what to say.
-    if self.params.len() != import.params.len() {
-        return Ok(self)
-    }
+    let Some(wanted) = import.function() else { return Ok(self) }
     let given = match self.params.iter().find(fn(p) { p.default is Some(_) }) {
         Some(param) => Some(param.name),
         None => self.symmetric.first(),
@@ -97,24 +155,69 @@ fn Function.as_faked(self, import: Import) -> Result<Function, Str> {
     if let Some(name) = given {
         return Err("{import.name} takes its arguments as the interface says: leave out what it says of {name}")
     }
-    var params: List<Param> = []
-    var symmetric: List<Str> = []
-    for (param, wanted) in self.params.iter().zip(import.params) {
-        if wanted.is_named && param.name != wanted.name && param.name != "_{wanted.name}" {
-            return Err("the interface has {import.name} with {wanted.name} where its fake has {param.name}: calls go by the interface's names, so use them here too")
-        }
-        params.push(Param { default: constant(wanted.default), ..param })
-        if wanted.is_symmetric {
-            symmetric.push(param.name)
-        }
+    let ret = if self.ret is None { wanted.ret } else { self.ret }
+    if is_method(self) != is_method(wanted) {
+        return Err(if is_method(wanted) { "{import.name} is a method, so its first parameter is self" } else { "{import.name} is no method, so it has no self" })
     }
-    Ok(Function { params, symmetric, ..self })
+    if !self.params.iter().any(fn(p) { p.ty is Some(_) }) {
+        let fitted = Function { params: self.untyped(import, wanted)?, ret, ..self }
+        return Ok(Function { symmetric: fitted.names_of(wanted), ..fitted })
+    }
+    // Its type is not the import's then, which is what to say.
+    if self.params.len() != wanted.params.len() {
+        return Ok(Function { ret, ..self })
+    }
+    var params: List<Param> = []
+    for (param, other) in self.params.iter().zip(wanted.params) {
+        if import.named.contains(other.name) && !param.is_for(other) {
+            return Err("the interface has {import.name} with {other.name} where its fake has {param.name}: calls go by the interface's names, so use them here too")
+        }
+        if param.ty is None && param.name != "self" {
+            return Err("give all the parameters of {import.name} their types, or none: then they are the interface's")
+        }
+        // The log needs what the fake drops.
+        params.push(Param { name: if param.name == "_" { "_{other.name}" } else { param.name }, default: other.default, ..param })
+    }
+    let fitted = Function { params, ret, ..self }
+    Ok(Function { symmetric: fitted.names_of(wanted), ..fitted })
 }
 
-/// The constant that the code `source` is.
-fn constant(source: Option<Str>) -> Option<Expr> {
-    match made_code(source?, 1) {
-        Err(_) => None,
-        Ok(stmts) => match stmts[0].kind { .Expr(value) => Some(value), _ => None },
+/// The import as a function that does nothing.
+fn Import.function(self) -> Option<Function> {
+    let stmts = made_code("{self.signature} {{ }}", 1).ok()?
+    match stmts.first() { Some(Stmt { kind: .Fn(def), .. }) => Some(def), _ => None }
+}
+
+/// What `fitted`, the import's fake, calls its parameter `name`.
+fn Import.param_of(self, fitted: Function, name: Str) -> Str {
+    let wanted = match self.function() { Some(def) => def.params, None => [] }
+    match wanted.iter().zip(fitted.params).find(fn(both) { both.0.name == name }) { Some((_, param)) => param.name, None => name }
+}
+
+fn is_method(def: Function) -> Bool { def.params.first().map(fn(p) { p.name }) == Some("self") }
+
+/// Whether it stands for the parameter `other`: one that is not used has a `_` first.
+fn Param.is_for(self, other: Param) -> Bool { self.name == other.name || self.name == "_{other.name}" }
+
+/// The parameters of `wanted`, the import as a function, with this one's names for those that it
+/// has. The others have a `_` first.
+fn Function.untyped(self, import: Import, wanted: Function) -> Result<List<Param>, Str> {
+    if let Some(param) = self.params.iter().find(fn(p) { !wanted.params.iter().any(fn(other) { p.is_for(other) }) }) {
+        let names = wanted.params.iter().map(fn(p) { p.name }).filter(fn(name) { name != "self" }).to_list()
+        let has = if names.len() == 0 { "no parameters" } else { names.join(", ") }
+        return Err("the interface has {import.name} with {has}, and its fake has {param.name}: one that says no types goes by the interface's names")
     }
+    Ok(wanted.params.iter().map(fn(other) {
+        match self.params.iter().find(fn(p) { p.is_for(other) }) {
+            Some(param) => Param { name: param.name, owned: param.owned || other.owned, ..other },
+            None => Param { name: "_{other.name}", ..other },
+        }
+    }).to_list())
+}
+
+/// What this one calls the parameters that `wanted` treats alike.
+fn Function.names_of(self, wanted: Function) -> List<Str> {
+    wanted.symmetric.iter().map(fn(name) {
+        match self.params.iter().zip(wanted.params).find(fn(both) { both.1.name == name }) { Some((param, _)) => param.name, None => name }
+    }).to_list()
 }

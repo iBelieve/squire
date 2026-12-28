@@ -2,6 +2,7 @@
 use @/refined/UNNAMED
 use @/builtins/builtin
 use @/checker/Checker
+use @/fakes/LOG
 use @/generic/Use
 use @/known/{Body, TypeInfo}
 use @/literals/UnknownResult
@@ -126,6 +127,9 @@ fn Checker.not_a_value(self, name: Str) -> Str {
             .Record(_) | .Refined(_) => "{name} is a type: make one with {name} {{ ... }}",
             .Enum(_) => "{name} is a type: make one with one of its cases, like {case_of(name, info.body)}",
         }
+    }
+    if let Some((of, short)) = name.rsplit_once(".") and short == LOG {
+        return "{name} is the log of a fake, which only tests have: a fake {of} {{ ... }} stands in for the interface there"
     }
     // Only a module's name has a path, and what it names is there.
     if name.contains("/") {

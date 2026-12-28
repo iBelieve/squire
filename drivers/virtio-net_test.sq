@@ -10,25 +10,25 @@ fake Device {
     // How long each wait was for.
     var waits: List<U64> = []
 
-    fn features() -> U64 { offers }
+    fn features() { offers }
 
-    fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Virtqueue.Queue>, Str> {
+    fn start(queue_sizes) {
         assert_eq(queue_sizes.len(), 2)
         Ok([Virtqueue.Queue { chains: [] }, Virtqueue.Queue { chains: [] }])
     }
 
-    fn read_config(offset: U32, _width: U8) -> U32 { offset + 0x10 }
+    fn read_config(offset) { offset + 0x10 }
 }
 
 fake Virtqueue {
     resource Queue { var chains: List<List<Part>> }
 
-    fn Queue.submit(self, own chain: List<Part>) -> U32 {
+    fn Queue.submit(self, chain) {
         self.chains.push(chain)
         u32(1)
     }
 
-    fn Queue.poll(self) -> Option<Used> {
+    fn Queue.poll(self) {
         if self.chains.len() == 0 {
             return None
         }
@@ -49,7 +49,7 @@ fake Virtqueue {
         Some(Used { token: u32(1), written: u32(written), buffers: [part.buffer] })
     }
 
-    fn Queue.wait_up_to(self, timeout_ns: U64) {
+    fn Queue.wait_up_to(self, timeout_ns) {
         waits.push(timeout_ns)
         await yield_now()
     }
@@ -58,11 +58,11 @@ fake Virtqueue {
 fake Dma {
     resource Buffer { var bytes: Bytes }
 
-    fn allocate(size: U32) -> Result<Buffer, Str> { Ok(Buffer { bytes: bytes(int(size)) }) }
+    fn allocate(size) { Ok(Buffer { bytes: bytes(int(size)) }) }
 
-    fn Buffer.read(self, offset: U32, len: U32) -> Bytes { self.bytes[int(offset)..int(offset + len)] }
+    fn Buffer.read(self, offset, len) { self.bytes[int(offset)..int(offset + len)] }
 
-    fn Buffer.write(self, offset: U32, data: Bytes) { self.bytes.set_bytes(int(offset), data) }
+    fn Buffer.write(self, offset, bytes) { self.bytes.set_bytes(int(offset), bytes) }
 }
 
 /// What the card writes for a frame of `size` bytes, each of them `byte`.

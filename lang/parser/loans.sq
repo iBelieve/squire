@@ -51,6 +51,7 @@ pub fn LentPlace.is_reached_by(self, place: Place) -> Bool {
 /// The places that the value of `expr`, which was just checked, is lent from, if it is a loan.
 fn Checker.loan_of(self, expr: Expr) -> Option<List<Place>> {
     match expr.kind {
+        .Call { callee: Expr { kind: .Case(_), .. }, .. } => self.lent_parts(expr),
         .Call { .. } | .Method { .. } => expr.note.lent_from,
         .Await(inner) | .Try(inner) => inner.note.lent_from,
         // Part of a loan that nothing has a name for.
@@ -63,7 +64,7 @@ fn Checker.loan_of(self, expr: Expr) -> Option<List<Place>> {
         }
         .IfAll { all, otherwise } => all_of([all.note.lent_from, otherwise.note.lent_from]),
         .Match { arms, .. } => all_of(arms.iter().map(fn(arm) { arm.body.note.lent_from }).to_list()),
-        _ => None,
+        _ => self.lent_parts(expr),
     }
 }
 
@@ -83,6 +84,8 @@ fn all_of(loans: List<Option<List<Place>>>) -> Option<List<Place>> {
 pub fn Checker.note_loan(self, expr: Expr) {
     let from = self.loan_of(expr)
     expr.note.lent_from = from
+    // The list itself has no owner either.
+    expr.note.is_new = from is Some(_) && expr.kind is .List(_)
     if from is Some(_) {
         expr.note.is_lent = true
         if (expr.kind is .Field { .. } | .Index { .. }) {
@@ -131,7 +134,7 @@ fn Checker.lends_result(self) -> Bool { match self.functions.last() { Some(f) =>
 
 /// Whether what is at `place` stays there after the function being checked returns: it was
 /// lent to the function, or is a global's.
-fn Checker.outlasts(self, place: Place) -> Bool { self.outlasts_from(place, self.scopes.len()) }
+pub fn Checker.outlasts(self, place: Place) -> Bool { self.outlasts_from(place, self.scopes.len()) }
 
 /// `outlasts` for a place that the outer `depth` scopes know. Loops in each other call their items the same (`LOOP_ITEM`).
 fn Checker.outlasts_from(self, place: Place, depth: Int) -> Bool {
@@ -198,11 +201,18 @@ pub fn Checker.moves_loan(self, expr: Expr, ty: Ty, through: Bool) -> Result<Boo
         return Ok(true)
     }
     if through and let Some(places) = self.named_loan(expr) {
-        let around = self.around_scope(places).map_err(fn(name) { "{own_name(name)} ends with this block, so what is lent from it cannot leave the block" })?
-        expr.note.lent_from = Some(around)
+        expr.note.lent_from = Some(places)
+        self.leaves_block(expr)?
         return Ok(true)
     }
     if expr.note.lent_from is Some(_) { Err(cannot_keep(expr)) } else { Ok(false) }
+}
+
+/// The loan `expr` leaves the innermost block as its value: it is lent from what is around that.
+pub fn Checker.leaves_block(self, expr: Expr) -> Result<Nil, Str> {
+    let around = self.around_scope(expr.note.lent_from.unwrap_or([])).map_err(fn(name) { "{own_name(name)} ends with this block, so what is lent from it cannot leave the block" })?
+    expr.note.lent_from = Some(around)
+    Ok(nil)
 }
 
 /// The places that `expr` is lent from, as the value of a block: a name for something lent is a
@@ -272,42 +282,37 @@ pub fn Checker.can_name_loan(self, name: Str, value: Expr, ty: Ty, is_var: Bool)
 
 /// `expr` is what a function with a `lent` result gives: note that, for each part that makes
 /// the value.
-pub fn Expr.mark_result(self) {
-    let note = self.note
-    note.is_lent = true
-    note.is_result = true
-    match self.kind {
-        .Block(body) | .Body(body) | .Defer { body, .. } | .Timed { body, .. } => mark_last(body),
-        .If { then, otherwise, .. } => {
-            mark_last(then)
-            if let Some(other) = otherwise {
-                other.mark_result()
-            }
-        }
-        .IfAll { all, otherwise } => {
-            all.mark_result()
-            otherwise.mark_result()
-        }
-        .Match { arms, .. } => for arm in arms { arm.body.mark_result() },
-        .Call { callee: Expr { kind: .Case(_), .. }, args } => for arg in args { arg.value.mark_result() },
-        .Record { fields, .. } => for field in fields { field.value.mark_result() },
-        .Tuple(parts) => for part in parts { part.mark_result() },
-        _ => {}
+pub fn Checker.mark_result(self, expr: Expr) {
+    expr.note.is_lent = true
+    expr.note.is_result = true
+    if expr.kind is .List(_) {
+        // It can have loans in it, and what is made for it.
+        self.mark_lends(expr)
+        return nil
+    }
+    for part in self.made_of(expr) {
+        self.mark_result(part)
     }
 }
 
 /// `mark_result` for the last line of a block.
-pub fn mark_last(body: List<Stmt>) { if let Some(value) = last_value(body) { value.mark_result() } }
+pub fn Checker.mark_last(self, body: List<Stmt>) { if let Some(value) = last_value(body) { self.mark_result(value) } }
 
 /// Fail unless the function being checked can lend `expr`, of the type `ty`, which is (part of)
 /// what it gives.
 fn Checker.lends_out(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
+    let is_owner = match expr.kind { .Record { maker, .. } => self.makes_resource(maker), _ => false }
     match expr.kind {
+        // Its parts would end with it.
+        _ if is_owner => {}
         // Their parts are checked as they are.
         .Block(_) | .Body(_) | .Defer { .. } | .Timed { .. } | .If { .. } | .IfAll { .. } | .Match { .. } | .Case(_) | .Tuple(_) | .Record { .. } | .Call { callee: Expr { kind: .Case(_), .. }, .. } => return Ok(nil),
         _ => {}
     }
     if let Some(places) = expr.note.lent_from {
+        for place in places {
+            self.gives_loan(place)
+        }
         return match places.iter().find(fn(place) { !self.outlasts(place) }) {
             Some(place) => Err("what {expr.lender()} gives is lent from {place.shown()}, which ends with this function, so this function cannot lend it on"),
             None => Ok(nil),
@@ -316,6 +321,7 @@ fn Checker.lends_out(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
     if expr.is_place() {
         expr.note.borrows = true
         let Some(place) = expr.place() else { return Ok(nil) }
+        self.gives_loan(place)
         if self.outlasts(place) {
             return Ok(nil)
         }

@@ -119,8 +119,9 @@ pub enum ContractKind {
 pub record Doc { of: Str, text: Str }
 
 /// `Clock.now` or `available Clock` in the code, `Clock`
-/// being an interface or a type, and whether it is a test's or a fake's.
-pub record Mention { at: Pos, of: Str, name: Str, tested: Bool }
+/// being an interface or a type, and whether it is a test's or a fake's. Or `Clock.calls`,
+/// the log of a fake.
+pub record Mention { at: Pos, of: Str, name: Str, tested: Bool, is_log: Bool = false }
 
 /// Statements in braces are a list of these.
 pub record Stmt {
@@ -243,6 +244,9 @@ pub record Function {
     of_layout: Bool,
     /// The built-in function that it only calls, if it stands for one.
     builtin: Option<Str>,
+    /// Whether it is a function of every type: `fn T.to_json<comptime T>(self)`, whose name is
+    /// `to_json`. Code calls it as `x.to_json()`, where a `use` line or the file has it.
+    for_all: Bool = false,
     note: FunctionNote,
     at: Pos,
     start: U32,
@@ -293,6 +297,8 @@ pub enum ExprKind {
     Str(Str),
     List(List<Expr>),
     Var(Name),
+    /// A type that says what it is of, `List<Str>`, for a function of it: `List<Str>.f()`.
+    TypeOf(Type),
     /// One that holds a value is what a Call calls.
     Case(CaseName),
     /// A name that is a call's argument or a list's item, and is not a

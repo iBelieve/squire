@@ -6,3 +6,28 @@
 told 3
 [Parsed { words: ["a", "bb", "ccc"], longest: 3, kind: Short }, Parsed { words: ["comptime", "calls"], longest: 8, kind: Long(8) }] bb 3
 true
+---
+3
+closed 1
+3
+1 a
+looks
+box
+closed 2
+4
+Int 1 3
+Str a 6
+3 5
+through 7
+1
+2
+closed 4
+4
+closed 5
+closed 6
+true false
+[7]
+2
+closed 7
+closed 8
+closed 3

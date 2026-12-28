@@ -105,3 +105,58 @@ fn both() -> List<Parsed> { [parsed("a bb ccc"), parsed("comptime calls")] }
 
 print(both(), parsed("a bb ccc").words[1], told(3))
 print(parsed("one") == parsed("one"))
+---
+// A copy can be given a resource for a type parameter that is not comptime, if its code is right
+// with one: each is dropped once.
+resource Door { n: Int }
+fn Door.drop(self) { print("closed {self.n}") }
+resource Box<T> { held: T }
+fn Box<T>.drop(self) -> Nil { print("box") }
+fn Box<T>.inside(self) -> lent T { self.held }
+fn look<T>(_x: T) -> Nil { print("looks") }
+
+fn same<T>(own x: T, comptime n: Int) -> T {
+    print(n)
+    x
+}
+
+fn boxed<T>(own x: T, comptime n: Int) -> Int {
+    let b = Box { held: x }
+    look(b.inside())
+    n
+}
+
+fn mixed<comptime A, B>(a: A, own b: B, read: sync fn(B) -> Int) -> B {
+    print(A.name, a, read(b))
+    b
+}
+
+// Passes it on, itself generic; the other way round, a copy passes one on too.
+fn on<T>(own x: T) -> T { same(same(x, n: 1), n: 2) }
+fn through<T>(own x: T, comptime n: Int) -> T {
+    print("through {n}")
+    on(x)
+}
+
+fn some<T>(own x: T, comptime keep: Bool) -> Option<T> {
+    if keep { Some(x) } else { None }
+}
+
+fn firsts<T>(xs: List<T>, comptime n: Int) -> Iter<T> {
+    for (i, x) in xs.iter().enumerate() {
+        if i < n { yield x }
+    }
+}
+
+fn main() {
+    print(same(Door { n: 1 }, n: 3).n, same("a", n: 3))
+    print(boxed(Door { n: 2 }, n: 4))
+    let third = mixed(1, Door { n: 3 }, fn(d) { d.n })
+    print(third.n, mixed("a", 5, fn(n) { n + 1 }))
+    print(through(Door { n: 4 }, n: 7).n)
+    print(some(Door { n: 5 }, keep: true) is Some(_), some(Door { n: 6 }, keep: false) is Some(_))
+    let doors = [Door { n: 7 }, Door { n: 8 }]
+    print(firsts(doors, n: 1).map(fn(d) { d.n }).to_list())
+    print(firsts(doors, n: 2).count())
+}
+main()

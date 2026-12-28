@@ -5,6 +5,7 @@
 // something gives it a resource there. At a prompt each is checked at once: its code is made ready to run before a later input gives
 // it one.
 use @/checker/{Checker, User}
+use @/comptime/copy_of
 use @/exprs/holds_iter
 use @/known/{Ask, Known, TypeParam}
 use @/lexer/Pos
@@ -90,7 +91,8 @@ pub fn Checker.check_instances(self) -> Result<Nil, Str> {
         if holds_iter(self.unknowns.resolve_deep(one.ty)) {
             return Err("generic functions cannot take an Iter ({self.shown(one.ty)}): an Iter is used where it is made")
         }
-        if self.is_affine(one.ty) {
+        // What a call gives a function with comptime parameters is given to a copy of it (`note_copy_given`).
+        if self.is_affine(one.ty) && !self.comptime.fns.contains_key(one.of.function) {
             self.given.push(one)
         }
     }
@@ -131,12 +133,12 @@ pub fn Checker.check_given(self, program: List<Stmt>) -> Result<Nil, Str> {
     let trial = self.trial()
     // The prelude is a whole too: `try_all` checks the rest of it for a prompt.
     let is_whole = self.in_prelude || self.comptime.in_files
-    var has_copies = false
     for stmt in program {
         let .Fn(def) = stmt.kind else { continue }
         let Some(global) = self.known.globals.get(def.title()) else { continue }
         let count = global.scheme.params.len()
-        if count == 0 {
+        // The code of one with comptime parameters is in its copies.
+        if count == 0 || def.is_comptime() {
             continue
         }
         let generic = Generic { def, ty: global.scheme.ty, trial, moves: [None].repeat(count), lends: [None].repeat(count) }
@@ -144,19 +146,14 @@ pub fn Checker.check_given(self, program: List<Stmt>) -> Result<Nil, Str> {
         if !is_whole {
             generic.try_all()
         }
-        has_copies = has_copies || def.is_copy()
-    }
-    // What calls give a copy of a function with comptime parameters is noted as given to that function, whose code is left out.
-    if has_copies {
-        self.known.try_all()
     }
     for one in self.given {
         let refused = if one.how == .Call { self.refusal(one.of) } else { Some(not_called(one.of.function, one.how)) }
         let Some(why) = refused else { continue }
         self.at = one.at
-        let f = one.of.function
+        let (f, copy) = match copy_of(one.of.function) { Some((of, _)) => (of, " (in {one.of.function})"), None => (one.of.function, "") }
         let lent = if one.of.is_lent { " that it is only lent" } else { "" }
-        return Err("{f} cannot take a resource{lent} ({self.shown(one.ty)}): {why}")
+        return Err("{f} cannot take a resource{lent} ({self.shown(one.ty)}): {why}{copy}")
     }
     Ok(nil)
 }
@@ -174,6 +171,7 @@ fn Checker.trial(self) -> Checker {
     trial.optional = self.optional.copy()
     trial.faked = self.faked.copy()
     trial.consts = self.consts.copy()
+    trial.comptime.fns = self.comptime.fns.copy()
     trial.in_prelude = self.in_prelude
     trial.has_timer = self.has_timer
     trial.is_trial = true

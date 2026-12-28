@@ -192,6 +192,11 @@ fn Gen.call_async(self, glue: Glue, func: Crosses, import: Int, value: Int, regi
         self.emit_all([.LocalGet(value), RETURN])
         self.close()
     }
+    let listed = self.lent_lists(glue, func)
+    if listed.len() > 0 {
+        self.run("end_items")
+        self.drop_unused()
+    }
     self.emit(ELSE)
     self.run("region")
     self.emit(.LocalSet(region))
@@ -206,11 +211,13 @@ fn Gen.call_async(self, glue: Glue, func: Crosses, import: Int, value: Int, regi
         Ok(nil)
     })?
     self.emit_all([.LocalGet(status), .I32(RETURNED), I32_NE])
-    self.when(fn() {
+    self.when_so(fn() {
+        self.keep_items(listed)?
         self.emit_all([.LocalGet(status), .LocalGet(region)])
         self.run("wait_host")
         self.emit_all([.LocalGet(value), RETURN])
-    })
+        Ok(nil)
+    })?
     self.close()
     let Some(ty) = func.result else { return Ok(nil) }
     self.naming(func.name, fn() {
@@ -220,18 +227,43 @@ fn Gen.call_async(self, glue: Glue, func: Crosses, import: Int, value: Int, regi
     })
 }
 
+/// The parameters of an async import that are lent resources in lists, each with its type.
+fn Gen.lent_lists(self, glue: Glue, func: Crosses) -> List<(Int, Ty)> {
+    let has_list = fn(ty: Abi) { glue.abis.holds(ty, fn(part) { match part { .List(item) => glue.abis.lends(item), _ => false } }) }
+    func.params.iter().enumerate().filter(fn(param) { has_list(param.1) }).map(fn(param) { (param.0, glue.abis.squire(param.1)) }).to_list()
+}
+
+/// The call of the host's that was given these parameters is not done: it uses all that is in their
+/// lists until then, whatever happens to those.
+fn Gen.keep_items(self, listed: List<(Int, Ty)>) -> Result<Nil, Str> {
+    if listed.len() == 0 {
+        return Ok(nil)
+    }
+    let before = self.local(.I32)
+    self.emit_all([.GlobalGet(self.c.m.rt_global("lent_len")), .LocalSet(before)])
+    for (local, ty) in listed {
+        self.emit_all([.LocalGet(local), .Call(self.c.use_all(ty)?)])
+    }
+    self.emit(.LocalGet(before))
+    self.run("keep_items")
+    Ok(nil)
+}
+
 /// In the code of the async import `func`, the task that called it is to stop, and the call is
 /// cancelled if it can be. Or else it goes on with what it was lent, and once it is done, its
 /// result drops.
 fn Gen.leave_call(self, glue: Glue, func: Crosses, region: Int) -> Result<Nil, Str> {
     if func.can_cancel {
         self.run("cancel_call")
+        if self.lent_lists(glue, func).len() > 0 {
+            self.run("end_items")
+        }
         self.free_region(region)
         return Ok(nil)
     }
     let c = self.c
     let is_affine = fn(ty: Ty) { c.checker.is_affine(ty) }
-    let lent = func.params.iter().enumerate().filter(fn(param) { param.1 is .Borrow(_) }).map(fn(param) { (param.0, glue.abis.squire(param.1)) }).filter(fn(param) { is_affine(param.1) }).to_list()
+    let lent = func.params.iter().enumerate().filter(fn(param) { glue.abis.lends(param.1) }).map(fn(param) { (param.0, glue.abis.squire(param.1)) }).filter(fn(param) { is_affine(param.1) }).to_list()
     let kept = c.shapes.frame_type(lent.iter().map(fn(param) { self.val(param.1) }).to_list())
     let task = c.m.rt_type("task")
     let run = c.m.add_func(c.m.rt_type("task_fn"))
@@ -252,6 +284,9 @@ fn Gen.leave_call(self, glue: Glue, func: Crosses, region: Int) -> Result<Nil, S
     }
     gen.free_region(buffer)
     gen.run("spawned_done")
+    if self.lent_lists(glue, func).len() > 0 {
+        gen.run("end_items")
+    }
     let used = lent.iter().enumerate().map(fn(one) {
         let (field, (_, ty)) = one
         let local = gen.local(gen.val(ty))
@@ -314,8 +349,8 @@ fn Compiler.begin_export(self, glue: Glue, func: Crosses, results: List<Core>, s
     Ok(Begun { index, gen, args })
 }
 
-/// The parameters that are resources of the world's, lent to the function.
-fn Glue.lent(self, func: Crosses) -> List<Int> { func.params.iter().enumerate().filter(fn(param) { self.abis.is_lent_import(param.1) }).map(fn(param) { param.0 }).to_list() }
+/// The parameters that are or hold resources of the world's, lent to the function.
+fn Glue.lent(self, func: Crosses) -> List<Int> { func.params.iter().enumerate().filter(fn(param) { self.abis.lends_import(param.1) }).map(fn(param) { param.0 }).to_list() }
 
 /// Export the function `target` as `name`, if it cannot suspend, and what frees its result.
 pub fn Compiler.export(self, glue: Glue, func: Crosses, name: Str, target: Int, start: Int) -> Result<Nil, Str> {

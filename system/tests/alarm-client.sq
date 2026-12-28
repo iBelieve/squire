@@ -31,20 +31,20 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
 fake Alarm {
     var calls: List<Str> = []
 
-    fn ring_in(name: Str, _ms: U32) -> Result<U32, Str> {
+    fn ring_in(name) {
         await yield_now()
         calls.push(name)
         if name.starts_with("late") { Err("gone") } else { Ok(0) }
     }
 
-    fn wait_for_quiet() -> Result<U32, Str> {
+    fn wait_for_quiet() {
         await until calls.len() == 2
         Ok(0)
     }
 
-    fn asleep() -> Result<U32, Str> { Ok(2) }
+    fn asleep() { Ok(2) }
 
-    fn smash() -> Result<U32, Str> { Err("smashed") }
+    fn smash() { Err("smashed") }
 }
 
 test "it makes its calls, and goes on after an error" {

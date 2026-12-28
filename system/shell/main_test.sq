@@ -101,7 +101,7 @@ test "uptime is hours, minutes and seconds" {
 }
 
 fake Clock {
-    fn now() -> U64 { u64(3_725_000_000_000) }
+    fn now() { u64(3_725_000_000_000) }
 }
 
 // What `shell` shows for `typed` until it waits for a line.

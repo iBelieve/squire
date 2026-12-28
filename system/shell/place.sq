@@ -166,9 +166,9 @@ fake Zones {
         if is_lost { Err("no disk") } else { Ok(Files.Folder { path: path, since: restarts }) }
     }
 
-    fn system() -> Result<Files.Folder, Str> { Zones.zone("System") }
-    fn user() -> Result<Files.Folder, Str> { Zones.zone("Files") }
-    fn app(name: Str) -> Result<Files.Folder, Str> { Zones.zone(name) }
+    fn system() { Zones.zone("System") }
+    fn user() { Zones.zone("Files") }
+    fn app(name) { Zones.zone(name) }
 
     fn check(since: Int) -> Result<Nil, Str> {
         if since == restarts { Ok(nil) } else { Err("the store restarted") }
@@ -192,12 +192,12 @@ fake Files {
     resource File { path: Str, since: Int }
     resource History { file: File }
 
-    fn Folder.name(self) -> Result<Str, Str> {
+    fn Folder.name(self) {
         Zones.check(self.since)?
         Ok(Zones.last(self.path))
     }
 
-    fn Folder.entries(self) -> Result<List<Entry>, Str> {
+    fn Folder.entries(self) {
         Zones.check(self.since)?
         let start = "{self.path}/"
         let inside = folders.iter().filter(fn(path) { path.starts_with(start) })
@@ -209,19 +209,19 @@ fake Files {
         }).to_list())
     }
 
-    fn Folder.open_folder(self, path: Str) -> Result<Folder, Str> {
+    fn Folder.open_folder(self, path) {
         Zones.check(self.since)?
         let whole = "{self.path}/{path}"
         if folders.contains(whole) { Ok(Folder { path: whole, since: self.since }) } else { Err("no folder {path}") }
     }
 
-    fn Folder.create_folder(self, path: Str) -> Result<Folder, Str> {
+    fn Folder.create_folder(self, path) {
         Zones.check(self.since)?
         folders.push("{self.path}/{path}")
         self.open_folder(path)
     }
 
-    fn Folder.open_file(self, path: Str, create: Bool) -> Result<File, Str> {
+    fn Folder.open_file(self, path, create) {
         Zones.check(self.since)?
         let whole = "{self.path}/{path}"
         if !saved.contains_key(whole) {
@@ -231,18 +231,18 @@ fake Files {
         Ok(File { path: whole, since: self.since })
     }
 
-    fn Folder.remove(self, path: Str) -> Result<Nil, Str> {
+    fn Folder.remove(self, path) {
         match saved.remove("{self.path}/{path}") {
             Some(_) => Ok(nil),
             None => Err("no file {path}"),
         }
     }
 
-    fn Folder.copy(self, path: Str, copy_path: Str) -> Result<U32, Str> {
+    fn Folder.copy(self, path, copy_path) {
         self.open_file(copy_path, true)?.write_all(self.open_file(path, false)?.read_all()?)
     }
 
-    fn Folder.rename(self, old_path: Str, new_path: Str, replace: Bool) -> Result<Nil, Str> {
+    fn Folder.rename(self, old_path, new_path, replace) {
         if saved.contains_key("{self.path}/{new_path}") && !replace {
             return Err("{new_path} is there")
         }
@@ -255,24 +255,24 @@ fake Files {
         }
     }
 
-    fn File.name(self) -> Result<Str, Str> { Ok(Zones.last(self.path)) }
+    fn File.name(self) { Ok(Zones.last(self.path)) }
 
     fn File.kept(self) -> List<Bytes> { list(saved[self.path]) }
 
-    fn File.read(self) -> Result<Stream<Bytes, Str>, Str> { Ok(Zones.stream(self.read_all()?)) }
+    fn File.read(self) { Ok(Zones.stream(self.read_all()?)) }
 
-    fn File.read_all(self) -> Result<Bytes, Str> {
+    fn File.read_all(self) {
         let versions = self.kept()
         Ok(bytes(versions[versions.len() - 1]))
     }
 
-    fn File.write(self, own data: Stream<Bytes, Str>) -> Result<U32, Str> {
+    fn File.write(self, data) {
         var whole = bytes(0)
         for await part? in data { whole.push_bytes(part) }
         self.write_all(whole)
     }
 
-    fn File.write_all(self, data: Bytes) -> Result<U32, Str> {
+    fn File.write_all(self, data) {
         var versions = self.kept()
         versions.push(bytes(data))
         let number = u32(versions.len())
@@ -280,20 +280,20 @@ fake Files {
         Ok(number)
     }
 
-    fn File.history(self) -> Result<Option<History>, Str> {
+    fn File.history(self) {
         Ok(if self.path.ends_with(".db") { None } else { Some(History { file: File { path: self.path, since: self.since } }) })
     }
 
-    fn History.versions(self) -> Result<List<Version>, Str> {
+    fn History.versions(self) {
         Ok(self.file.kept().iter().enumerate().map(fn(kept) {
             let (i, data) = kept
             Version { number: u32(i + 1), size: u64(data.len()), hash: "0123456789abcdef0123456789abcdef", time: 0 }
         }).to_list())
     }
 
-    fn History.revert(self, number: U32) -> Result<U32, Str> { self.file.write_all(self.file.kept()[int(number) - 1]) }
+    fn History.revert(self, number) { self.file.write_all(self.file.kept()[int(number) - 1]) }
 
-    fn File.labels(self) -> Result<List<Str>, Str> { Ok(["private", "yours"]) }
+    fn File.labels(self) { Ok(["private", "yours"]) }
 }
 
 test "it goes to a zone, into folders and back out" {

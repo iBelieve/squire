@@ -69,3 +69,25 @@ test "two parameters that are one in the function are one at its calls" {
     assert_eq(effects.find(x), effects.find(y))
     assert_eq(effects.why(y), Some(why(3, "both")))
 }
+
+test "a copy has the effect parameters of its function" {
+    let effects = Effects.new()
+    let each = effects.with_function("each", params: 2)
+    let copies = ["each for Int", "each for Str"].iter().map(fn(name) {
+        let copy = effects.with_function(name, params: 2)
+        effects.as_one(original: "each", copy: name)
+        copy
+    }).to_list()
+    effects.edge(from: copies[0].params[1], to: copies[0].own_node, why(2, "f"))
+    let calm = effects.with_function("calm", params: 0)
+    let (quiet, waits) = (effects.fresh(), effects.fresh())
+    effects.flag(waits, why(5, "yield_now"))
+    effects.pend("each for Str", params: [waits, quiet], outs: [Copied { node: copies[1].own_node, copy: calm.own_node }], at: Pos { line: 6, col: 1 })
+    effects.solve().map_err(fn(e) { e.0 })?
+    for name in ["each", "each for Int", "each for Str"] {
+        assert_eq(effects.solved_function(name), Some(Solved { always: None, deps: [1] }))
+        assert_eq(effects.settled_for(each.own_node, name), .Params([1]))
+    }
+    assert_eq((effects.settled(copies[1].params[0], labels: true), effects.settled(copies[1].params[1], labels: true)), (.Params([0]), .Params([1])))
+    assert_eq((effects.may_suspend(calm.own_node), effects.settled_for(each.own_node, "calm")), (false, .Suspends))
+}

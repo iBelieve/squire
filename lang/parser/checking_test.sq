@@ -1,7 +1,6 @@
 // Tests of what the rest of the compiler asks of the checker (checking.sq): programs
 // with what they import, their fakes and the data files they read.
 use @/checks_test/{shown_problems, sources}
-use @/fakes/ImportParam
 
 /// Stands in for lang/src/sqd.sq.
 let READER = [
@@ -99,10 +98,8 @@ fn wrong_with(files: List<(Str, Str)>, world: Option<World> = None) -> Str {
     match texts_of(files, world) { Ok(_) => "nothing", Err(why) => why }
 }
 
-fn import(name: Str, params: List<ImportParam> = [], is_async: Bool = false) -> Import { Import { name, params, is_async } }
-
-fn param(name: Str, is_named: Bool = false, default: Option<Str> = None) -> ImportParam {
-    ImportParam { name, is_named, default, is_symmetric: false }
+fn import(name: Str, takes: Str = "", named: List<Str> = [], is_async: Bool = false, recorded: Option<List<Str>> = None) -> Import {
+    Import { name, signature: "fn {name}({takes}) -> Int", named, is_async, recorded }
 }
 
 /// The world of a file that uses `a:b/Clock` and, if it is there, `a:b/Spare`.
@@ -121,7 +118,8 @@ fn clock() -> World {
         line: IMPORTS_LINE,
         waits: [false, true, false, false, false],
         optional: [("Spare.ask", "Spare", true), ("Spare.why", "Spare", false)],
-        imports: [import("Clock.now"), import("Clock.wait", params: [param("ms")], is_async: true)],
+        imports: [import("Clock.now"), Import { signature: "fn Clock.wait(ms: Int) -> Nil", ..import("Clock.wait", is_async: true) }],
+        logs: [],
     }
 }
 
@@ -178,7 +176,7 @@ fn wrong_fake(code: Str, imports: List<Import>) -> Str {
 }
 
 test "a fake's functions are as the interface has them" {
-    let add = import("Clock.add", params: [param("from", is_named: true), ImportParam { is_symmetric: true, ..param("to", default: Some("2")) }])
+    let add = import("Clock.add", takes: "from: Int, to: Int = 2", named: ["from"])
     for (code, imports, why) in [
         ("fn now() -> Int {{ 5 }}", [import("Clock.now")], "nothing"),
         ("fn now() -> Int {{ await yield_now(); 5 }}", [import("Clock.now")], "3:1: Clock.now suspends, but the interface has it as a func, not an async func: only an async func can wait"),
@@ -187,6 +185,13 @@ test "a fake's functions are as the interface has them" {
         ("fn now() -> Int {{ 5 }}\nfn add(from: Int, to: Int = 1) -> Int {{ from + to }}", [add], "4:1: Clock.add takes its arguments as the interface says: leave out what it says of to"),
         ("fn now() -> Int {{ 5 }}\nfn add(from: Int, to: Int) -> Int symmetric(from, to) {{ from + to }}", [add], "4:1: Clock.add takes its arguments as the interface says: leave out what it says of from"),
         ("fn now() -> Int {{ 5 }}\nfn add(from: Int) -> Int {{ from }}", [add], "nothing"),
+        ("fn now() {{ 5 }}\nfn add(to) {{ to }}\nfn half(n: Int) -> Int {{ Clock.add(from: n) }}", [import("Clock.now"), add], "nothing"),
+        ("fn now() {{ 5 }}\nfn add(from, _to) {{ from }}", [add], "nothing"),
+        ("fn now() {{ 5 }}\nfn add(at) {{ at }}", [add], "4:1: the interface has Clock.add with from, to, and its fake has at: one that says no types goes by the interface's names"),
+        ("fn now(at) {{ at }}", [import("Clock.now")], "3:1: the interface has Clock.now with no parameters, and its fake has at: one that says no types goes by the interface's names"),
+        ("fn now() {{ 5 }}\nfn add(from: Int, to) {{ from + to }}", [add], "4:1: give all the parameters of Clock.add their types, or none: then they are the interface's"),
+        ("fn now() {{ 5 }}\nclass Item {{ n: Int }}\nfn Item.made(self) {{ 5 }}", [import("Clock.now"), import("Item.made")], "5:1: Item.made is no method, so it has no self"),
+        ("fn now() {{ 5 }}", [import("Clock.now", takes: "self")], "3:1: Clock.now is a method, so its first parameter is self"),
         ("fn now() -> Int {{ 5 }}", [import("Clock.now", is_async: true)], "5:23: Clock.now can suspend, so its call needs `await` before it: other tasks may run while it waits"),
     ] {
         assert_eq((code, wrong_fake(code, imports)), (code, why))

@@ -84,13 +84,13 @@ test "checked code is sent with what the checker found out" {
 /// A world with the import `C.f`, which gives an Int.
 fn world_of_c(waits: Bool) -> Syntax.World {
     let call = if waits { "await __host(0, 0, n)" } else { "__host(0, 0, n)" }
-    let param = Syntax.ImportParam { name: "n", is_named: false, default: None, is_symmetric: false }
     Syntax.World {
         preamble: "record C {{}}\nfn C.f(n: Int) -> Int {{ {call} }}",
         line: 1 << 30,
         waits: [waits],
         optional: [("C.g", "C", true)],
-        imports: [Syntax.Import { name: "C.f", params: [param], is_async: waits }],
+        imports: [Syntax.Import { name: "C.f", signature: "fn C.f(n: Int) -> Int", named: [], is_async: waits, recorded: None }],
+        logs: [],
     }
 }
 

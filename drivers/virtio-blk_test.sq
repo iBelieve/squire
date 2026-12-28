@@ -8,17 +8,17 @@ fake Device {
     var fails = 0
     var flushes = 0
 
-    fn features() -> U64 { offers }
+    fn features() { offers }
 
-    fn start(features: U64, queue_sizes: List<U16>) -> Result<List<Virtqueue.Queue>, Str> {
+    fn start(features, queue_sizes) {
         assert_eq(features & offers, features)
         assert_eq(queue_sizes, [QUEUE_SIZE])
         Ok([Virtqueue.Queue { chain: [] }])
     }
 
-    fn config_generation() -> U32 { u32(0) }
+    fn config_generation() { u32(0) }
 
-    fn read_config(offset: U32, _width: U8) -> U32 {
+    fn read_config(offset) {
         if offset == 0 { u32(stored.len() / SECTOR) } else { u32(0) }
     }
 
@@ -44,12 +44,12 @@ fake Device {
 fake Virtqueue {
     resource Queue { var chain: List<Part> }
 
-    fn Queue.submit(self, own chain: List<Part>) -> U32 {
+    fn Queue.submit(self, chain) {
         self.chain = chain
         u32(1)
     }
 
-    fn Queue.wait(self) -> Used {
+    fn Queue.wait(self) {
         var chain = take(self.chain)
         let last = chain.pop()
         assert(last.device_writes && last.len == 1, "the last part is the status")
@@ -75,17 +75,15 @@ fake Virtqueue {
 fake Dma {
     resource Buffer { var bytes: Bytes }
 
-    fn allocate(size: U32) -> Result<Buffer, Str> {
+    fn allocate(size) {
         Ok(Buffer { bytes: bytes(int(size)) })
     }
 
-    fn Buffer.read(self, offset: U32, len: U32) -> Bytes {
+    fn Buffer.read(self, offset, len) {
         self.bytes[int(offset)..int(offset + len)]
     }
 
-    fn Buffer.write(self, offset: U32, data: Bytes) {
-        for i in 0..data.len() { self.bytes[int(offset) + i] = data[i] }
-    }
+    fn Buffer.write(self, offset, bytes) { self.bytes.set_bytes(int(offset), bytes) }
 }
 
 /// `count` sectors of data, no two of which are the same.

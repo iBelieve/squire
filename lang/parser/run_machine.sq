@@ -653,14 +653,14 @@ fn Machine.make(self, frame: Frame, maker: Maker) -> Result<Nil, Str> {
         .Repr(at) => { frame.places[at] = .Str(clipped(frame.places[at].repr())) }
         .Not(at) => { frame.places[at] = flipped(frame.places[at])? }
         .Negative(at) => { frame.places[at] = negated(frame.places[at])? }
-        .Function { code, captures, to } => { frame.places[to] = .Fn(Closure { code, captured: captures.iter().map(fn(at) { frame.places[at] }).to_list() }) }
+        .Function { code, captures, to } => { frame.places[to] = .Fn(Closure { code, captured: captures.all.iter().map(fn(at) { frame.places[at] }).to_list() }) }
         .Without { of, path, taken } => if frame.places[taken].owns() {
             var part = frame.places[of]
-            for at in path {
+            for at in path.all {
                 part = field(if let .Loan(loan) = part { loan.of } else { part }, at)?
             }
             // What is only lent there is lent on, and that loan ends as the variable does.
-            if part.has_loan() { frame.places[taken] = part.seen().lent() } else { frame.places[of] = without(frame.places[of], path, 0) }
+            if part.has_loan() { frame.places[taken] = part.seen().lent() } else { frame.places[of] = without(frame.places[of], path.all, 0) }
         }
         .CaseIndex(at) => {
             let .Case { kind, .. } = frame.places[at] else { return Err("only a case has an index") }
@@ -777,7 +777,7 @@ fn Machine.flow(self, frame: Frame, flow: Flow) -> Result<Option<Frame>, Str> {
     match flow {
         .Is { of, value, misfit } => if !is_like(value: frame.places[of], given: value) { frame.pc = misfit.at },
         .IsIn { of, low, high, misfit } => if !is_between(frame.places[of], low, high) { frame.pc = misfit.at },
-        .End(held) => return self.end(frame, held),
+        .End(ending) => return self.end(frame, ending.held),
         .Yield(item) => return self.yielded(frame, frame.places[item]),
         .CallTrait { method, first, count, to } => {
             let name = "{type_key(frame.places[first])}.{method}"
