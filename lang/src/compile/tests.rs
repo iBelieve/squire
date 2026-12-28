@@ -2681,6 +2681,17 @@ interface plain {
     ] {
         assert!(wit.contains(line), "{wit}");
     }
+    // Also where two packages have one name for the interface too.
+    let mut both = resolve.clone();
+    let near = "package test:near@0.1.0;\ninterface far { resource big-thing; make: func() -> big-thing; }\n";
+    both.push_str("near.wit", near).unwrap();
+    let source = "package test:pkg@0.1.0\nuse test:far/Far as A\nuse test:near/Far as B\ninterface Shop {
+    resource BigThing\n    fn f(a: A.BigThing, b: B.BigThing, c: BigThing)\n}\n";
+    let file = crate::wit::package_file(source, "p.sq", both).unwrap();
+    check(&file.desc).unwrap();
+    let wit = file.wit.unwrap();
+    let f = "f: func(a: borrow<far-big-thing>, b: borrow<far-big-thing2>, c: borrow<big-thing>);";
+    assert!(wit.contains(f), "{wit}");
     for (code, error) in [
         (
             "interface Shop {\n    fn f() -> U32\n}",

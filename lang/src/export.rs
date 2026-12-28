@@ -1045,9 +1045,15 @@ pub fn wit(
                 }
                 let bare = |name: &str| name.trim_start_matches('%').to_string();
                 let interface = from.rsplit('/').next().and_then(|name| name.split('@').next());
-                let here = format!("{}-{}", bare(interface.unwrap_or_default()), bare(&name));
+                let base = format!("{}-{}", bare(interface.unwrap_or_default()), bare(&name));
+                let mut here = base.clone();
+                let mut count = 1;
+                // Two packages can each have an interface of one name.
+                while !taken.insert(here.clone()) {
+                    count += 1;
+                    here = format!("{base}{count}");
+                }
                 names.push(format!("{name} as {here}"));
-                taken.insert(here.clone());
                 contract.renamed.insert(ty.to_string(), here);
             }
             _ = writeln!(lines, "  use {from}.{{{}}};", names.join(", "));

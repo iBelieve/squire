@@ -1451,7 +1451,15 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         .transpose()
     {
         Ok(counted) => counted,
-        Err(message) => return fail(error, results, message),
+        Err(message) => {
+            // The caller gave up what the call passes.
+            caller.with(|mut store| {
+                let links = get(store.data_mut());
+                let (streams, buffers) = (links.streams.clone(), links.buffers.clone());
+                stream::take_out(store, &mut params.to_vec(), &streams, &buffers, Side::Caller).map(drop)
+            })?;
+            return fail(error, results, message);
+        }
     };
     let mut params = params.to_vec();
     let mut stand_ins = Vec::new();

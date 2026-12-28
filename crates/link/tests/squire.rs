@@ -2,7 +2,7 @@
 //! writes, one changes on the way, and one reads; several components that
 //! provide one interface to another; and shared buffers.
 
-use squire_link::{Callee, Cleanups, Links, MEMORY, Next, Restarted, SharedBuffer, Supervisor};
+use squire_link::{Callee, Cleanups, Links, MAX_CALLS, MEMORY, Next, Restarted, SharedBuffer, Supervisor};
 use squire_sched::{Clock, Handle, Scheduler};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -312,6 +312,48 @@ provide Reader {
 
 fn shown(buffer: Memory.SharedBuffer) -> Str {
     buffer.read(offset: u32(0), len: buffer.size()).iter().map(fn(b) { str(b) }).to_list().join(",")
+}
+"#;
+
+/// It takes buffers in calls that last.
+const HOLDER: &str = r#"package test:holder@0.1.0
+
+use squire:shared/Memory
+
+provide Holder {
+    fn hold(own buffer: Memory.SharedBuffer) -> Result<Nil, Str> {
+        assert_eq(int(buffer.size()), 1)
+        for _ in 0..1000 { await yield_now() }
+        Ok(nil)
+    }
+}
+"#;
+
+const FLOODER: &str = r#"package test:reader@0.1.0
+
+use squire:shared/Memory
+use test:holder/Holder
+
+var done = 0
+var refused: List<Str> = []
+
+fn send() -> Result<Nil, Str> { await Holder.hold(Memory.allocate(u32(1))?) }
+
+fn count_one() {
+    match await send() {
+        Ok(_) => {}
+        Err(e) => { refused.push(e) }
+    }
+    done += 1
+}
+
+provide Reader {
+    /// Make `count` calls at once: why those that failed did.
+    fn flood(count: U32) -> List<Str> {
+        let _tasks = (0..int(count)).iter().map(fn(_) { start count_one() }).to_list()
+        await until done == int(count)
+        refused
+    }
 }
 "#;
 
@@ -848,6 +890,31 @@ fn buffers_cross_links_by_handle() {
             let left: Text = sharer.call("crash", ()).await?;
             assert_eq!((left, alive()), (Err(why.into()), 1));
         }
+        Ok(())
+    };
+    run(test).unwrap();
+}
+
+#[test]
+fn a_call_too_many_lets_go_of_its_buffer() {
+    let mut build = Build::new();
+    let engine = build.engine.clone();
+    let holder = build.component("holder", HOLDER);
+    let flooder = build.component("flooder", FLOODER);
+    let test = async move |scheduler: Handle| -> Result<()> {
+        let buffers = Arc::new(());
+        let (store, instance) = instance_sharing(&scheduler, &engine, &holder, &[], buffers.clone()).await?;
+        let links = Some((|data| &mut data.links) as squire_link::GetLinks<Data>);
+        let holding = Callee::new("holder", store, instance, &holder, None, links);
+        let providers = [("test:holder/holder@0.1.0", &holding)];
+        let (store, instance) =
+            instance_sharing(&scheduler, &engine, &flooder, &providers, buffers.clone()).await?;
+        let mut flooder = Reader { store, instance };
+        let refused: Vec<String> = flooder.call("flood", (MAX_CALLS as u32 + 2,)).await?;
+        let why = format!("too many calls at once (at most {MAX_CALLS})");
+        assert_eq!(refused, [why.clone(), why]);
+        // Only the test and the two stores have a clone.
+        assert_eq!(Arc::strong_count(&buffers), 3);
         Ok(())
     };
     run(test).unwrap();
