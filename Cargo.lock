@@ -1298,6 +1298,7 @@ name = "squire-fuzz"
 version = "0.1.0"
 dependencies = [
  "lang",
+ "squire-made-up",
  "wasm-encoder 0.264.0",
  "wasmparser 0.264.0",
  "wasmtime",
@@ -1324,9 +1325,14 @@ dependencies = [
  "lang",
  "spin",
  "squire-engine",
+ "squire-made-up",
  "squire-sched",
  "wasmtime",
 ]
+
+[[package]]
+name = "squire-made-up"
+version = "0.1.0"
 
 [[package]]
 name = "squire-mkimage"
@@ -1424,6 +1430,9 @@ dependencies = [
 [[package]]
 name = "squire-virtio"
 version = "0.1.0"
+dependencies = [
+ "squire-made-up",
+]
 
 [[package]]
 name = "stable_deref_trait"

@@ -1,7 +1,8 @@
 //! Looks for inputs that a program does not take well.
 
-use crate::mutate::{Random, mutated};
+use crate::mutate::mutated;
 use crate::program::{Fault, Program, Run, Target};
+use squire_made_up::Random;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};

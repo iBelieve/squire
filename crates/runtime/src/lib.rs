@@ -456,6 +456,10 @@ impl Guest {
     fn store(engine: &Engine, guest: Guest) -> Store<Guest> {
         let mut store = Store::new(engine, guest);
         store.limiter(|guest| &mut guest.limits);
+        // What one call can have the kernel hold, outside the guest's budget: a
+        // list can name the same bytes again and again. No more than this would
+        // fit into the memory of whoever it is for.
+        store.set_hostcall_fuel(APP_MEMORY);
         store.set_epoch_deadline(1);
         store.epoch_deadline_callback(|store| {
             if store.data().stop.load(Ordering::Relaxed) {

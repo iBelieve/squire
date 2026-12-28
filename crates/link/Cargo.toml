@@ -15,6 +15,7 @@ wasmtime = { workspace = true, features = ["runtime", "component-model-async"] }
 [dev-dependencies]
 lang = { path = "../../lang", default-features = false }
 squire-engine.workspace = true
+squire-made-up.workspace = true
 squire-sched.workspace = true
 wasmtime = { workspace = true, features = ["cranelift", "std", "wat"] }
 

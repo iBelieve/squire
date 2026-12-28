@@ -8,7 +8,9 @@ use crate::transport::{self, Mmio};
 use crate::{
     Buffer, BufferError, Dma, PAGE_SIZE, Part, Region, Session, StartError, SubmitError, device_type,
 };
+use squire_made_up::Random;
 use std::alloc::Layout;
+use std::collections::BTreeMap;
 use std::ptr::NonNull;
 use std::sync::Mutex;
 use std::vec;
@@ -157,6 +159,19 @@ impl FakeRng {
 
     fn set_serving(&self, serve: bool) {
         self.state.lock().unwrap().serve = serve;
+    }
+
+    /// Say that it is done with the chain `id` of queue `index`, and has written
+    /// `len` bytes, whether or not that is so.
+    fn say_used(&self, index: usize, id: u32, len: u32) {
+        let mut s = self.state.lock().unwrap();
+        let q = &mut s.queues[index];
+        let slot = q.device + 4 + 8 * u64::from(q.used_idx % q.num as u16);
+        q.used_idx = q.used_idx.wrapping_add(1);
+        let (index_at, used_idx) = (q.device + 2, q.used_idx);
+        self.write(slot, id);
+        self.write(slot + 4, len);
+        self.write(index_at, used_idx);
     }
 
     fn driver_features(&self) -> u64 {
@@ -720,4 +735,207 @@ fn only_input_devices_have_subtypes() {
     let (_, device, events) = rig!(transport::VERSION_1);
     assert_eq!(crate::subtype_name(device_type::ENTROPY, device), None);
     assert!(events.lock().unwrap().is_empty(), "the device was not touched");
+}
+
+/// What the test knows of a buffer: its bytes.
+type Kept = (Buffer, Vec<u8>);
+
+/// A chain in flight: for each part, its bytes, and how many of those the device
+/// may write.
+type Sent = Vec<(Vec<u8>, usize)>;
+
+/// The made-up driver of a device, and what it should find.
+struct Driver {
+    dma: &'static TestDma,
+    session: Session,
+    sizes: Vec<u16>,
+    kept: Vec<Kept>,
+    /// By queue and token.
+    sent: BTreeMap<(usize, u16), Sent>,
+}
+
+impl Driver {
+    fn new(dma: &'static TestDma, device: &'static FakeRng, random: &mut Random) -> Driver {
+        let sizes: Vec<u16> = (0..=random.below(2)).map(|_| 1 << random.below(4)).collect();
+        Driver {
+            dma,
+            session: Session::start(device, dma, 0, &sizes).unwrap(),
+            sizes,
+            kept: Vec::new(),
+            sent: BTreeMap::new(),
+        }
+    }
+
+    /// An offset or a length: one that fits into `size`, or any.
+    fn number(random: &mut Random, size: u32) -> u32 {
+        match random.below(6) {
+            0 => random.number() as u32,
+            1 => size,
+            2 => size.wrapping_add(1),
+            3 => 0,
+            _ => random.below(size as usize) as u32,
+        }
+    }
+
+    fn allocate(&mut self, random: &mut Random) {
+        let size = match random.below(8) {
+            0 => random.number() as u32,
+            1 => 0,
+            _ => 1 + random.below(3 * PAGE_SIZE / 2) as u32,
+        };
+        match Buffer::new(self.dma, size) {
+            Ok(buffer) => self.kept.push((buffer, vec![0; size as usize])),
+            Err(e) => {
+                assert_eq!(e, BufferError::BadSize(size));
+                assert!(size == 0 || size > crate::MAX_BUFFER);
+            }
+        }
+    }
+
+    fn write(&mut self, random: &mut Random) {
+        let at = random.below(self.kept.len());
+        let Some((buffer, bytes)) = self.kept.get_mut(at) else {
+            return;
+        };
+        let offset = Self::number(random, buffer.size());
+        let len = Self::number(random, buffer.size()).min(2 * PAGE_SIZE as u32) as usize;
+        let part = vec![random.number() as u8; len];
+        let place = bytes
+            .get_mut(offset as usize..)
+            .and_then(|rest| rest.get_mut(..len));
+        let written = buffer.write(offset, &part);
+        assert_eq!(written.is_ok(), place.is_some(), "{len} bytes at {offset}");
+        if let Some(place) = place {
+            place.copy_from_slice(&part);
+        }
+    }
+
+    fn submit(&mut self, random: &mut Random) {
+        let queue = random.below(self.sizes.len());
+        let count = random.below(6).min(self.kept.len());
+        // Parts for the device to read come first, but for a few.
+        let readable = random.below(count + 1);
+        let mut chain = Vec::new();
+        let mut sent = Vec::new();
+        for i in 0..count {
+            let (buffer, bytes) = self.kept.swap_remove(random.below(self.kept.len()));
+            let len = match random.below(8) {
+                0 => Self::number(random, buffer.size()),
+                _ => 1 + random.below(buffer.size() as usize) as u32,
+            };
+            let device_writes = (i >= readable) != (random.below(20) == 0);
+            sent.push((bytes, if device_writes { len as usize } else { 0 }));
+            chain.push(Part {
+                buffer,
+                len,
+                device_writes,
+            });
+        }
+        let room = self.session.queue(queue).unwrap().room();
+        let writes: Vec<bool> = chain.iter().map(|part| part.device_writes).collect();
+        let is_good = !chain.is_empty()
+            && chain.len() <= room
+            && chain
+                .iter()
+                .all(|part| part.len > 0 && part.len <= part.buffer.size())
+            && writes.is_sorted();
+        match self.session.submit(queue, chain) {
+            Ok(token) => {
+                assert!(is_good);
+                let before = self.sent.insert((queue, token), sent);
+                assert!(before.is_none(), "a token of a chain in flight");
+            }
+            Err((_, back)) => {
+                assert!(!is_good);
+                assert_eq!(back.len(), sent.len());
+                let back = back.into_iter().map(|part| part.buffer);
+                self.kept
+                    .extend(back.zip(sent.into_iter().map(|(bytes, _)| bytes)));
+            }
+        }
+    }
+
+    fn poll(&mut self, random: &mut Random) {
+        let queue = random.below(self.sizes.len());
+        let Some(used) = self.session.pop_used(queue).unwrap() else {
+            return;
+        };
+        let sent = self.sent.remove(&(queue, used.token)).expect("in flight");
+        let writable: usize = sent.iter().map(|&(_, writable)| writable).sum();
+        assert_eq!(used.written as usize, writable);
+        assert_eq!(used.buffers.len(), sent.len());
+        for (buffer, (mut bytes, writable)) in used.buffers.into_iter().zip(sent) {
+            assert_eq!(buffer.size() as usize, bytes.len());
+            buffer.read(0, &mut bytes[..writable]).unwrap();
+            self.kept.push((buffer, bytes));
+        }
+    }
+
+    /// The driver has what it should, and the queues have the rest.
+    fn check(&mut self) {
+        for (buffer, bytes) in &self.kept {
+            let mut found = vec![0; bytes.len()];
+            buffer.read(0, &mut found).unwrap();
+            assert!(found == *bytes, "a buffer changed that the driver has");
+        }
+        for (index, &size) in self.sizes.iter().enumerate() {
+            let of_queue = self.sent.iter().filter(|((queue, _), _)| *queue == index);
+            let (chains, parts) = of_queue.fold((0, 0), |(n, parts), (_, sent)| (n + 1, parts + sent.len()));
+            let queue = self.session.queue(index).unwrap();
+            assert_eq!(
+                (queue.in_flight(), queue.room()),
+                (chains, usize::from(size) - parts)
+            );
+        }
+        let in_flight: usize = self.sent.values().map(Vec::len).sum();
+        assert_eq!(self.dma.live(), self.sizes.len() + self.kept.len() + in_flight);
+    }
+}
+
+/// Whatever a driver asks for, and in any order: the device only ever touches what
+/// the driver gave it, the driver gets back what it gave, and nothing is left once
+/// it is gone. (The fake device checks each address.)
+#[test]
+fn queues_stand_whatever_a_driver_does() {
+    let (dma, device, events) = rig!(transport::VERSION_1);
+    squire_made_up::cases(if cfg!(miri) { 2 } else { 500 }, |mut random| {
+        device.set_serving(true);
+        let mut driver = Driver::new(dma, device, &mut random);
+        for _ in 0..random.below(200) {
+            match random.below(12) {
+                0..3 => driver.allocate(&mut random),
+                3..5 => driver.write(&mut random),
+                5..8 => driver.submit(&mut random),
+                8..10 => driver.poll(&mut random),
+                10 => device.set_serving(random.below(3) > 0),
+                _ => {
+                    let at = random.below(driver.kept.len());
+                    if at < driver.kept.len() {
+                        driver.kept.swap_remove(at);
+                    }
+                }
+            }
+            driver.check();
+        }
+        // The device says that it is done with a chain, but which one?
+        let queue = random.below(driver.sizes.len());
+        let (id, len) = (Driver::number(&mut random, 8), random.number() as u32);
+        device.say_used(queue, id, len);
+        match driver.session.pop_used(queue) {
+            Ok(used) => {
+                let used = used.expect("it said so");
+                let sent = &driver.sent[&(queue, used.token)];
+                assert!(used.written as usize <= sent.iter().map(|(_, writable)| writable).sum());
+            }
+            Err(e) => assert_eq!(e.id, id),
+        }
+        let kept = driver.kept.len();
+        let before = events.lock().unwrap().len();
+        drop(driver.session);
+        assert_eq!(events.lock().unwrap()[before], Event::Reset);
+        assert_eq!(dma.live(), kept);
+        drop(driver.kept);
+        assert_eq!(dma.live(), 0);
+        events.lock().unwrap().clear();
+    });
 }

@@ -1,31 +1,11 @@
 //! Makes new inputs out of old ones.
 
-/// Random numbers that are the same each time for the same seed (xorshift64*).
-pub struct Random(u64);
+use squire_made_up::Random;
 
-impl Random {
-    pub fn new(seed: u64) -> Random {
-        // The state must not be 0, and seeds close to each other should differ.
-        Random(seed.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
-    }
-
-    pub fn next(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    /// One below `end`, or 0.
-    pub fn below(&mut self, end: usize) -> usize {
-        (self.next() >> 16) as usize % end.max(1)
-    }
-
-    /// A size up to `most`, more often a small one.
-    fn size(&mut self, most: usize) -> usize {
-        let bits = self.below(most.max(1).ilog2() as usize + 1) + 1;
-        (1 + self.below(1 << bits)).min(most)
-    }
+/// A size up to `most`, more often a small one.
+fn size(random: &mut Random, most: usize) -> usize {
+    let bits = random.below(most.max(1).ilog2() as usize + 1) + 1;
+    (1 + random.below(1 << bits)).min(most)
 }
 
 /// Sizes and numbers that code often gets wrong.
@@ -64,30 +44,30 @@ fn change(random: &mut Random, data: &mut Vec<u8>, other: &[u8], numbers: &[u64]
     let left = data.len() - at;
     match random.below(10) {
         0 if left > 0 => data[at] ^= 1 << random.below(8),
-        1 if left > 0 => data[at] = random.next() as u8,
+        1 if left > 0 => data[at] = random.number() as u8,
         2 if left > 0 => {
             let more = random.below(33) as u8;
             data[at] = data[at].wrapping_add(more).wrapping_sub(16);
         }
         3 if left > 0 => {
-            let size = random.size(left);
+            let size = size(random, left);
             data.drain(at..at + size);
         }
         4 => {
-            let size = random.size(64);
-            let byte = random.next() as u8;
+            let size = size(random, 64);
+            let byte = random.number() as u8;
             data.splice(at..at, std::iter::repeat_n(byte, size));
         }
         5 if left > 0 => {
             // A part again, here or elsewhere.
-            let size = random.size(left);
+            let size = size(random, left);
             let part = data[at..at + size].to_vec();
             let to = random.below(data.len() + 1);
             data.splice(to..to, part);
         }
         6 if !other.is_empty() => {
             let from = random.below(other.len());
-            let part = &other[from..from + random.size(other.len() - from)];
+            let part = &other[from..from + size(random, other.len() - from)];
             let gone = random.below(2) * part.len().min(left);
             data.splice(at..at + gone, part.iter().copied());
         }
@@ -108,8 +88,8 @@ fn change(random: &mut Random, data: &mut Vec<u8>, other: &[u8], numbers: &[u64]
             data.splice(at..at + gone, part);
         }
         _ => {
-            let size = random.size(16);
-            let part: Vec<u8> = (0..size).map(|_| random.next() as u8).collect();
+            let size = size(random, 16);
+            let part: Vec<u8> = (0..size).map(|_| random.number() as u8).collect();
             data.splice(at..at, part);
         }
     }
