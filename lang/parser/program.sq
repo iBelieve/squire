@@ -229,7 +229,7 @@ fn Checker.check_copy(self, input: Input, of: Str, stmt: Stmt, found: Option<Wro
     self.at = stmt.at
     let result = match self.define_function(def) {
         Ok(_) => {
-            self.unknowns.effects.as_one(original: of, copy: def.title())
+            self.unknowns.as_one(original: (of, self.known.globals[of].scheme.ty), copy: (def.title(), self.known.globals[def.title()].scheme.ty))
             self.top_stmt(input, input.program.len() - 1, stmt, found)
         }
         Err(message) => Err(message),

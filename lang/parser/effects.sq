@@ -89,12 +89,14 @@ pub class Effects {
     var pending: List<Pending>,
     /// The functions of the input.
     var functions: Map<Str, Provisional>,
+    /// The function that each copy is of (`as_one`), whose effect parameters it has.
+    var originals: Map<Str, Str>,
     /// Once `solve` ran, what reaches the root of each class.
     var solved: Option<List<Reach>>,
 }
 
 pub fn Effects.new() -> Effects {
-    Effects { nodes: [], labels: [], edges: [], known_edges: Set(), pending: [], functions: Map(), solved: None }
+    Effects { nodes: [], labels: [], edges: [], known_edges: Set(), pending: [], functions: Map(), originals: Map(), solved: None }
 }
 
 pub fn Effects.fresh(self) -> Int {
@@ -162,7 +164,7 @@ pub fn Effects.union(self, a: Int, with: Int) {
 /// A copy to check functions with whose own effects are known.
 pub fn Effects.for_trial(self) -> Effects {
     let nodes = self.nodes.iter().map(fn(n) { Node { parent: n.parent, suspends: n.suspends, labels: n.labels.copy(), never: n.never } }).to_list()
-    Effects { nodes: list(nodes), labels: list(self.labels), edges: list(self.edges), known_edges: self.known_edges.copy(), pending: [], functions: Map(), solved: None }
+    Effects { nodes: list(nodes), labels: list(self.labels), edges: list(self.edges), known_edges: self.known_edges.copy(), pending: [], functions: Map(), originals: Map(), solved: None }
 }
 
 /// Calling something of effect `from` makes `to` suspend if it does.
@@ -180,11 +182,15 @@ pub fn Effects.define(self, name: Str, known: Provisional) { self.functions.inse
 pub fn Effects.function(self, name: Str) -> Option<Provisional> { self.functions.get(name) }
 
 /// The functions `original` and `copy`, of this input, suspend as one: a copy of a
-/// function with a comptime type parameter, whose calls are checked as the function's.
+/// function with a comptime type parameter, whose calls are checked as the function's. Their
+/// effect parameters are the original's: were they of two functions, code that calls one would
+/// count as code that suspends (`settled`).
 pub fn Effects.as_one(self, original: Str, copy: Str) {
     let (Some(of), Some(made)) = (self.functions.get(original), self.functions.get(copy)) else { return nil }
     // Their parameters are alike: a comptime type parameter holds no function type.
+    self.originals.insert(copy, original)
     for (a, b) in of.params.iter().zip(made.params) {
+        self.nodes[self.find(b)].labels = Set()
         self.union(a, with: b)
     }
     self.union(a: of.own_node, with: made.own_node)
@@ -265,7 +271,7 @@ fn Effects.follow_out(self, call: Pending, out: Copied, reached: List<Reach>, wh
     let of = reached[self.find(out.node)]
     var changed = of.why != None && self.suspend_at_call(out.copy, reached, why)
     for label in self.labels_of(of) {
-        if label.owner == call.callee and let Some(param) = call.params.get(label.index) and !self.known_edges.contains((param, out.copy)) {
+        if self.is_of(label, call.callee) and let Some(param) = call.params.get(label.index) and !self.known_edges.contains((param, out.copy)) {
             self.edge(from: param, to: out.copy, why)
             changed = true
         }
@@ -333,6 +339,9 @@ fn spread_labels(reached: List<Reach>, edges: List<Edge>) {
 /// The effect parameters that reach a class.
 fn Effects.labels_of(self, reached: Reach) -> List<Label> { reached.labels.iter().map(fn(label) { self.labels[label] }).to_list() }
 
+/// Whether the label is an effect parameter of the function `name`.
+fn Effects.is_of(self, label: Label, name: Str) -> Bool { label.owner == self.originals.get(name).unwrap_or(name) }
+
 /// Once solved, what reaches the class of `n`.
 fn Effects.reach_of(self, n: Int) -> Option<Reach> { self.solved?.get(self.find(n)) }
 
@@ -340,7 +349,7 @@ fn Effects.reach_of(self, n: Int) -> Option<Reach> { self.solved?.get(self.find(
 /// solved.
 pub fn Effects.solved_function(self, name: Str) -> Option<Solved> {
     let reached = self.reach_of(self.functions.get(name)?.own_node)?
-    Some(Solved { always: reached.why, deps: indices(self.labels_of(reached).iter().filter(fn(l) { l.owner == name }).to_list()) })
+    Some(Solved { always: reached.why, deps: indices(self.labels_of(reached).iter().filter(fn(l) { self.is_of(l, name) }).to_list()) })
 }
 
 /// Which effect parameters they are, in order.
@@ -368,7 +377,7 @@ pub fn Effects.settled(self, n: Int, labels: Bool) -> Eff {
 /// effect parameters, or `Suspends` if another function's reach it too.
 pub fn Effects.settled_for(self, n: Int, owner: Str) -> Eff {
     match self.reach_of(n) {
-        Some(reached) if self.labels_of(reached).iter().any(fn(l) { l.owner != owner }) => .Suspends,
+        Some(reached) if self.labels_of(reached).iter().any(fn(l) { !self.is_of(l, owner) }) => .Suspends,
         _ => self.settled(n, labels: true),
     }
 }

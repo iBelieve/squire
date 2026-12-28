@@ -303,6 +303,16 @@ pub fn Unknowns.copied(self, ty: Ty, known: Provisional, name: Str, at: Pos) -> 
     map_effects(whole, fn(eff) { match eff { .Node(n) => .Node(copies[n]), _ => eff } })
 }
 
+/// The functions `original` and `copy`, of this input, each with its type, suspend as one, and so
+/// do the functions that they give back. A comptime type parameter holds no function type, so
+/// the effects in their types are alike.
+pub fn Unknowns.as_one(self, original: (Str, Ty), copy: (Str, Ty)) {
+    self.effects.as_one(original: original.0, copy: copy.0)
+    for (a, b) in effect_nodes(self.resolve_deep(original.1)).iter().zip(effect_nodes(self.resolve_deep(copy.1))) {
+        self.effects.union(a, with: b)
+    }
+}
+
 /// The nodes of the effects in `ty`, in order.
 fn effect_nodes(ty: Ty) -> List<Int> {
     var nodes: List<Int> = []
