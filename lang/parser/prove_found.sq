@@ -92,3 +92,61 @@ pub fn Found.add(self, other: Found) {
         self.unsure.insert(one)
     }
 }
+
+/// What was found in some code, to hand to another checker of the same program.
+pub record Followed {
+    checks: List<(Check, Seen)>,
+    calls: List<(Int, Int, Bool)>,
+    never: List<Never>,
+    seen_broken: List<(Str, Int)>,
+    breaks: Bool,
+    counted_on: List<Str>,
+    lost: List<Int>,
+    unsure: List<(Str, Check)>,
+}
+
+/// Whether its number is below that of the two for what it is of (`Found.followed`).
+fn Check.is_below(self, numbered: (Int, Int)) -> Bool {
+    match self {
+        .Kept(function) => function < numbered.1,
+        .Claim(at) | .Made(at) | .Set(at) | .Index(at) | .SetIndex(at) | .Math(at) | .SetMath(at) => at < numbered.0,
+    }
+}
+
+/// The same to hand over, if it is only about places with numbers below the two of `numbered`,
+/// for expressions and for functions: the others have a number that only this checker knows.
+pub fn Found.followed(self, numbered: (Int, Int)) -> Option<Followed> {
+    let (exprs, functions) = numbered
+    let has_checks = (self.checks.keys().to_list() + self.unsure.iter().map(fn(one) { one.1 }).to_list()).iter().all(fn(check) { check.is_below(numbered) })
+    let has_calls = self.calls.keys().all(fn(call) { max(call.0, call.1) < exprs })
+    if !has_checks || !has_calls || self.lost.iter().any(fn(function) { function >= functions }) {
+        return None
+    }
+    Some(Followed {
+        checks: self.checks.iter().to_list(),
+        calls: self.calls.iter().map(fn(one) { (one.0.0, one.0.1, one.1) }).to_list(),
+        never: list(self.never),
+        seen_broken: self.seen_broken.iter().to_list(),
+        breaks: self.breaks,
+        counted_on: self.counted_on.iter().to_list(),
+        lost: list(self.lost),
+        unsure: self.unsure.iter().to_list(),
+    })
+}
+
+pub fn Followed.found(self) -> Found {
+    let found = Found.new()
+    for (check, seen) in self.checks {
+        found.checks.insert(check, seen)
+    }
+    for (call, condition, is_right) in self.calls {
+        found.calls.insert((call, condition), is_right)
+    }
+    found.never.push_all(self.never)
+    found.note_broken(self.seen_broken)
+    found.breaks = self.breaks
+    found.counted_on = Set.from(self.counted_on.iter())
+    found.lost.push_all(self.lost)
+    found.unsure = Set.from(self.unsure.iter())
+    found
+}

@@ -6,11 +6,11 @@ fn calls(funcs: List<Int>, datas: List<U32> = []) -> Option<Code> {
     var at: List<U32> = []
     for func in funcs {
         body.push(0x10)
-        at.push(u32(body.len()))
+        at.push(u32(body.len() << 2 | A_FUNC))
         body.push(u8(func))
     }
     body.push(END)
-    Some(Code { bytes: body, funcs: at, datas })
+    Some(Code { bytes: body, numbers: at, datas })
 }
 
 /// A program's parts, whose functions are `print` (0), two of the runtime's (1 calls 0
@@ -25,6 +25,11 @@ fn example() -> Parts {
         funcs: [func(0, None), func(1, calls([0], datas: [1])), func(1, calls([])), func(2, None), func(3, calls([3, 1], datas: [3])), func(3, calls([4]))],
         runtime_funcs: 3,
         imports: [HostFunc { func: 3, module: "m", name: "i" }],
+        // The runtime has no types here but those that its functions name.
+        runtime_types: 4,
+        types: [],
+        plain: [],
+        runtime_globals: 1,
         globals: [],
         exports: [("run", 4)],
         declared: [],
@@ -64,9 +69,9 @@ test "a module has the functions that its exports reach" {
 }
 
 test "globals and declared functions are numbered, and texts are a segment" {
-    let init = Code { bytes: bytes([0xd2, 5]), funcs: [1], datas: [] }
+    let init = Code { bytes: bytes([0xd2, 5]), numbers: [1 << 2], datas: [] }
     let found = sections_of(Parts {
-        globals: [Global { ty: bytes([0x70, 0]), init }],
+        globals: [Global { ty: Code { bytes: bytes([0x70, 0]), numbers: [], datas: [] }, init }],
         declared: [2, 5],
         texts: Some(bytes("abc")),
         ..example()
@@ -94,7 +99,7 @@ test "names are of what the module keeps" {
         types: [(0, "t")],
         globals: [],
         datas: [(1, "rt.d"), (2, "rt.e")],
-        fields: [(7, [(1, "f")])],
+        fields: [(3, [(1, "f")])],
         tags: [(0, "g")],
     }
     let found = sections_of(Parts { names: Some(names), texts: Some(bytes(0)), ..example() }.module()?)
@@ -106,7 +111,7 @@ test "names are of what the module keeps" {
         + part(4, [1, 0] + text("t"))
         + part(7, [0])
         + part(9, [2, 1] + text("rt.d") + [3] + text("texts"))
-        + part(10, [1, 7, 1, 1] + text("f"))
+        + part(10, [1, 3, 1, 1] + text("f"))
         + part(11, [1, 0] + text("g")))
     // A world's console has the name that the program gives it.
     let world = sections_of(Parts { names: Some(names), print: .Func(3), ..example() }.module()?)
@@ -117,7 +122,7 @@ test "a function that is missing is an error" {
     let parts = example()
     assert_eq(Parts { imports: [], ..parts }.module(), Err("function 3 was never generated"))
     assert_eq(Parts { exports: [("run", 9)], ..parts }.module(), Err("there is no function 9"))
-    assert_eq(Kept { numbers: [None], tabled: [], places: Map(), defined: [], segments: [] }.number(0), Err("the module has no function 0"))
+    assert_eq(Kept { numbers: [None], tabled: [], places: Map(), defined: [], types: Numbering.new([], count: 0, after: 0), globals: Numbering.new([], count: 0, after: 0), segments: [] }.number(0), Err("the module has no function 0"))
 }
 
 test "a section starts with how long it is" {

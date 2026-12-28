@@ -112,11 +112,11 @@ fn Gen.lower_case(self, abis: Abis, ty: Abi, value: Int, each: sync fn(Int, Held
         let held = match (case.holds, holds) {
             (.One(one), Some(held_ty)) => {
                 let local = self.local(self.val(one))
-                self.emit_all([.LocalGet(value), .Cast(case.ty), .Get { ty: case.ty, field: 1 }, .LocalSet(local)])
+                self.emit_all([.LocalGet(value), .Case(case.ty), .Get { ty: case.ty, field: 1 }, .LocalSet(local)])
                 Held.One { ty: held_ty, local }
             }
             (.Fields(_), Some(held_ty)) => {
-                self.emit_all([.LocalGet(value), .Cast(case.ty)])
+                self.emit_all([.LocalGet(value), .Case(case.ty)])
                 Held.Fields { types: abis.parts(held_ty).unwrap_or([]), of: Parts { local: self.stash(.Ref(case.ty)), ty: case.ty, first: 1 } }
             }
             _ => Held.Nothing,

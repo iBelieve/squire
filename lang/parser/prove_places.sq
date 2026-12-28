@@ -54,7 +54,7 @@ pub fn Walk.forget(self, s: State, changes: Changes) {
         s.fields.clear()
         s.globals.clear()
     } else {
-        s.fields.retain(fn(key, field) { !changes.fields.contains((field.0, key.1)) })
+        s.fields.retain(fn(key, field) { !changes.fields.contains(self.program.field(of: field.0, name: key.1)) })
         s.globals.retain(fn(name, _) { !changes.globals.contains(name) })
     }
     self.touch(s, changes, .Param)
@@ -305,7 +305,7 @@ fn Walk.var_field(self, s: State, n: Int, class_name: Str, name: Str, ty: Ty) ->
         return known.1
     }
     let val = self.any(ty)
-    if !self.any_time().sets(of: class_name, field: name) {
+    if !self.any_time().sets(self.program.field(of: class_name, name)) {
         s.fields.set((n, name), (class_name, val))
     }
     val
@@ -317,7 +317,7 @@ pub fn Walk.set_field(self, s: State, object: Val, name: Str, val: Val) {
     let .Thing { n, ty: .Named { name: class_name, .. } } = object else { return s.fields.clear() }
     // Another name may be for the same object.
     s.fields.retain(fn(key, field) { key.1 != name || field.0 != class_name })
-    if !self.any_time().sets(of: class_name, field: name) {
+    if !self.any_time().sets(self.program.field(of: class_name, name)) {
         s.fields.set((n, name), (class_name, val))
     }
 }

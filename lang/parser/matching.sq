@@ -55,7 +55,10 @@ fn Gen.must_be(self, at: Int, value: Op, misfit: Int) {
 }
 
 fn Gen.pattern(self, pattern: Pattern, at: Int, ty: Ty, misfit: Int) -> Result<Nil, Str> {
+    let is_case = replace(self.matching.is_case, false)
     match pattern {
+        // Whichever it is, there is nothing to look at.
+        .Or(either) if is_case && either.iter().all(fn(one) { one is .Case { inner: None, .. } }) => {}
         .Any => if !self.matching.lending && self.c.checker.is_affine(ty) { self.leave_out(at, ty) },
         .Bind(name) => self.name_part(name, at, ty),
         .Or(either) => return self.match_either(pattern, either, at, ty, misfit),
@@ -78,8 +81,8 @@ fn Gen.pattern(self, pattern: Pattern, at: Int, ty: Ty, misfit: Int) -> Result<N
             value => return self.pattern(value, at, ty, misfit),
         },
         .Str(text) => self.must_be_text(at, text, misfit),
-        .Case { case, inner } => return self.case_pattern(case.name, inner, at, ty, misfit),
-        .Fields { maker, fields, .. } => return self.fields_of(maker, fields, at, ty, misfit),
+        .Case { case, inner } => return self.case_pattern(case.name, inner, at, ty, is_case, misfit),
+        .Fields { maker, fields, .. } => return self.fields_of(maker, fields, at, ty, is_case, misfit),
     }
     Ok(nil)
 }
@@ -155,10 +158,12 @@ fn Gen.must_be_case(self, at: Int, base: Int, tag: Int, misfit: Int) {
     self.br_if(misfit)
 }
 
-fn Gen.case_pattern(self, name: Str, inner: Option<Pattern>, at: Int, ty: Ty, misfit: Int) -> Result<Nil, Str> {
+fn Gen.case_pattern(self, name: Str, inner: Option<Pattern>, at: Int, ty: Ty, is_case: Bool, misfit: Int) -> Result<Nil, Str> {
     let (base, cases) = self.enum_parts(ty)?
     let (tag, case) = case_named(ty, cases, name)?
-    self.must_be_case(at, base, tag, misfit)
+    if !is_case {
+        self.must_be_case(at, base, tag, misfit)
+    }
     if let (Some(within), .One(held)) = (inner, case.holds) {
         let val = self.val(held)
         self.held(local: at, ty: case.ty, field: 1)
@@ -169,14 +174,16 @@ fn Gen.case_pattern(self, name: Str, inner: Option<Pattern>, at: Int, ty: Ty, mi
 }
 
 /// Match a record's fields, or a case's.
-fn Gen.fields_of(self, maker: Maker, patterns: List<FieldPattern>, at: Int, ty: Ty, misfit: Int) -> Result<Nil, Str> {
+fn Gen.fields_of(self, maker: Maker, patterns: List<FieldPattern>, at: Int, ty: Ty, is_case: Bool, misfit: Int) -> Result<Nil, Str> {
     match self.c.shapes.shape_of(ty) {
         Some(.Record { ty: made, fields }) => self.fields_pattern(patterns, at, made, first: 0, fields, misfit),
         Some(.Enum { base, cases }) => {
             let (tag, made, fields) = case_fields(ty, cases, maker.own_name())?
-            self.must_be_case(at, base, tag, misfit)
+            if !is_case {
+                self.must_be_case(at, base, tag, misfit)
+            }
             let case = self.local(.Ref(made))
-            self.emit_all([.LocalGet(at), .Cast(made), .LocalSet(case)])
+            self.emit_all([.LocalGet(at), .Case(made), .LocalSet(case)])
             self.fields_pattern(patterns, at: case, made, first: 1, fields, misfit)
         }
         _ => Err("a {ty.shown()} has no fields"),
@@ -344,23 +351,20 @@ pub fn Gen.match_arms(self, subject: Expr, arms: List<Arm>, form: Form, ty: Ty) 
     }
     let done = self.open(.Block(Some(val)))
     let taken = self.local(.I32)
+    // Code that resumes in an arm looks for it in its own way.
+    let jumps = if self.on_path() { None } else { self.jumps(arms, subject_ty) }
+    let labels = match jumps { Some(known) => self.jump(known, at, count: arms.len()), None => [] }
     for (i, arm) in arms.iter().enumerate() {
-        let next = self.open(.Block(None))
-        self.context.scopes.push([])
-        self.frames.push([])
-        var left_out: List<LeftOut> = []
-        self.chosen(taken, i, next, fn() {
-            left_out = self.match_pattern(subject, arm.pattern, at, subject_ty, lends, unpacking: false, Some(next))?
-            Ok(nil)
-        })?
-        if let Some(guard) = arm.guard {
-            self.guard(guard, at, subject_ty, lends, next)?
+        let next = match jumps {
+            Some(known) => {
+                self.close()
+                self.matching.is_case = known.is_case[i]
+                labels[known.next[i]]
+            }
+            None => self.open(.Block(None)),
         }
-        // Resources that the pattern does not name end here; those that it names are the
-        // arm's.
-        self.resumable(sites: false, None, fn() { self.drop_left_out(left_out) })?
-        self.take(arm.body)?
-        let _ = self.context.scopes.pop()
+        self.frames.push([])
+        self.arm(Matched { subject, at, ty: subject_ty, lends, taken }, arm, i, next)?
         // Without an else, nothing takes the value.
         if form is .IfLet {
             self.discard(self.kept_type(arm.body))?
@@ -368,12 +372,127 @@ pub fn Gen.match_arms(self, subject: Expr, arms: List<Arm>, form: Form, ty: Ty) 
         }
         self.close_frame()?
         self.br(done)
+        if jumps is None {
+            self.close()
+        }
+    }
+    if jumps is Some(_) {
         self.close()
     }
     // The checker made sure that some arm fits.
     self.emit(UNREACHABLE)
     self.close()
     self.close_frame()
+}
+
+/// What a match looks at.
+record Matched {
+    subject: Expr,
+    /// The local that has it, and its type.
+    at: Int,
+    ty: Ty,
+    /// Whether the match only lends it to its arms.
+    lends: Bool,
+    /// The local that has the number of the arm taken, for code that resumes.
+    taken: Int,
+}
+
+/// Arm `i`, up to the value it gives: it goes to `next` if it does not fit.
+fn Gen.arm(self, matched: Matched, arm: Arm, i: Int, next: Int) -> Result<Nil, Str> {
+    let Matched { subject, at, ty, lends, taken } = matched
+    self.context.scopes.push([])
+    var left_out: List<LeftOut> = []
+    self.chosen(taken, i, next, fn() {
+        left_out = self.match_pattern(subject, arm.pattern, at, ty, lends, unpacking: false, Some(next))?
+        Ok(nil)
+    })?
+    if let Some(guard) = arm.guard {
+        self.guard(guard, at, ty, lends, next)?
+    }
+    // Resources that the pattern does not name end here; those that it names are the arm's.
+    self.resumable(sites: false, None, fn() { self.drop_left_out(left_out) })?
+    self.take(arm.body)?
+    let _ = self.context.scopes.pop()
+    Ok(nil)
+}
+
+/// How a match on an enum with many cases goes on, by the number of the arm, or of all arms if
+/// that is none of them.
+record Jumps {
+    /// For each case, the first arm that may fit.
+    first: List<Int>,
+    /// For each arm, the one to try if it does not fit.
+    next: List<Int>,
+    /// Whether the value is known to be a case that the arm's pattern takes, once code gets there.
+    is_case: List<Bool>,
+    /// The type of the enum's struct.
+    base: Int,
+}
+
+/// With fewer arms than this for some cases only, each looks which case it is.
+let MANY_ARMS = 3
+
+/// How a match with these arms goes to the one for each case at once, if that is worth it.
+fn Gen.jumps(self, arms: List<Arm>, ty: Ty) -> Option<Jumps> {
+    let Some(.Enum { base, cases }) = self.c.shapes.shape_of(ty) else { return None }
+    let all = (0..cases.len()).iter().to_list()
+    let of_cases = arms.iter().map(fn(arm) { cases_of(arm.pattern, cases) }).to_list()
+    let count = of_cases.iter().filter(fn(of) { of is Some(_) }).count()
+    // The table has a byte for each case, and looking for one takes about 10.
+    if count < MANY_ARMS || cases.len() > count * 8 {
+        return None
+    }
+    let takes = of_cases.iter().map(fn(of) { of.unwrap_or(all) }).to_list()
+    var next: List<Int> = []
+    var is_case = of_cases.iter().map(fn(of) { of is Some(_) }).to_list()
+    for (i, arm) in arms.iter().enumerate() {
+        // What it may be if this arm does not fit.
+        let left = if is_case[i] { takes[i] } else { all }
+        let after = ((i + 1)..arms.len()).iter().find(fn(j) { left.iter().any(fn(tag) { takes[j].contains(tag) }) }).unwrap_or(arms.len())
+        if after < arms.len() && (arm.guard is Some(_) || !is_case[i] || !always_fits(arm.pattern)) && !left.iter().all(fn(tag) { takes[after].contains(tag) }) {
+            is_case[after] = false
+        }
+        next.push(after)
+    }
+    let first = all.iter().map(fn(tag) { takes.iter().position(fn(taken) { taken.contains(tag) }).unwrap_or(arms.len()) }).to_list()
+    Some(Jumps { first, next, is_case, base })
+}
+
+/// The numbers of the cases that the pattern takes, or none if it may take any.
+fn cases_of(pattern: Pattern, cases: List<Case>) -> Option<List<Int>> {
+    let number = fn(name: Str) { cases.iter().position(fn(one) { one.name == name }).map(fn(tag) { [tag] }) }
+    match pattern {
+        .Case { case, .. } => number(case.name),
+        .Fields { maker, .. } => number(maker.own_name()),
+        .Or(either) => {
+            var all: List<Int> = []
+            for one in either {
+                all.push_all(cases_of(one, cases)?)
+            }
+            Some(all)
+        }
+        _ => None,
+    }
+}
+
+/// Whether the pattern of a case fits whatever the case holds.
+fn always_fits(pattern: Pattern) -> Bool {
+    match pattern {
+        .Case { inner, .. } => inner is None | Some(.Any | .Bind(_)),
+        .Fields { fields, .. } => fields.iter().all(fn(one) { one.pattern is .Any | .Bind(_) }),
+        .Or(either) => either.iter().all(always_fits),
+        _ => false,
+    }
+}
+
+/// Go to the arm for the case that the value in the local `at` is, as `jumps` says: each of the
+/// `count` arms starts as another block ends. Gives their labels, and that of what follows them.
+fn Gen.jump(self, jumps: Jumps, at: Int, count: Int) -> List<Int> {
+    let labels = (0..(count + 1)).iter().map(fn(_) { self.open(.Block(None)) }).to_list().reverse()
+    self.get_field(local: at, ty: jumps.base, field: 0)
+    let to = jumps.first.iter().map(fn(arm) { labels[arm] }).to_list()
+    self.br_table(to.slice(start: 0, end: to.len() - 1), default: to[to.len() - 1])
+    labels
 }
 
 /// The guard of a match's arm whose pattern fits: go to `next` if it is false. It only looks

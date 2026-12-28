@@ -62,7 +62,7 @@ pub fn init(gic: &Gic) {
 /// Set up this core's own part of the GIC: its interface, and the interrupts
 /// that cores send each other.
 pub fn init_core() {
-    for intid in [cores::WAKE, cores::STOP, cores::HALT] {
+    for intid in [cores::WAKE, cores::STOP, cores::HALT, cores::TICK] {
         enable(intid);
     }
     // SAFETY: the registers of this core's interface, whose interrupts are
@@ -125,13 +125,13 @@ pub fn disable(intid: u32) {
 }
 
 /// Called from the IRQ vector: acknowledge, dispatch and complete one
-/// interrupt.
-pub fn handle_irq() {
+/// interrupt. Gives whether it was a tick of the timer, here or on core 0.
+pub fn handle_irq() -> bool {
     // SAFETY: reading IAR acknowledges the interrupt; we always complete it.
     let iar = unsafe { read_volatile(gicc(GICC_IAR)) };
     let intid = iar & 0x3ff;
     if intid >= SPURIOUS {
-        return;
+        return false;
     }
     match intid {
         crate::timer::IRQ => crate::timer::handle_irq(),
@@ -141,4 +141,5 @@ pub fn handle_irq() {
     }
     // SAFETY: completes the interrupt acknowledged above.
     unsafe { write_volatile(gicc(GICC_EOIR), iar) };
+    matches!(intid, crate::timer::IRQ | cores::TICK)
 }

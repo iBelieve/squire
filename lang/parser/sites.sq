@@ -80,7 +80,7 @@ pub fn Ty.can_suspend(self) -> Bool { self is .Fn { eff: .Suspends, .. } }
 pub fn Gen.can_suspend(self) -> Bool { self.suspending.how is Some(_) }
 
 /// Whether the code being compiled has to be resumable.
-fn Gen.on_path(self) -> Bool { match self.suspending.how { Some(how) => how.is_path, None => false } }
+pub fn Gen.on_path(self) -> Bool { match self.suspending.how { Some(how) => how.is_path, None => false } }
 
 // Which code holds sites.
 

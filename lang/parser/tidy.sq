@@ -1,0 +1,765 @@
+// Tidying a function's instructions once they are made, so that its code is short: the code
+// generator gives every value a local where it might need one, leaves a value of each
+// statement, and compiles small functions into their callers with all that comes with that.
+//
+// This leaves out code that never runs and blocks that nothing leaves early, reads a local in
+// place of its copies, makes no values that nothing uses, and leaves a value on the stack, where
+// the order of the code lets it, in place of a local. Then the values that are left share
+// locals, and the locals of one type go together.
+//
+// Instructions stay where they are until the end: one that is left out is `NOTHING` until then.
+use @/builder/Builder
+use @/ops/{DROP, ELSE, END, I32_EQZ, Op, RETURN, UNREACHABLE, Val}
+use @/ops/{I32_EQ, I32_NE}
+use @/structs/{EXTEND, EXTEND_U, WRAP}
+use @/webs/{NO_WEB, Web, Webs}
+
+/// An instruction that does nothing.
+let NOTHING = Op.Plain(0x01)
+
+/// A function's code, tidied.
+pub record Tidied {
+    ops: List<Op>,
+    /// The types of its locals, its parameters first.
+    locals: List<Val>,
+    /// The number of each local that it had, if that is still there.
+    numbers: List<Option<Int>>,
+}
+
+/// Tidy the code of a function that gives this many results.
+pub fn Builder.tidied(self, ops: List<Op>, locals: List<Val>, params: Int, results: Int) -> Tidied {
+    let shorter = self.running(ops)
+    let webs = Webs.find(shorter.ops, count: locals.len(), params, ends: shorter.ends)
+    let tidier = Tidier {
+        m: self,
+        ops: take(shorter.ops),
+        webs,
+        params,
+        results,
+        droppable: shorter.droppable,
+        dropped: [],
+        drops_after: Set(),
+        around: [],
+        stack: [],
+        waiting: [NO_WEB].repeat(locals.len()),
+    }
+    tidier.share_copies()
+    tidier.drop_unused()
+    tidier.use_stack()
+    let (kept, slots) = tidier.places(locals)
+    Tidied { ops: tidier.written(slots), locals: kept, numbers: tidier.numbers(slots, locals.len()) }
+}
+
+// Code that runs.
+
+/// A block, a loop or an if that is open.
+class Open {
+    /// Where it starts, in the code that is left.
+    at: Int,
+    is_loop: Bool,
+    has_result: Bool,
+    /// Whether something goes to its label, and whether that may also go on.
+    var is_target: Bool,
+    var is_tested: Bool,
+    /// Whether the end of one of its branches is reached.
+    var ends: Bool,
+    /// Whether it is an if whose `else` did not come yet.
+    var is_if: Bool,
+}
+
+/// The code without what never runs.
+class Running {
+    var ops: List<Op>,
+    /// Where each loop ends, by where it starts.
+    var ends: Map<Int, Int>,
+    /// Where the blocks end whose result can be dropped before they leave it.
+    var droppable: Set<Int>,
+    /// The blocks that nothing goes to the label of.
+    var plain: Set<Int>,
+    var around: List<Open>,
+    /// Within how many blocks of code that never runs this is: 0 if this does run.
+    var skipped: Int,
+}
+
+/// Leave out code that never runs, and blocks that nothing goes to the end of.
+fn Builder.running(self, ops: List<Op>) -> Running {
+    let running = Running { ops: [], ends: Map(), droppable: Set(), plain: Set(), around: [], skipped: 0 }
+    for op in ops {
+        running.op(op)
+    }
+    if running.plain.len() > 0 {
+        running.open_up()
+    }
+    running
+}
+
+fn Running.op(self, op: Op) {
+    if self.skipped > 0 {
+        self.skip(op)
+        return
+    }
+    match op {
+        .Block(result) => self.opens(op, is_if: false, result),
+        .If(result) => self.opens(op, is_if: true, result),
+        .Loop | .Try { .. } => {
+            if let .Try { label, .. } = op {
+                self.goes(label, is_tested: true)
+            }
+            self.opens(op, is_if: false, None)
+        }
+        .Br(label) => {
+            self.goes(label, is_tested: false)
+            self.stops(op)
+        }
+        .BrIf(label) => {
+            self.goes(label, is_tested: true)
+            self.ops.push(op)
+        }
+        .BrTable { labels, default } => {
+            for label in labels + [default] {
+                self.goes(label, is_tested: true)
+            }
+            self.stops(op)
+        }
+        _ if op == ELSE || op == END => self.closes(op, is_reached: true),
+        _ if op == RETURN || op == UNREACHABLE => self.stops(op),
+        _ => self.ops.push(op),
+    }
+}
+
+fn Running.opens(self, op: Op, is_if: Bool, result: Option<Val>) {
+    self.around.push(Open { at: self.ops.len(), is_loop: op == .Loop, has_result: result is Some(_), is_target: false, is_tested: false, ends: false, is_if })
+    self.ops.push(op)
+}
+
+fn Running.goes(self, label: Int, is_tested: Bool) {
+    if label < self.around.len() {
+        let open = self.around[self.around.len() - 1 - label]
+        open.is_target = true
+        open.is_tested = open.is_tested || is_tested
+    }
+}
+
+/// The code after this instruction, to the end of its block, never runs.
+fn Running.stops(self, op: Op) {
+    self.ops.push(op)
+    self.skipped = 1
+}
+
+fn Running.skip(self, op: Op) {
+    match op {
+        .Block(_) | .Loop | .If(_) | .Try { .. } => { self.skipped += 1 }
+        _ if op == END && self.skipped > 1 => { self.skipped -= 1 }
+        _ if op == END || op == ELSE && self.skipped == 1 => {
+            self.skipped = 0
+            self.closes(op, is_reached: false)
+        }
+        _ => {}
+    }
+}
+
+/// The code of an if's first branch or of a block is over.
+fn Running.closes(self, op: Op, is_reached: Bool) {
+    let open = self.around[self.around.len() - 1]
+    open.ends = open.ends || is_reached
+    self.ops.push(op)
+    if op == ELSE {
+        open.is_if = false
+        return
+    }
+    let _ = self.around.pop()
+    let end = self.ops.len() - 1
+    if open.is_loop {
+        self.ends[open.at] = end
+    }
+    if open.has_result && !open.is_tested {
+        self.droppable.insert(end)
+    }
+    if !open.is_target && self.ops[open.at] is .Block(_) | .Loop {
+        self.plain.insert(open.at)
+    }
+    // An if without an else goes on if it is not so.
+    if !open.ends && (open.is_loop || !open.is_target) && !open.is_if {
+        self.stops(UNREACHABLE)
+    }
+}
+
+/// Leave out the blocks that nothing goes to the label of: their code is in the one around.
+fn Running.open_up(self) {
+    let (ops, plain, droppable) = (self.ops, self.plain, self.droppable)
+    self.ops = []
+    self.ends = Map()
+    self.droppable = Set()
+    // Where each open block starts now, or nothing if it is left out.
+    var open: List<Option<Int>> = []
+    let now = fn(label: Int) -> Int { label - (0..min(label, open.len())).iter().filter(fn(i) { open[open.len() - 1 - i] is None }).count() }
+    for (i, op) in ops.iter().enumerate() {
+        match op {
+            .Block(_) | .Loop | .If(_) | .Try { .. } => {
+                let is_plain = plain.contains(i)
+                let changed = if let .Try { tag, label } = op { Op.Try { tag, label: now(label) } } else { op }
+                open.push(if is_plain { None } else { Some(self.ops.len()) })
+                if !is_plain {
+                    self.ops.push(changed)
+                }
+            }
+            .Br(label) => self.ops.push(.Br(now(label))),
+            .BrIf(label) => self.ops.push(.BrIf(now(label))),
+            .BrTable { labels, default } => self.ops.push(.BrTable { labels: labels.iter().map(now).to_list(), default: now(default) }),
+            _ if op == END => {
+                if let Some(at) = open.pop() {
+                    if droppable.contains(i) {
+                        self.droppable.insert(self.ops.len())
+                    }
+                    self.ops.push(op)
+                    if self.ops[at] == .Loop {
+                        self.ends[at] = self.ops.len() - 1
+                    }
+                }
+            }
+            // What was the end of a block that is left out.
+            _ if op == UNREACHABLE && self.ops.len() > 0 && self.ops[self.ops.len() - 1].is_way_out() => {}
+            _ => self.ops.push(op),
+        }
+    }
+}
+
+/// Whether the code after this instruction, to the end of its block, never runs.
+fn Op.is_way_out(self) -> Bool { match self { .Br(_) | .BrTable { .. } => true, _ => self == RETURN || self == UNREACHABLE } }
+
+// Copies and values that nothing uses.
+
+/// How many values were on the stack where a block started, and whether it is a loop, has a
+/// result, or has one that is dropped.
+record Below { count: Int, is_loop: Bool, has_result: Bool }
+
+class Tidier {
+    m: Builder,
+    var ops: List<Op>,
+    webs: Webs,
+    params: Int,
+    results: Int,
+    /// Where the blocks end whose result can be dropped before they leave it.
+    droppable: Set<Int>,
+    /// While going back over the code: whether the result of each block around it is dropped.
+    var dropped: List<Bool>,
+    /// The instructions after which a value is dropped.
+    var drops_after: Set<Int>,
+    var around: List<Below>,
+    /// The values on the stack: `NO_WEB`, or for one that would be there if the instruction
+    /// that sets a local with it did not take it off, the number of that instruction.
+    var stack: List<Int>,
+    /// The instruction that sets each local with such a value.
+    var waiting: List<Int>,
+}
+
+/// Whether the instruction gives a value that is as short to give again as to keep.
+fn is_short(op: Op) -> Bool { match op { .I32(n) | .I64(n) => -64 <= n && n < 64, .Null(_) => true, _ => false } }
+
+/// Read what a local is a copy of in its place, as long as that does not change.
+fn Tidier.share_copies(self) {
+    for i in 0..self.ops.len() {
+        let op = self.ops[i]
+        match op {
+            .LocalGet(_) => {
+                if let Some((same, web)) = self.webs.all[self.webs.at[i]].same {
+                    self.ops[i] = same
+                    self.webs.at[i] = web
+                }
+            }
+            .LocalSet(_) | .LocalTee(_) if i > 0 => self.copies(i, op),
+            _ => {}
+        }
+    }
+}
+
+/// Instruction `i` sets a local: maybe to what another has.
+fn Tidier.copies(self, i: Int, op: Op) {
+    let web = self.webs.all[self.webs.at[i]]
+    let from = self.ops[i - 1]
+    if web.sets != 1 || web.is_first {
+        return
+    }
+    match from {
+        .LocalGet(local) => {
+            if !self.webs.stays(local, from: i, to: web.end) {
+                return
+            }
+            let of = self.webs.all[self.webs.at[i - 1]]
+            of.reads += web.reads
+            of.end = max(of.end, web.end)
+            if op is .LocalSet(_) {
+                of.reads -= 1
+            }
+        }
+        _ if !is_short(from) => return,
+        _ => {}
+    }
+    web.same = Some((from, self.webs.at[i - 1]))
+    if op is .LocalSet(_) {
+        self.ops[i - 1] = NOTHING
+    }
+    self.ops[i] = NOTHING
+}
+
+/// Leave out what makes values that nothing uses, going back over the code: whether a value is
+/// used is known before what makes it.
+fn Tidier.drop_unused(self) {
+    // Whether the value that the code up to here leaves is dropped.
+    var drops = false
+    for at in 0..self.ops.len() {
+        let i = self.ops.len() - 1 - at
+        let op = self.ops[i]
+        if op == NOTHING {
+            continue
+        }
+        if op == DROP && !drops {
+            self.ops[i] = NOTHING
+            drops = true
+            continue
+        }
+        drops = match op {
+            .LocalSet(_) if !drops => self.sets_unused(i),
+            .Block(_) | .If(_) | .Loop | .Try { .. } => self.starts(i, op),
+            .Br(label) => label < self.dropped.len() && self.dropped[self.dropped.len() - 1 - label],
+            _ if op == END || op == ELSE => self.ends(i, op, drops),
+            _ if drops => self.makes_unused(i, op),
+            .LocalTee(_) if self.webs.all[self.webs.at[i]].reads == 0 => {
+                self.ops[i] = NOTHING
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Whether the value for the local is dropped, since nothing reads it.
+fn Tidier.sets_unused(self, i: Int) -> Bool {
+    if self.webs.all[self.webs.at[i]].reads > 0 {
+        return false
+    }
+    self.ops[i] = NOTHING
+    true
+}
+
+/// Instruction `i` makes a value that is dropped: whether it takes one that is, in its place.
+fn Tidier.makes_unused(self, i: Int, op: Op) -> Bool {
+    match op {
+        .LocalTee(local) => {
+            self.ops[i] = .LocalSet(local)
+            return self.sets_unused(i)
+        }
+        .LocalGet(_) => { self.webs.all[self.webs.at[i]].reads -= 1 }
+        .I32(_) | .I64(_) | .F64(_) | .ZeroVector | .GlobalGet(_) | .Null(_) | .Tabled(_) | .RefFunc(_) => {}
+        .Plain(code) if op.effect().0 == 1 && is_harmless(code) => {
+            self.ops[i] = NOTHING
+            return true
+        }
+        _ => {
+            self.drops_after.insert(i)
+            return false
+        }
+    }
+    self.ops[i] = NOTHING
+    false
+}
+
+/// Whether an instruction that calculates from one value does nothing else: turning a Float to
+/// an integer can fail.
+fn is_harmless(code: Int) -> Bool { code >= 0x45 && !(0xa8 <= code && code <= 0xb1 && code != 0xac && code != 0xad) }
+
+/// A branch or a block ends here: whether the value it leaves is dropped, as what comes after
+/// says.
+fn Tidier.ends(self, i: Int, op: Op, drops: Bool) -> Bool {
+    if op == ELSE {
+        return self.reaches(i) && self.dropped[self.dropped.len() - 1]
+    }
+    let is_dropped = drops && self.droppable.contains(i)
+    self.dropped.push(is_dropped)
+    if drops && !is_dropped {
+        self.drops_after.insert(i)
+    }
+    is_dropped && self.reaches(i)
+}
+
+/// Whether the code before instruction `i` goes on to it.
+fn Tidier.reaches(self, i: Int) -> Bool { !self.ops[i - 1].is_way_out() }
+
+/// Where a block starts. If its result is dropped it has none. No value that the code before
+/// leaves is dropped here.
+fn Tidier.starts(self, i: Int, op: Op) -> Bool {
+    if self.dropped.pop() {
+        self.ops[i] = if op is .If(_) { .If(None) } else { .Block(None) }
+    }
+    false
+}
+
+// The stack in place of locals.
+
+/// Leave a value on the stack, in place of setting a local with it, if it is there again when
+/// something reads the local: what comes in between leaves nothing on top of it.
+fn Tidier.use_stack(self) {
+    for i in 0..self.ops.len() {
+        let op = self.ops[i]
+        if op != NOTHING {
+            self.stacks(i, op)
+        }
+        if self.drops_after.contains(i) {
+            self.take(1)
+        }
+    }
+}
+
+fn Tidier.stacks(self, i: Int, op: Op) {
+    match op {
+        .LocalGet(local) => {
+            if self.takes_waiting(self.waiting[local]) {
+                self.leaves_on_stack(i, from: self.waiting[local], local)
+            } else {
+                self.stack.push(NO_WEB)
+            }
+        }
+        .LocalSet(local) => {
+            self.take(1)
+            self.stack.push(i)
+            self.waiting[local] = i
+        }
+        .LocalTee(local) => {
+            self.waiting[local] = NO_WEB
+            self.passes(takes: 1, gives: 1)
+        }
+        .Block(_) | .Loop | .If(_) | .Try { .. } => {
+            if op is .If(_) {
+                self.take(1)
+            }
+            self.around.push(Below { count: self.stack.len(), is_loop: op == .Loop, has_result: op is .Block(Some(_)) | .If(Some(_)) })
+        }
+        .Br(label) => self.take(self.given_to(label)),
+        .BrIf(label) => {
+            self.take(1)
+            let count = self.given_to(label)
+            self.passes(takes: count, gives: count)
+        }
+        .BrTable { default, .. } => self.take(1 + self.given_to(default)),
+        .Call(func) => {
+            let (params, results) = self.m.func_size(func)
+            self.passes(takes: params, gives: results)
+        }
+        .CallRef(ty) | .CallTabled(ty) => {
+            let (params, results) = self.m.sizes[ty]
+            self.passes(takes: params + 1, gives: results)
+        }
+        .New(ty) => self.passes(takes: self.m.sizes[ty].0, gives: 1),
+        _ if op == ELSE || op == END => self.closes(op),
+        _ if op == RETURN => {
+            self.take(self.results)
+            // The last instruction is not needed if only what the function gives is left.
+            if i == self.ops.len() - 1 && !self.stack.contains(NO_WEB) {
+                self.ops[i] = NOTHING
+            }
+        }
+        _ if op == UNREACHABLE => {}
+        _ => {
+            let (takes, gives) = op.effect()
+            self.passes(takes, gives)
+        }
+    }
+}
+
+/// Whether the value that instruction `from` could leave is on top of the stack, but for others
+/// like it, and then it is there from now on. The others can still be left on top of it.
+fn Tidier.takes_waiting(self, from: Int) -> Bool {
+    if from == NO_WEB {
+        return false
+    }
+    let floor = match self.around.last() { Some(below) => below.count, None => 0 }
+    var at = self.stack.len() - 1
+    while at >= floor && self.stack[at] != NO_WEB {
+        if self.stack[at] == from {
+            self.stack[at] = NO_WEB
+            return true
+        }
+        at -= 1
+    }
+    false
+}
+
+/// Instruction `i` reads what instruction `from` leaves on the stack.
+fn Tidier.leaves_on_stack(self, i: Int, from: Int, local: Int) {
+    let web = self.webs.all[self.webs.at[from]]
+    self.ops[from] = if web.sets == 1 && web.reads == 1 { NOTHING } else { .LocalTee(local) }
+    self.ops[i] = NOTHING
+    self.waiting[local] = NO_WEB
+}
+
+/// Take this many values off the stack, and those above them that would only be there without
+/// their local.
+fn Tidier.take(self, count: Int) {
+    for _ in 0..count {
+        while self.stack.len() > 0 && self.stack.pop() != NO_WEB {}
+    }
+}
+
+fn Tidier.passes(self, takes: Int, gives: Int) {
+    self.take(takes)
+    for _ in 0..gives {
+        self.stack.push(NO_WEB)
+    }
+}
+
+/// How many values go with code that goes to the label.
+fn Tidier.given_to(self, label: Int) -> Int {
+    if label >= self.around.len() {
+        return self.results
+    }
+    let below = self.around[self.around.len() - 1 - label]
+    if below.has_result && !below.is_loop { 1 } else { 0 }
+}
+
+fn Tidier.closes(self, op: Op) {
+    let below = self.around[self.around.len() - 1]
+    while self.stack.len() > below.count {
+        let _ = self.stack.pop()
+    }
+    if op == END {
+        let _ = self.around.pop()
+        if below.has_result {
+            self.stack.push(NO_WEB)
+        }
+    }
+}
+
+// Where the values go.
+
+/// The locals of one type that the tidied function has, by their place in `Places.slots`.
+class Kind { val: Val, var slots: List<Int>, var uses: Int }
+
+/// A local of the tidied function: the last instruction that needs what it holds so far, and
+/// how many use it.
+class Slot { kind: Int, var until: Int, var uses: Int }
+
+/// Which local each web is in.
+class Places {
+    webs: List<Web>,
+    /// How many instructions use each web.
+    uses: List<Int>,
+    var kinds: List<Kind>,
+    /// The kind of each local that the function had.
+    var kind_of: List<Int>,
+    var slots: List<Slot>,
+    /// The slot of each web, or `NO_WEB`.
+    var of: List<Int>,
+}
+
+/// How many instructions use each web.
+fn Tidier.uses(self) -> List<Int> {
+    var uses = [0].repeat(self.webs.all.len())
+    for i in 0..self.ops.len() {
+        if self.ops[i] is .LocalGet(_) | .LocalSet(_) | .LocalTee(_) {
+            uses[self.webs.at[i]] += 1
+        }
+    }
+    uses
+}
+
+/// The types of the locals that the function needs, and the number of the one that each web is
+/// in, or `NO_WEB`.
+fn Tidier.places(self, locals: List<Val>) -> (List<Val>, List<Int>) {
+    let places = Places { webs: self.webs.all, uses: self.uses(), kinds: [], kind_of: [], slots: [], of: [] }
+    var known: Map<Val, Int> = Map()
+    for val in locals {
+        if !known.contains_key(val) {
+            known[val] = places.kinds.len()
+            places.kinds.push(Kind { val, slots: [], uses: 0 })
+        }
+        places.kind_of.push(known[val])
+    }
+    places.of.push_all([NO_WEB].repeat(self.webs.all.len()))
+    for web in 0..self.params {
+        places.put(web, slot: places.add(places.kind_of[web]))
+    }
+    // Those that need a local's first value have one for themselves.
+    for is_first in [true, false] {
+        for web in self.params..self.webs.all.len() {
+            if places.uses[web] > 0 && self.webs.all[web].is_first == is_first {
+                places.put(web, slot: places.free(web, is_first))
+            }
+        }
+    }
+    places.in_order(self.params)
+}
+
+fn Places.add(self, kind: Int) -> Int {
+    self.slots.push(Slot { kind, until: -1, uses: 0 })
+    self.kinds[kind].slots.push(self.slots.len() - 1)
+    self.slots.len() - 1
+}
+
+/// A local that nothing needs any more where the web starts, or a new one.
+fn Places.free(self, web: Int, is_first: Bool) -> Int {
+    let kind = self.kind_of[self.webs[web].local]
+    let start = self.webs[web].start
+    let known = if is_first { None } else { self.kinds[kind].slots.iter().find(fn(slot) { self.slots[slot].until < start }) }
+    match known { Some(slot) => slot, None => self.add(kind) }
+}
+
+fn Places.put(self, web: Int, slot: Int) {
+    let to = self.slots[slot]
+    to.until = self.webs[web].end
+    to.uses += self.uses[web]
+    self.of[web] = slot
+}
+
+/// Number the locals: after the parameters, those of one type go together, and the types and
+/// locals with the most uses first, since low numbers are shorter.
+fn Places.in_order(self, params: Int) -> (List<Val>, List<Int>) {
+    var numbers = (0..self.slots.len()).iter().to_list()
+    var vals = numbers[0..params].iter().map(fn(slot) { self.kinds[self.slots[slot].kind].val }).to_list()
+    for kind in self.kinds {
+        kind.slots = kind.slots.iter().filter(fn(slot) { slot >= params }).to_list().sort_by(fn(slot) { -self.slots[slot].uses })
+        kind.uses = kind.slots.iter().map(fn(slot) { self.slots[slot].uses }).sum()
+    }
+    for kind in self.kinds.iter().filter(fn(kind) { kind.slots.len() > 0 }).to_list().sort_by(fn(kind) { -kind.uses / kind.slots.len() }) {
+        for slot in kind.slots {
+            numbers[slot] = vals.len()
+            vals.push(kind.val)
+        }
+    }
+    (vals, self.of.iter().map(fn(slot) { if slot == NO_WEB { NO_WEB } else { numbers[slot] } }).to_list())
+}
+
+/// The number of each local that the function had: of where its first value is.
+fn Tidier.numbers(self, places: List<Int>, count: Int) -> List<Option<Int>> {
+    var numbers: List<Option<Int>> = [None].repeat(count)
+    for (web, place) in places.iter().enumerate() {
+        let local = self.webs.all[web].local
+        if place != NO_WEB && numbers[local] is None {
+            numbers[local] = Some(place)
+        }
+    }
+    numbers
+}
+
+// The code.
+
+class Writer { var ops: List<Op> }
+
+/// The instructions that are left, with the locals that `places` gives each web.
+fn Tidier.written(self, places: List<Int>) -> List<Op> {
+    let writer = Writer { ops: [] }
+    for i in 0..self.ops.len() {
+        match self.ops[i] {
+            .LocalGet(_) => writer.ops.push(.LocalGet(places[self.webs.at[i]])),
+            .LocalSet(_) => writer.ops.push(.LocalSet(places[self.webs.at[i]])),
+            .LocalTee(_) => writer.ops.push(.LocalTee(places[self.webs.at[i]])),
+            op if op == NOTHING => {}
+            op => writer.op(op),
+        }
+        if self.drops_after.contains(i) {
+            writer.op(DROP)
+        }
+    }
+    take(writer.ops)
+}
+
+/// Take the last instruction off, if it is this.
+fn Writer.takes(self, op: Op) -> Bool {
+    if self.ops.last() != Some(op) {
+        return false
+    }
+    let _ = self.ops.pop()
+    true
+}
+
+fn Writer.op(self, op: Op) {
+    match op {
+        .If(_) | .BrIf(_) => {
+            // Not zero is what they ask.
+            let _ = self.takes_zero_test(I32_NE)
+            self.ops.push(op)
+        }
+        .Plain(code) => self.plain(op, code),
+        _ => self.ops.push(op),
+    }
+}
+
+/// Take a comparison with zero off.
+fn Writer.takes_zero_test(self, op: Op) -> Bool {
+    let count = self.ops.len()
+    if count < 2 || self.ops[count - 1] != op || self.ops[count - 2] != .I32(0) {
+        return false
+    }
+    self.takes(op) && self.takes(.I32(0))
+}
+
+fn Writer.plain(self, op: Op, code: Int) {
+    match op {
+        _ if op == I32_EQ && self.takes(.I32(0)) => self.op(I32_EQZ),
+        _ if op == I32_EQZ => {
+            if let Some(.Plain(last)) = self.ops.last() and let Some(other) = opposite(last) {
+                let _ = self.ops.pop()
+                self.ops.push(.Plain(other))
+            } else {
+                self.ops.push(op)
+            }
+        }
+        _ if op == WRAP => self.wrap(),
+        // An if with nothing in its first branch, and one with nothing in its last.
+        _ if op == ELSE && self.takes(.If(None)) => {
+            self.op(I32_EQZ)
+            self.op(.If(None))
+        }
+        _ if op == END && self.takes(ELSE) => self.op(op),
+        _ if op == END && self.takes(.If(None)) => self.ops.push(DROP),
+        _ if opposite(code) is Some(_) => self.compare(op, code),
+        _ => self.ops.push(op),
+    }
+}
+
+/// The comparison that is so if this is not.
+fn opposite(code: Int) -> Option<Int> {
+    let pairs = [(0x46, 0x47), (0x48, 0x4e), (0x49, 0x4f), (0x4a, 0x4c), (0x4b, 0x4d), (0x51, 0x52), (0x53, 0x59), (0x54, 0x5a), (0x55, 0x57), (0x56, 0x58)]
+    for (one, other) in pairs {
+        if code == one {
+            return Some(other)
+        }
+        if code == other {
+            return Some(one)
+        }
+    }
+    None
+}
+
+/// Cut an i64 to an i32: one that was just made of an i32 is that.
+fn Writer.wrap(self) {
+    match self.ops.last() {
+        Some(.I64(n)) => {
+            let _ = self.ops.pop()
+            self.ops.push(.I32((n << 32) >> 32))
+        }
+        Some(op) if op == EXTEND || op == EXTEND_U => { let _ = self.ops.pop() }
+        _ => self.ops.push(WRAP),
+    }
+}
+
+/// Compare an i64 that was just made of an i32 with a number as an i32.
+fn Writer.compare(self, op: Op, code: Int) {
+    let count = self.ops.len()
+    if code < 0x51 || count < 2 {
+        self.ops.push(op)
+        return
+    }
+    let is_signed = self.ops[count - 2] == EXTEND
+    match self.ops[count - 1] {
+        .I64(n) if is_signed && -0x8000_0000 <= n && n < 0x8000_0000 || self.ops[count - 2] == EXTEND_U && 0 <= n && n <= 0xffff_ffff => {
+            let _ = self.ops.pop()
+            let _ = self.ops.pop()
+            self.ops.push(.I32((n << 32) >> 32))
+            // Those of i64s are eleven on. The unsigned ones of more or less are each after the
+            // signed one.
+            let same = code - 11
+            self.op(.Plain(if is_signed || code <= 0x52 || code & 1 == 0 { same } else { same + 1 }))
+        }
+        _ => self.ops.push(op),
+    }
+}

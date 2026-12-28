@@ -1,6 +1,6 @@
-// Tests of run_builtins.sq that go into how a Map's tree looks.
+// Tests of run_builtins.sq that go into how a Set's tree looks.
 
-/// The tree of a Map, whose entry `n` has the key `keys[n - 1]`.
+/// The tree of a Set, whose entry `n` is `keys[n - 1]`.
 class Tree { all: Items, var keys: List<Int>, var root: Int }
 
 /// What a node says: the entries on top of the parts before it and after it, and its level.
@@ -9,7 +9,7 @@ fn Tree.node(self, number: Int) -> (Int, Int, Int) {
     (node & 0xfffff, node >> 20 & 0xfffff, node >> 40)
 }
 
-/// Add an entry where the prelude's `Map.search` would.
+/// Add an entry where the prelude's `Set.search` would.
 fn Tree.add(self, key: Int) {
     var path = 1
     var way: List<Int> = []
@@ -42,7 +42,7 @@ fn Tree.keys_of(self, number: Int) -> List<Int> {
     self.keys_of(before) + [self.keys[number - 1]] + self.keys_of(after)
 }
 
-test "a Map's tree stays balanced" {
+test "a Set's tree stays balanced" {
     for order in [fn(i: Int) { i }, fn(i: Int) { -i }, fn(i: Int) { i * 37 % 200 }] {
         let tree = Tree { all: Items { all: [int_value(0)], is_shared: false }, keys: [], root: 0 }
         for i in 0..200 {

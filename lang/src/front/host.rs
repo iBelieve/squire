@@ -12,9 +12,11 @@ use super::{Encoded, Problem, Purity, Refusal, Sources, World};
 use crate::compile::Profile;
 use crate::lexer::{Pos, SyntaxError};
 use crate::package::Source;
+use proving::{Input, Inputs};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use wasmtime::component::{Component, Linker, ResourceAny};
 use wasmtime::{Config, Engine, Store};
 
@@ -29,6 +31,8 @@ wasmtime::component::bindgen!({
     path: ["../wit/gen/squire-parser.wit"],
     additional_derives: [PartialEq],
 });
+
+mod proving;
 
 pub use exports::squire::parser::syntax as wire;
 
@@ -47,6 +51,7 @@ const FILES: &[(&str, &str)] = &[
     ("args.sq", include_str!("../../parser/args.sq")),
     ("as_code.sq", include_str!("../../parser/as_code.sq")),
     ("auto_traits.sq", include_str!("../../parser/auto_traits.sq")),
+    ("bits.sq", include_str!("../../parser/bits.sq")),
     ("blocks.sq", include_str!("../../parser/blocks.sq")),
     ("borrowing.sq", include_str!("../../parser/borrowing.sq")),
     ("boxes.sq", include_str!("../../parser/boxes.sq")),
@@ -122,6 +127,7 @@ const FILES: &[(&str, &str)] = &[
     ("module.sq", include_str!("../../parser/module.sq")),
     ("names.sq", include_str!("../../parser/names.sq")),
     ("notes.sq", include_str!("../../parser/notes.sq")),
+    ("numbering.sq", include_str!("../../parser/numbering.sq")),
     ("numbers.sq", include_str!("../../parser/numbers.sq")),
     ("ops.sq", include_str!("../../parser/ops.sq")),
     ("own.sq", include_str!("../../parser/own.sq")),
@@ -219,6 +225,7 @@ const FILES: &[(&str, &str)] = &[
     ("tables.sq", include_str!("../../parser/tables.sq")),
     ("tasks.sq", include_str!("../../parser/tasks.sq")),
     ("things.sq", include_str!("../../parser/things.sq")),
+    ("tidy.sq", include_str!("../../parser/tidy.sq")),
     ("timed.sq", include_str!("../../parser/timed.sq")),
     ("tree.sq", include_str!("../../parser/tree.sq")),
     ("types.sq", include_str!("../../parser/types.sq")),
@@ -229,6 +236,7 @@ const FILES: &[(&str, &str)] = &[
     ("values.sq", include_str!("../../parser/values.sq")),
     ("vars_given.sq", include_str!("../../parser/vars_given.sq")),
     ("walk.sq", include_str!("../../parser/walk.sq")),
+    ("webs.sq", include_str!("../../parser/webs.sq")),
     ("whole.sq", include_str!("../../parser/whole.sq")),
     ("wire.sq", include_str!("../../parser/wire.sq")),
     ("wire_checked.sq", include_str!("../../parser/wire_checked.sq")),
@@ -244,6 +252,8 @@ const HEAP: u64 = 768 << 20;
 const CONSOLE: &str = include_str!("../../../wit/console.wit");
 
 struct Running {
+    /// What runs in the store.
+    parser: Component,
     store: Store<()>,
     front: Front,
 }
@@ -266,6 +276,11 @@ fn engine() -> &'static Engine {
         config.wasm_function_references(true);
         config.wasm_exceptions(true);
         config.wasm_multibyte_array_access(true);
+        // As for the code that runs on the device (`squire_engine`): neither null
+        // checks, nor calls that pass on the instance's context.
+        config.gc_heap_null_guard(true);
+        config.pinned_vmctx(true);
+        config.wasm_tail_call(false);
         config.gc_heap_initial_size(HEAP);
         Engine::new(&config).expect("Wasmtime runs what Squire compiles to")
     })
@@ -397,7 +412,7 @@ fn compiled_with(parser: Option<Component>, plain: bool) -> Result<Vec<u8>, Stri
     let compile = move || {
         SEEDING.set(true);
         if let Some(parser) = parser {
-            RUNNING.set(Some(Rc::new(RefCell::new(start(&parser)))));
+            RUNNING.set(Some(start_first(&parser)));
         }
         let mut wit = wit_parser::Resolve::default();
         wit.push_str("console.wit", CONSOLE)
@@ -429,22 +444,32 @@ fn fingerprint() -> String {
     hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn start(parser: &Component) -> Running {
+fn start(parser: &Component) -> wasmtime::Result<Running> {
     let mut store = Store::new(engine(), ());
     // What it gives for a long source takes more than Wasmtime lets a component
     // that nobody trusts give.
     store.set_hostcall_fuel(usize::MAX);
-    let front = Front::instantiate(&mut store, parser, &Linker::new(engine())).expect(
+    let front = Front::instantiate(&mut store, parser, &Linker::new(engine()))?;
+    Ok(Running {
+        parser: parser.clone(),
+        store,
+        front,
+    })
+}
+
+/// [`start`] for a thread that cannot do without.
+fn start_first(parser: &Component) -> Shared {
+    let running = start(parser).expect(
         "the parser has the interface wit/gen/squire-parser.wit (if that changed, run tools/seed.sh)",
     );
-    Running { store, front }
+    Rc::new(RefCell::new(running))
 }
 
 /// This thread's lexer and parser.
 fn running() -> Shared {
     RUNNING.with_borrow_mut(|slot| {
-        let start = || start(if SEEDING.get() { seed() } else { current() });
-        slot.get_or_insert_with(|| Rc::new(RefCell::new(start()))).clone()
+        let start = || start_first(if SEEDING.get() { seed() } else { current() });
+        slot.get_or_insert_with(start).clone()
     })
 }
 
@@ -466,13 +491,19 @@ fn run_in<T>(shared: &Shared, call: impl FnOnce(&wire::Guest, &mut Store<()>) ->
 pub struct Checker {
     shared: Shared,
     handle: ResourceAny,
+    /// To make another that knows the same, for the prover.
+    inputs: RefCell<Inputs>,
 }
 
 impl Checker {
     pub fn new() -> Checker {
         let shared = running();
         let handle = run_in(&shared, |syntax, store| syntax.checker().call_constructor(store));
-        Checker { shared, handle }
+        Checker {
+            shared,
+            handle,
+            inputs: RefCell::default(),
+        }
     }
 
     fn run<T>(
@@ -484,10 +515,29 @@ impl Checker {
         })
     }
 
+    /// [`Checker::run`] to give it `input`.
+    fn give<T>(
+        &self,
+        input: Input,
+        call: impl FnOnce(&wire::GuestChecker, &mut Store<()>, ResourceAny) -> wasmtime::Result<T>,
+    ) -> T {
+        let began = Instant::now();
+        let made = self.run(call);
+        self.inputs.borrow_mut().add(input, began.elapsed());
+        made
+    }
+
     pub fn code(&self, source: &str, line: u32, waits: Option<&[bool]>) -> Result<Encoded, Refusal> {
-        self.run(|checker, store, this| checker.call_code(store, this, source, line, waits))
-            .map(encoded)
-            .map_err(refusal)
+        let input = Input::Code {
+            source: source.into(),
+            line,
+            waits: waits.map(Into::into),
+        };
+        self.give(input, |checker, store, this| {
+            checker.call_code(store, this, source, line, waits)
+        })
+        .map(encoded)
+        .map_err(refusal)
     }
 
     pub fn read(
@@ -499,22 +549,42 @@ impl Checker {
     ) -> Result<Encoded, Vec<Problem>> {
         let sources = to_wire(sources);
         let world: Vec<String> = world.iter().map(|name| (*name).into()).collect();
-        self.run(|checker, store, this| checker.call_read(store, this, &sources, &world, tests, reader))
-            .map(encoded)
-            .map_err(problems)
+        let input = Input::Read {
+            sources: sources.clone(),
+            world: world.clone(),
+            tests,
+            reader: reader.into(),
+        };
+        self.give(input, |checker, store, this| {
+            checker.call_read(store, this, &sources, &world, tests, reader)
+        })
+        .map(encoded)
+        .map_err(problems)
     }
 
     pub fn files(&self, world: Option<&World>, all: bool) -> Result<Encoded, Refusal> {
         let world = world.map(world_to_wire);
-        self.run(|checker, store, this| checker.call_files(store, this, world.as_ref(), all))
-            .map(encoded)
-            .map_err(refusal)
+        let input = Input::Files {
+            world: world.clone(),
+            all,
+        };
+        self.give(input, |checker, store, this| {
+            checker.call_files(store, this, world.as_ref(), all)
+        })
+        .map(encoded)
+        .map_err(refusal)
     }
 
     pub fn fork(&self) -> Checker {
         let handle = self.run(|checker, store, this| checker.call_fork(store, this));
         let shared = self.shared.clone();
-        Checker { shared, handle }
+        let mut inputs = self.inputs.borrow().clone();
+        inputs.add(Input::Fork, Duration::ZERO);
+        Checker {
+            shared,
+            handle,
+            inputs: RefCell::new(inputs),
+        }
     }
 
     /// Whether it still runs: one that failed cannot run again.
@@ -523,11 +593,11 @@ impl Checker {
     }
 
     pub fn undo(&self) {
-        self.run(|checker, store, this| checker.call_undo(store, this));
+        self.give(Input::Undo, |checker, store, this| checker.call_undo(store, this));
     }
 
     pub fn prove(&self, asked: &wire::Asked) -> Result<wire::Findings, String> {
-        self.run(|checker, store, this| checker.call_prove(store, this, asked))
+        proving::prove(self, asked)
     }
 
     pub fn module(&self, given: &wire::Given) -> Result<Vec<u8>, String> {
@@ -561,10 +631,12 @@ impl Checker {
     }
 
     pub fn run_input(&self, is_long: bool) -> (Vec<String>, bool) {
+        self.inputs.borrow_mut().add_other();
         self.run(|checker, store, this| checker.call_run(store, this, is_long))
     }
 
     pub fn reset(&self) -> Vec<String> {
+        self.inputs.borrow_mut().add_other();
         self.run(|checker, store, this| checker.call_reset(store, this))
     }
 
@@ -573,7 +645,13 @@ impl Checker {
     }
 
     pub fn build(&self, files: &[wire::Embedded], notes_ways: bool) -> Result<(), wire::Unbuilt> {
-        self.run(|checker, store, this| checker.call_build(store, this, files, notes_ways))
+        let input = Input::Build {
+            files: files.into(),
+            notes_ways,
+        };
+        self.give(input, |checker, store, this| {
+            checker.call_build(store, this, files, notes_ways)
+        })
     }
 
     pub fn value(&self, name: &str) -> Option<wire::Values> {

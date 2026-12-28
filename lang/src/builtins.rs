@@ -388,7 +388,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "__graft",
         method: false,
-        doc: "__graft(tree, path, number)    put an entry in a Map's tree",
+        doc: "__graft(tree, path, number)    put an entry in a Set's tree",
     },
     Builtin {
         name: "bytes",

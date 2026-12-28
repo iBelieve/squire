@@ -7,9 +7,11 @@
 //! which is all that a 32-bit reference can name, and a guard after them for
 //! what is added to a reference to reach a field. Only what the heap has
 //! grown to is mapped, a [`CHUNK`] at a time, to memory from the kernel's
-//! heap. Any other access in the slot faults, and Wasmtime makes a trap of it
-//! (`wasm.rs`, `wasm_fault`). Growing maps more chunks, so a heap never
-//! moves and nothing is copied.
+//! heap, but for its first [`GUARD`] bytes: a null reference is 0, and compiled
+//! code finds out that a reference is null by reading through it. Any other
+//! access in the slot faults too, and Wasmtime makes a trap of it (`wasm.rs`,
+//! `wasm_fault`). Growing maps more chunks, so a heap never moves and nothing is
+//! copied.
 //!
 //! Wasmtime still checks its own accesses to a GC heap, when it collects.
 
@@ -45,10 +47,15 @@ const CHUNK_LAYOUT: Layout = match Layout::from_size_align(CHUNK, PAGE_SIZE) {
     Err(_) => panic!("a chunk is whole pages"),
 };
 
+/// How many bytes at the start of a GC heap are part of it and never mapped, as
+/// `Config::gc_heap_null_guard` has it.
+const GUARD: usize = 64 << 10;
+
 /// A GC heap in its slot.
 struct GcHeap {
     slot: usize,
-    /// The memory mapped from the slot's start on, [`CHUNK`] bytes each.
+    /// The memory mapped from [`GUARD`] bytes after the slot's start on,
+    /// [`CHUNK`] bytes each.
     chunks: Vec<*mut u8>,
     /// The heap's size, in bytes: at most what is mapped.
     size: usize,
@@ -84,6 +91,11 @@ impl GcHeap {
         mmu::UPPER + self.slot * SLOT_SIZE
     }
 
+    /// Where the chunk with this number goes.
+    fn chunk_at(&self, number: usize) -> usize {
+        self.base() + GUARD + number * CHUNK
+    }
+
     /// Map one more chunk, zeroed.
     fn add_chunk(&mut self) -> Result<()> {
         self.chunks.try_reserve(1)?;
@@ -92,7 +104,7 @@ impl GcHeap {
         if chunk.is_null() {
             bail!("out of memory");
         }
-        let va = self.base() + self.chunks.len() * CHUNK;
+        let va = self.chunk_at(self.chunks.len());
         if let Err(e) = mmu::map_upper(va, chunk.addr(), CHUNK) {
             // SAFETY: allocated above, with this layout, and mapped nowhere.
             unsafe { dealloc(chunk, CHUNK_LAYOUT) };
@@ -106,7 +118,7 @@ impl GcHeap {
     fn free_chunks(&mut self, keep: usize) {
         while self.chunks.len() > keep {
             let chunk = self.chunks.pop().expect("there are more than `keep`");
-            let va = self.base() + self.chunks.len() * CHUNK;
+            let va = self.chunk_at(self.chunks.len());
             mmu::unmap_upper(va, CHUNK).expect("a GC heap's chunks are mapped");
             // SAFETY: allocated in `add_chunk` with this layout, and no
             // longer mapped in the slot.
@@ -122,9 +134,10 @@ impl Drop for GcHeap {
     }
 }
 
-// SAFETY: the first `size` bytes from the base are mapped, to zeroed memory
-// that is this heap's alone. The base never changes, and nothing else in the
-// slot is mapped but the rest of the last chunk.
+// SAFETY: the first `size` bytes from the base are mapped, but for those that
+// Wasmtime leaves alone, to zeroed memory that is this heap's alone. The base
+// never changes, and nothing else in the slot is mapped but the rest of the
+// last chunk.
 unsafe impl LinearMemory for GcHeap {
     fn byte_size(&self) -> usize {
         self.size
@@ -139,7 +152,7 @@ unsafe impl LinearMemory for GcHeap {
             bail!("a GC heap cannot grow to {new_size} bytes");
         }
         let before = self.chunks.len();
-        while self.chunks.len() * CHUNK < new_size {
+        while GUARD + self.chunks.len() * CHUNK < new_size {
             if let Err(e) = self.add_chunk() {
                 self.free_chunks(before);
                 return Err(e);
@@ -225,26 +238,32 @@ unsafe impl MemoryCreator for Memories {
 /// Check that the MMU maps a GC heap as far as it has grown and no further,
 /// and nothing once it is gone.
 pub fn self_test() {
-    let mut heap = GcHeap::new(CHUNK).expect("no memory for a GC heap");
+    let mut heap = GcHeap::new(GUARD + CHUNK).expect("no memory for a GC heap");
     let base = heap.base();
     // Each address, and whether the heap reaches it.
-    let check = |mapped: [bool; 4]| {
-        let places = [0, 2 * CHUNK - 1, 2 * CHUNK, SLOT_SIZE - 1];
+    let check = |mapped: [bool; 5]| {
+        let places = [
+            GUARD - 1,
+            GUARD,
+            GUARD + 2 * CHUNK - 1,
+            GUARD + 2 * CHUNK,
+            SLOT_SIZE - 1,
+        ];
         for (place, mapped) in places.into_iter().zip(mapped) {
             assert_eq!(mmu::is_writable(base + place), mapped, "GC heap at {place:#x}");
         }
     };
-    check([true, false, false, false]);
-    heap.grow_to(2 * CHUNK).expect("no memory for a GC heap");
-    check([true, true, false, false]);
+    check([false, true, false, false, false]);
+    heap.grow_to(GUARD + 2 * CHUNK).expect("no memory for a GC heap");
+    check([false, true, true, false, false]);
     // SAFETY: the heap's first and last words, which are zeroed.
     unsafe {
-        let last = (base + 2 * CHUNK - 8) as *mut u64;
+        let last = (base + GUARD + 2 * CHUNK - 8) as *mut u64;
         assert_eq!(last.read_volatile(), 0);
         last.write_volatile(7);
         assert_eq!((heap.chunks[1].add(CHUNK - 8) as *const u64).read_volatile(), 7);
     }
     drop(heap);
-    check([false; 4]);
+    check([false; 5]);
     println!("GC heaps: ok, room for {SLOTS}");
 }

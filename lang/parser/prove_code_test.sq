@@ -536,3 +536,48 @@ test "code that has a time limit" {
     ]
     assert_eq(found_in(session(), program), ([("sure requires is", .InPart { right: 3, all: 4 })], (3, 3)))
 }
+
+test "what a Map and a Set have" {
+    let program = [
+        r"fn sure(is: Bool) requires is { }",
+        r"class Shelf { var by: Map<Str, Int>, var all: Set<Int> }",
+        r"fn maps(own m: Map<Int, Int>, k: Int) -> Int {",
+        "    let before = m.len()",
+        "    let had = m.contains_key(k)",
+        "    m.insert(k, 1)",
+        "    sure(m.contains_key(k))",
+        "    sure(m.get(k) is Some(_))",
+        r"    let now = if had { before } else { before + 1 }",
+        "    sure(m.len() == now)",
+        "    let other = m.copy()",
+        "    sure(other.len() == m.len())",
+        "    let gone = m.remove(k)",
+        "    sure(gone is Some(_))",
+        "    sure(!m.contains_key(k) && m.get(k) is None)",
+        "    m.clear()",
+        "    sure(m.len() == 0)",
+        "    m[k] = 5",
+        "    sure(m.contains_key(k) && m.len() == 1)",
+        "    // Nothing says so.",
+        "    sure(other.contains_key(k + 1))",
+        "    m[k]",
+        r"}",
+        r"fn sets(own s: Set<Int>, n: Int) -> Int {",
+        "    sure(s.copy().len() == s.len())",
+        "    s.insert(n)",
+        "    sure(s.contains(n) && s.len() > 0)",
+        "    let was = s.remove(n)",
+        "    sure(was && !s.contains(n))",
+        "    s.len()",
+        r"}",
+        r"fn kept(c: Shelf, name: Str) {",
+        "    c.by.insert(name, 1)",
+        "    sure(c.by.contains_key(name))",
+        "    c.all.clear()",
+        "    sure(c.all.len() == 0)",
+        r"}",
+        "print(maps(Map(), 1), sets(Set(), 2))",
+        r#"kept(Shelf { by: Map(), all: Set() }, "a")"#,
+    ]
+    assert_eq(found_in(session(), program), ([("sure requires is", .InPart { right: 13, all: 14 })], (1, 2)))
+}

@@ -1,0 +1,183 @@
+// Which values each local of a function has, for tidy.sq: a local that is set and read, and
+// later set to something else and read again, has two values that have nothing to do with each
+// other. Each is a web: the instructions that set it, and those that read it.
+//
+// This goes over the code once, in the order it is written. Setting a local starts a web, and
+// what reads the local after that, in the same block or one inside it, reads that web's value.
+// Code after the block may have come past it, so that also reads what the local had before: the
+// two are one web. So are a web that a loop reads in its next round, and one set later in that
+// loop. A web that may be read before it is set has the local's first value, from the start.
+//
+// The instructions are those of code that runs, with none that end unreachable code.
+use @/ops/{ELSE, END, Op}
+
+/// A value of a local.
+pub class Web {
+    local: Int,
+    /// The instruction that sets it first, or -1: for a parameter, and one that may be read
+    /// before that.
+    var start: Int,
+    /// The last instruction that needs it: a loop needs what its next round reads.
+    var end: Int,
+    var sets: Int,
+    var reads: Int,
+    /// Whether code may read what the local holds before anything sets it.
+    var is_first: Bool,
+    /// The part of a block that sets it first.
+    var part: Int,
+    /// What gives the same value, for code to use in its place, and the web that it reads, if it
+    /// reads a local.
+    var same: Option<(Op, Int)>,
+}
+
+/// A block that is open: which part of the code it is in (the branches of an if are two), and
+/// for a loop, where it starts and ends.
+record Around { part: Int, loop_at: Option<(Int, Int)> }
+
+/// The webs of a function's code.
+pub class Webs {
+    var all: List<Web>,
+    /// For each instruction that sets or reads a local, its web, by number.
+    var at: List<Int>,
+    /// The web that each became part of.
+    var joined: List<Option<Int>>,
+    /// The webs of each local so far, in order.
+    var of: List<List<Int>>,
+    /// Where each local is set, in order.
+    var sets: List<List<Int>>,
+    var around: List<Around>,
+    var parts: Int,
+}
+
+/// No web: the instruction neither sets nor reads a local.
+pub let NO_WEB = -1
+
+/// The webs of the locals in `ops`, of which there are `count`, the first `params` of them
+/// parameters. `ends` has where each loop ends, by where it starts.
+pub fn Webs.find(ops: List<Op>, count: Int, params: Int, ends: Map<Int, Int>) -> Webs {
+    let webs = Webs {
+        all: [],
+        at: [NO_WEB].repeat(ops.len()),
+        joined: [],
+        of: (0..count).iter().map(fn(_) -> List<Int> { [] }).to_list(),
+        sets: (0..count).iter().map(fn(_) -> List<Int> { [] }).to_list(),
+        around: [Around { part: 0, loop_at: None }],
+        parts: 1,
+    }
+    for param in 0..params {
+        let _ = webs.add(local: param, start: -1, part: 0)
+    }
+    for (i, op) in ops.iter().enumerate() {
+        match op {
+            .LocalGet(local) => { webs.at[i] = webs.reads(i, local) }
+            .LocalSet(local) | .LocalTee(local) => { webs.at[i] = webs.set(i, local) }
+            .Block(_) | .If(_) | .Try { .. } => webs.opens(None),
+            .Loop => webs.opens(Some((i, ends[i]))),
+            _ if op == ELSE => {
+                let _ = webs.around.pop()
+                webs.opens(None)
+            }
+            _ if op == END => { let _ = webs.around.pop() }
+            _ => {}
+        }
+    }
+    for i in 0..ops.len() {
+        if webs.at[i] != NO_WEB {
+            webs.at[i] = webs.now(webs.at[i])
+        }
+    }
+    webs
+}
+
+fn Webs.opens(self, loop_at: Option<(Int, Int)>) {
+    self.around.push(Around { part: self.parts, loop_at })
+    self.parts += 1
+}
+
+fn Webs.add(self, local: Int, start: Int, part: Int) -> Int {
+    self.all.push(Web { local, start, end: start, sets: 1, reads: 0, is_first: false, part, same: None })
+    self.joined.push(None)
+    let web = self.all.len() - 1
+    self.of[local].push(web)
+    web
+}
+
+/// The web that this one is part of now.
+fn Webs.now(self, web: Int) -> Int {
+    var top = web
+    while let Some(next) = self.joined[top] {
+        top = next
+    }
+    top
+}
+
+/// Instruction `i` sets the local.
+fn Webs.set(self, i: Int, local: Int) -> Int {
+    self.sets[local].push(i)
+    let part = self.around[self.around.len() - 1].part
+    let Some(last) = self.of[local].last() else { return self.add(local, start: i, part) }
+    let known = self.all[last]
+    // A loop around this reads it in its next round.
+    if known.end > i {
+        known.sets += 1
+        return last
+    }
+    self.add(local, start: i, part)
+}
+
+/// Instruction `i` reads the local.
+fn Webs.reads(self, i: Int, local: Int) -> Int {
+    let web = self.reaching(local)
+    let known = self.all[web]
+    known.reads += 1
+    known.end = max(known.end, i)
+    // The outermost loop that starts after it is set.
+    for around in self.around {
+        if let Some((start, end)) = around.loop_at and start > known.start {
+            known.end = max(known.end, end)
+            break
+        }
+    }
+    web
+}
+
+/// The web of what the local holds here.
+fn Webs.reaching(self, local: Int) -> Int {
+    while let Some(last) = self.of[local].last() {
+        let known = self.all[last]
+        if self.around.iter().any(fn(around) { around.part == known.part }) {
+            return last
+        }
+        // The code that sets it may not have run.
+        if self.of[local].len() == 1 {
+            known.is_first = true
+            known.part = 0
+            known.start = -1
+            return last
+        }
+        let _ = self.of[local].pop()
+        let before = self.of[local][self.of[local].len() - 1]
+        let joins = self.all[before]
+        joins.sets += known.sets
+        joins.reads += known.reads
+        joins.end = max(joins.end, known.end)
+        self.joined[last] = Some(before)
+    }
+    let first = self.add(local, start: -1, part: 0)
+    self.all[first].is_first = true
+    self.all[first].sets = 0
+    first
+}
+
+/// Whether the local is not set after instruction `from`, and up to instruction `to`.
+pub fn Webs.stays(self, local: Int, from: Int, to: Int) -> Bool {
+    let sets = self.sets[local]
+    // The first that is after `from`.
+    var low = 0
+    var high = sets.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if sets[middle] <= from { low = middle + 1 } else { high = middle }
+    }
+    low == sets.len() || sets[low] > to
+}

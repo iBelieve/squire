@@ -1,8 +1,9 @@
 //! ARM generic timer, using the EL1 virtual timer.
 //!
-//! Only core 0's ticks. Each tick re-arms the comparator one interval later, bumps a counter and
-//! advances Wasmtime's epoch, which is how running WebAssembly notices, on
-//! every core, that time has passed (see `wasm.rs`).
+//! Only core 0's ticks. Each tick re-arms the comparator one interval later,
+//! bumps a counter and advances Wasmtime's epoch, and the other cores are told
+//! of it, which is how running WebAssembly notices that time has passed (see
+//! `wasm.rs`).
 
 use crate::arch::{read_sysreg, write_sysreg};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -53,4 +54,5 @@ pub fn handle_irq() {
     TICKS.fetch_add(1, Ordering::Relaxed);
     crate::wasm::tick();
     crate::schedule::tick();
+    crate::cores::tick_others();
 }

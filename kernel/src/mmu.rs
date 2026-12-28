@@ -52,6 +52,13 @@ unsafe extern "C" {
     static __kernel_end: u8;
 }
 
+/// Whether `pc` is in the kernel's own code.
+pub fn is_kernel_code(pc: usize) -> bool {
+    // SAFETY: only the addresses of these linker symbols are taken.
+    let (start, end) = unsafe { (addr(&__kernel_start), addr(&__text_end)) };
+    (start..end).contains(&pc)
+}
+
 /// Most translation tables the identity map can need: the root, a level 2
 /// table per GiB with RAM or devices in it, level 3 tables for the kernel
 /// image and the uneven ends of RAM, and a level 3 table for each 2 MiB

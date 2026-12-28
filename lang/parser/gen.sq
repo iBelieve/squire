@@ -10,6 +10,7 @@ use @/notes/Note
 use @/ops/{END, I32_ADD, I32_GE_U, Op, UNREACHABLE, Val, function_code}
 use @/sites/Suspending
 use @/structs/{EXTEND, EXTEND_U, WRAP, packed}
+use @/tidy/Tidied
 use @/tree/{Expr, Function, Name, Stmt}
 use @/types/{Ty, Width}
 
@@ -184,6 +185,8 @@ pub class Matching {
     var is_loan: Bool,
     /// Whether it is a `let`'s, whose boxed names have boxes from when the block started.
     var unpacking: Bool,
+    /// Whether the value is known to be a case that the whole pattern takes.
+    var is_case: Bool,
     /// If it matches, and does not lend, these drop.
     var left_out: List<LeftOut>,
     /// Between `|`s: what it names, each with the local that its value is in. They are bound
@@ -259,7 +262,7 @@ pub fn Gen.new(c: Compiler, name: Str, copy: For, params: List<Val>, ret: Ty) ->
         expansions: [],
         inlined: 0,
         handed_on: None,
-        matching: Matching { lending: false, is_loan: false, unpacking: false, left_out: [], named: None },
+        matching: Matching { lending: false, is_loan: false, unpacking: false, is_case: false, left_out: [], named: None },
         suspending: Suspending.new(c),
         inlining: Inlining { names: [], left: None, used: [], free: [] },
     }
@@ -273,14 +276,32 @@ pub fn Gen.define(self, index: Int) -> Result<Nil, Str> {
     if !self.can_suspend() {
         self.unbox(m.in_parts.get(index).map(fn(ty) { m.wholes[ty] }), m.takes.get(index))
     }
-    m.name_locals(index, self.local_names.iter().to_list())
-    let (ops, locals) = packed(self.code, m.layouts, self.locals)
+    let (made, all) = packed(m.share_makers(self.code), m.layouts, self.locals)
+    let Tidied { ops, locals, numbers } = m.tidied(made, all, params: self.params, results: m.func_size(index).1)
+    m.name_locals(index, named(self.local_names, numbers))
     let needed = locals.len() - self.params
+    locals_fit(needed)?
+    m.define_func(index, function_code(locals.iter().skip(self.params).to_list(), ops))
+    Ok(nil)
+}
+
+/// Whether engines take a function with as many locals.
+fn locals_fit(needed: Int) -> Result<Nil, Str> {
     if needed > MAX_LOCALS {
         return Err("a function needs {needed} WebAssembly locals, more than the {MAX_LOCALS} engines accept: split it into smaller functions")
     }
-    m.define_func(index, function_code(locals.iter().skip(self.params).to_list(), ops))
     Ok(nil)
+}
+
+/// The names of the locals that have the numbers `numbers` now, one each.
+fn named(names: Map<Int, Str>, numbers: List<Option<Int>>) -> List<(Int, Str)> {
+    var known: Map<Int, Str> = Map()
+    for (local, name) in names.iter().to_list().sort_by(fn(one) { one.0 }) {
+        if let Some(number) = numbers[local] and !known.contains_key(number) {
+            known[number] = name
+        }
+    }
+    known.iter().to_list()
 }
 
 /// The type of a value here: concrete, as this copy of the function has it.
@@ -380,8 +401,8 @@ pub fn Gen.wrap(self) {
 
 /// Push a string.
 pub fn Gen.text(self, text: Str) {
-    let (number, at, make) = self.c.m.text(text)
-    self.emit_all([.I32(number), .I32(at), .I32(text.byte_len()), .Call(make)])
+    let (number, make) = self.c.m.text(text)
+    self.emit_all([.I32(number), .Call(make)])
 }
 
 /// Do `then` if the i32 on the stack is not 0.

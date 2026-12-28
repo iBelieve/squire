@@ -836,11 +836,11 @@ fn texts_share_one_function_and_one_segment() {
     // `print` puts a space between its arguments: a text of its own.
     let mine = super::rt::count::datas;
     assert_eq!(segments.len() as u32, mine + 1);
-    assert_eq!(
-        String::from_utf8_lossy(&segments[mine as usize]),
-        "first textsecond text ü"
-    );
-    assert_eq!(made_from.iter().filter(|&&data| data >= mine).count(), 1);
+    // The texts one after another, and then where each ends.
+    let text = "first textsecond text ü";
+    assert!(segments[mine as usize].starts_with(text.as_bytes()));
+    // Once for a text, and once for the places where they end.
+    assert_eq!(made_from.iter().filter(|&&data| data >= mine).count(), 2);
 }
 
 /// The functions `wasm` defines that nothing it exports can reach. Those in its
@@ -3607,7 +3607,7 @@ fn the_module_names_what_it_defines() {
 fn norm<T>(p: Point, f: fn(Int) -> T) -> T {
     var sum = p.x + p.y
     while sum < 0 { sum += 1 }
-    await f(sum)
+    await f(sum + p.x + p.y)
 }
 const origin = Point { x: 0, y: 0 }
 print(norm(origin, fn(n) { \"{n}\" }))";

@@ -52,6 +52,11 @@ pub fn waited() -> [u64; MAX_CORES] {
     })
 }
 
+/// Whether this core waits for something to do.
+pub fn is_waiting(core: usize) -> bool {
+    WAITS_SINCE[core].load(Ordering::Relaxed) != 0
+}
+
 /// Called from the timer interrupt: have tasks go on whose time has come.
 pub fn tick() {
     if let Some((_, handle)) = SCHEDULER.get() {

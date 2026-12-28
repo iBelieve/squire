@@ -1,0 +1,146 @@
+// The numbers that a module gives the program's types, functions and globals.
+//
+// Code names them by number, and a small number takes fewer bytes than a large one, so what the
+// most code names goes first. Types that nothing names are left out.
+use @/module/{A_FUNC, A_GLOBAL, Code, Global, Type}
+
+/// How often code names each function, type and global, by their stand-ins.
+pub class Uses {
+    var funcs: List<Int>,
+    var types: List<Int>,
+    var globals: List<Int>,
+    /// The functions that it names, whose own code is still to be looked at.
+    var next: List<Int>,
+}
+
+pub fn Uses.new(funcs: Int, types: Int, globals: Int) -> Uses {
+    Uses { funcs: [0].repeat(funcs), types: [0].repeat(types), globals: [0].repeat(globals), next: [] }
+}
+
+/// The stand-in that one of its `numbers` tells of.
+fn Code.stand_in(self, number: U32) -> Int { self.bytes.leb_at(int(number >> 2)).0 }
+
+/// Count what `code` names.
+pub fn Uses.count(self, code: Code) {
+    for number in code.numbers {
+        let stand_in = code.stand_in(number)
+        match int(number & 3) {
+            A_FUNC => {
+                self.next.push(stand_in)
+                if stand_in < self.funcs.len() {
+                    self.funcs[stand_in] += 1
+                }
+            }
+            A_GLOBAL => { self.globals[stand_in] += 1 }
+            _ => { self.types[stand_in] += 1 }
+        }
+    }
+}
+
+/// Count the type of a function, if it is not in a group of its own.
+pub fn Uses.count_type(self, ty: Int) {
+    if ty < self.types.len() {
+        self.types[ty] += 1
+    }
+}
+
+/// These, from the one with the most uses to the one with the fewest.
+pub fn by_use(all: List<Int>, uses: List<Int>) -> List<Int> { all.sort_by(fn(one) { -uses[one] }) }
+
+/// The numbers of the program's types or globals.
+pub record Numbering {
+    /// How many of the runtime's come first, which keep their numbers.
+    after: Int,
+    /// The places among the program's of those that the module has, in their new order.
+    order: List<Int>,
+    /// The new number of each of the program's by its place, or -1 if it is left out.
+    numbers: List<Int>,
+}
+
+pub fn Numbering.new(order: List<Int>, count: Int, after: Int) -> Numbering {
+    var numbers = [-1].repeat(count)
+    for (i, one) in order.iter().enumerate() {
+        numbers[one] = after + i
+    }
+    Numbering { after, order, numbers }
+}
+
+/// Number the program's globals. One goes after those that the value it starts with names.
+pub fn Numbering.globals(globals: List<Global>, after: Int, uses: Uses) -> Numbering {
+    let all = by_use(all: (after..after + globals.len()).iter().to_list(), uses: uses.globals)
+    let order = in_order(all, after, fn(one) {
+        let init = globals[one].init
+        init.numbers.iter().filter(fn(number) { int(number & 3) == A_GLOBAL }).map(fn(number) { init.stand_in(number) }).to_list()
+    })
+    Numbering.new(order, count: globals.len(), after)
+}
+
+/// The places among the program's of `all`, in this order but that one goes after those that
+/// it `needs`, by its place.
+fn in_order(all: List<Int>, after: Int, needs: sync fn(Int) -> List<Int>) -> List<Int> {
+    var order: List<Int> = []
+    var placed: Set<Int> = Set()
+    for first in all {
+        // What is still to be placed, and whether what it needs is.
+        var next = [(first, false)]
+        while next.len() > 0 {
+            let (one, is_ready) = next.pop()
+            if one < after || placed.contains(one) {
+                continue
+            }
+            if is_ready {
+                placed.insert(one)
+                order.push(one - after)
+                continue
+            }
+            next.push((one, true))
+            for other in needs(one - after) {
+                next.push((other, false))
+            }
+        }
+    }
+    order
+}
+
+/// Number the types that code names, and those that they name. After them come as many as `plain`
+/// says, which are not in the group.
+pub fn Numbering.types(types: List<Type>, after: Int, plain: Int, uses: Uses) -> Numbering {
+    var next = (after..after + types.len()).iter().filter(fn(ty) { uses.types[ty] > 0 }).to_list()
+    var named = [false].repeat(types.len())
+    for ty in next {
+        named[ty - after] = true
+    }
+    while next.len() > 0 {
+        let code = types[next.pop() - after].code
+        uses.count(code)
+        for number in code.numbers {
+            let ty = code.stand_in(number) - after
+            if ty >= 0 && !named[ty] {
+                named[ty] = true
+                next.push(ty + after)
+            }
+        }
+    }
+    let all = by_use(all: (after..after + types.len()).iter().filter(fn(ty) { named[ty - after] }).to_list(), uses: uses.types)
+    // A type goes after the one that it extends.
+    let order = in_order(all, after, fn(one) { match types[one].of { Some(ty) => [ty], None => [] } })
+    let numbering = Numbering.new(order, count: types.len(), after)
+    let first = after + order.len()
+    Numbering { numbers: numbering.numbers + (first..first + plain).iter().to_list(), ..numbering }
+}
+
+/// The number that the module gives what has this stand-in.
+pub fn Numbering.number(self, stand_in: Int) -> Result<Int, Str> {
+    if stand_in < self.after {
+        return Ok(stand_in)
+    }
+    match self.numbers.get(stand_in - self.after) {
+        Some(number) if number >= 0 => Ok(number),
+        _ => Err("the module has no type or global {stand_in}"),
+    }
+}
+
+/// What belongs to each of those that the module has, by their new numbers in order.
+pub fn Numbering.of_all<T>(self, all: List<(Int, T)>) -> List<(Int, T)> {
+    all.iter().map(fn(one) { self.number(one.0).ok().map(fn(number) { (number, one.1) }) }).flatten().to_list().sort_by(fn(one) { one.0 })
+}

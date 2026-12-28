@@ -24,7 +24,8 @@ pub fn runtime() -> wire::Runtime {
         ty: func.ty,
         code: Some(wire::Code {
             bytes: items(10)[func.start..func.end].to_vec(),
-            funcs: func.funcs.to_vec(),
+            // `A_FUNC` is 0.
+            numbers: func.funcs.iter().map(|at| at << 2).collect(),
             datas: func.datas.to_vec(),
         }),
     });

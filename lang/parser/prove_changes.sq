@@ -4,6 +4,7 @@
 // purity.sq asks a finer question, of a few functions at a time. Here one set for each
 // function does, by the names of fields and the types of lists: a call that sets a
 // `Reader`'s `at` may have set any Reader's. prove_program.sq works these out.
+use @/bits/Bits
 use @/own/collection
 use @/types/Ty
 
@@ -48,6 +49,11 @@ fn Lists.add(self, other: Lists) {
     for one in other.written.iter() {
         self.written.insert(one)
     }
+}
+
+fn Lists.clear(self) {
+    self.sized = Set()
+    self.written = Set()
 }
 
 pub fn Lists.none(self) -> Bool { self.sized.len() == 0 && self.written.len() == 0 }
@@ -110,8 +116,9 @@ pub fn is_generic(ty: Ty) -> Bool { ty.any(fn(part) { part is .Param(_) | .Var(_
 pub class Changes {
     /// Anything: it waits, and other code runs meanwhile.
     var all: Bool,
-    /// Fields, each by its class and name.
-    var fields: Set<(Str, Str)>,
+    /// Fields, by their numbers (`Program.field`). If it is anything, neither these are noted, nor
+    /// the globals and lists.
+    fields: Bits,
     /// Global variables.
     var globals: Set<Str>,
     /// The lists that others may have too.
@@ -133,7 +140,7 @@ pub class Changes {
 }
 
 pub fn Changes.new() -> Changes {
-    Changes { all: false, fields: Set(), globals: Set(), lists: Lists.new(), outside: false, reads: false, looks: false, proves: false, uses: Set(), ends: false }
+    Changes { all: false, fields: Bits.new(), globals: Set(), lists: Lists.new(), outside: false, reads: false, looks: false, proves: false, uses: Set(), ends: false }
 }
 
 /// What code that is not known can change.
@@ -143,10 +150,10 @@ pub fn anything() -> Changes {
     changes
 }
 
-/// How much it says.
+/// How much it says, but for its fields.
 fn Changes.size(self) -> Int {
-    let flags = [self.all, self.outside, self.ends, self.reads, self.looks, self.proves].iter().filter(fn(one) { one }).count()
-    flags + self.fields.len() + self.globals.len() + self.uses.len() + self.lists.size()
+    let flags = [self.outside, self.ends, self.reads, self.looks, self.proves].iter().filter(fn(one) { one }).count()
+    flags + self.globals.len() + self.uses.len() + self.lists.size()
 }
 
 /// Add what `other` can, and tell whether that is more.
@@ -154,31 +161,38 @@ pub fn Changes.add(self, other: Changes) -> Bool {
     if self === other {
         return false
     }
+    if other.all && !self.all {
+        self.all = true
+        self.fields.clear()
+        self.globals = Set()
+        self.lists.clear()
+        let _ = self.add(other)
+        return true
+    }
     let before = self.size()
-    self.all = self.all || other.all
     self.outside = self.outside || other.outside
     self.ends = self.ends || other.ends
     self.reads = self.reads || other.reads
     self.looks = self.looks || other.looks
     self.proves = self.proves || other.proves
-    for one in other.fields.iter() {
-        self.fields.insert(one)
+    for one in other.uses.iter() {
+        self.uses.insert(one)
+    }
+    if self.all {
+        return self.size() > before
     }
     for one in other.globals.iter() {
         self.globals.insert(one)
     }
-    for one in other.uses.iter() {
-        self.uses.insert(one)
-    }
     self.lists.add(other.lists)
-    self.size() > before
+    self.fields.add(other.fields) || self.size() > before
 }
 
 /// Whether it changes nothing.
-pub fn Changes.none(self) -> Bool { !self.all && self.fields.len() == 0 && self.globals.len() == 0 && self.lists.none() }
+pub fn Changes.none(self) -> Bool { !self.all && self.fields.none() && self.globals.len() == 0 && self.lists.none() }
 
-/// Whether it may set the field `field` of an object of the class `of`.
-pub fn Changes.sets(self, of: Str, field: Str) -> Bool { self.all || self.fields.contains((of, field)) }
+/// Whether it may set the field with this number.
+pub fn Changes.sets(self, field: Int) -> Bool { self.all || self.fields.contains(field) }
 
 /// What some code does itself, and what it calls.
 pub class Doing {

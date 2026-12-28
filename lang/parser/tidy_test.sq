@@ -1,0 +1,116 @@
+// Tests of tidy.sq.
+use @/builder_test/small_runtime
+use @/ops/{I32_ADD, I32_LT_S, I32_GE_S, I64_LT_S, I64_LT_U}
+
+/// The code of a function with an i32 as its parameter, and two locals.
+fn tidy(ops: List<Op>, results: Int = 0) -> List<Op> { Builder.new(small_runtime()).tidied(ops, [.I32, .I32, .I32], params: 1, results).ops }
+
+test "code that never runs is left out" {
+    assert_eq(tidy([.Block(None), .Br(0), .Block(None), .I32(1), .BrIf(1), END, END]), [.Block(None), .Br(0), END])
+    // Neither of the branches gets to the end.
+    let both = [Op.LocalGet(0), .If(None), .I32(1), RETURN, ELSE, .I32(2), RETURN, END, .I32(3)]
+    assert_eq(tidy(both, results: 1), [.LocalGet(0), .If(None), .I32(1), RETURN, ELSE, .I32(2), RETURN, END, UNREACHABLE])
+    // Without an else, code goes on.
+    assert_eq(tidy([.LocalGet(0), .If(None), .I32(1), RETURN, END, .I32(3)], results: 1), [.LocalGet(0), .If(None), .I32(1), RETURN, END, .I32(3)])
+}
+
+test "blocks that nothing goes to the end of are left out" {
+    let ops = [Op.Block(None), .Block(None), .Loop, .LocalGet(0), .BrIf(2), .Br(0), END, END, END]
+    assert_eq(tidy(ops), [.Block(None), .Loop, .LocalGet(0), .BrIf(1), .Br(0), END, UNREACHABLE, END])
+    let table = [Op.Block(None), .Block(None), .Block(None), .LocalGet(0), .BrTable { labels: [0, 2], default: 0 }, END, .I32(5), .GlobalSet(0), END, END]
+    assert_eq(tidy(table), [.Block(None), .Block(None), .LocalGet(0), .BrTable { labels: [0, 1], default: 0 }, END, .I32(5), .GlobalSet(0), END])
+}
+
+test "a return out of a block that is left out stays" {
+    // What comes after it must not run.
+    let ops = [Op.Loop, .LocalGet(0), .If(None), RETURN, END, .Br(0), END]
+    assert_eq(tidy(ops), ops + [UNREACHABLE])
+    let inner = [Op.Block(None), .I32(1), .GlobalSet(0), RETURN, END, .I32(2), .GlobalSet(0)]
+    let left = tidy(inner)
+    assert_eq(left[0..2], [.I32(1), .GlobalSet(0)])
+    assert(!left.contains(.I32(2)), "{left}")
+    // The last instruction of the function is the only one that does nothing.
+    assert_eq(tidy([.I32(1), RETURN], results: 1), [.I32(1)])
+    assert_eq(tidy([.LocalGet(0), .If(None), .I32(1), RETURN, END, .I32(2), RETURN], results: 1), [.LocalGet(0), .If(None), .I32(1), RETURN, END, .I32(2)])
+}
+
+test "copies are read where they are from" {
+    let copy = [Op.LocalGet(0), .LocalSet(1), .LocalGet(1), .LocalGet(1), I32_ADD]
+    assert_eq(tidy(copy, results: 1), [.LocalGet(0), .LocalGet(0), I32_ADD])
+    // Once that changes, it is what was read before.
+    let changed = [Op.LocalGet(0), .LocalSet(1), .I32(5), .LocalSet(0), .LocalGet(1), .LocalGet(0), I32_ADD]
+    assert_eq(tidy(changed, results: 1), [.LocalGet(0), .I32(5), I32_ADD])
+    let short = [Op.I32(3), .LocalSet(1), .LocalGet(1), .LocalGet(1), I32_ADD]
+    assert_eq(tidy(short, results: 1), [.I32(3), .I32(3), I32_ADD])
+}
+
+test "values that nothing uses are not made" {
+    assert_eq(tidy([.LocalGet(0), .I32(1), I32_ADD, .LocalSet(1), .GlobalGet(0), DROP]), [.LocalGet(0), .I32(1), I32_ADD, DROP])
+    assert_eq(tidy([.GlobalGet(0), I32_EQZ, DROP]), [])
+    // Turning a Float to an integer can fail.
+    assert_eq(tidy([.F64(0), .Plain(0xaa), DROP]), [.F64(0), .Plain(0xaa), DROP])
+    // A block whose result is dropped has none, whichever way code leaves it.
+    let block = [Op.LocalGet(0), .If(Some(.I32)), .Call(1), .I32(1), ELSE, .I32(2), END, DROP]
+    assert_eq(tidy(block), [.LocalGet(0), .If(None), .Call(1), END])
+    // But one that a test leaves with a value has to have it.
+    let tested = [Op.Block(Some(.I32)), .I32(7), .LocalGet(0), .BrIf(0), DROP, .I32(8), END, DROP]
+    assert_eq(tidy(tested), tested)
+}
+
+test "a value stays on the stack in place of a local" {
+    let once = [Op.GlobalGet(0), .LocalSet(1), .I32(100), .LocalSet(2), .LocalGet(1), .LocalGet(2), I32_ADD]
+    assert_eq(tidy(once, results: 1), [.GlobalGet(0), .I32(100), I32_ADD])
+    let twice = [Op.GlobalGet(0), .LocalSet(1), .LocalGet(1), .LocalGet(1), I32_ADD]
+    assert_eq(tidy(twice, results: 1), [.GlobalGet(0), .LocalTee(0), .LocalGet(0), I32_ADD])
+    // The other way around, they need one: that of the parameter, which nothing reads.
+    let around = [Op.GlobalGet(0), .LocalSet(1), .GlobalGet(1), .LocalGet(1), I32_ADD]
+    assert_eq(tidy(around, results: 1), [.GlobalGet(0), .LocalSet(0), .GlobalGet(1), .LocalGet(0), I32_ADD])
+}
+
+test "values that are not needed at once share a local" {
+    let round = fn(local: Int) -> List<Op> { [Op.GlobalGet(0), .LocalSet(local), .GlobalGet(1), .LocalGet(local), I32_ADD, .GlobalSet(0)] }
+    let tidied = Builder.new(small_runtime()).tidied(round(1) + round(2), [.I32, .I32, .I32, .F64], params: 1, results: 0)
+    // With the parameter, which nothing reads.
+    assert_eq((tidied.ops, tidied.locals), (round(0) + round(0), [.I32]))
+    assert_eq(tidied.numbers, [Some(0), Some(0), Some(0), None])
+}
+
+test "comparisons are as short as they can be" {
+    let cases = [
+        // Not zero is what an if asks.
+        ([Op.LocalGet(0), .I32(0), I32_NE, .If(None), .Call(1), END], [Op.LocalGet(0), .If(None), .Call(1), END]),
+        ([.LocalGet(0), .I32(0), I32_EQ, .If(None), .Call(1), END], [.LocalGet(0), I32_EQZ, .If(None), .Call(1), END]),
+        ([.LocalGet(0), .I32(9), I32_LT_S, I32_EQZ, .If(None), .Call(1), END], [.LocalGet(0), .I32(9), I32_GE_S, .If(None), .Call(1), END]),
+        // Branches with nothing in them.
+        ([.LocalGet(0), .If(None), ELSE, .Call(1), END], [.LocalGet(0), I32_EQZ, .If(None), .Call(1), END]),
+        ([.LocalGet(0), .If(None), .Call(1), ELSE, END], [.LocalGet(0), .If(None), .Call(1), END]),
+        ([.Call(1), .LocalGet(0), I32_EQZ, .If(None), END], [.Call(1), .LocalGet(0), I32_EQZ, DROP]),
+    ]
+    for (ops, short) in cases {
+        assert_eq(tidy(ops), short)
+    }
+    let numbers = [
+        ([Op.LocalGet(0), EXTEND, WRAP], [Op.LocalGet(0)]),
+        ([.I64(0x1_0000_0005), WRAP], [.I32(5)]),
+        ([.LocalGet(0), EXTEND, .I64(9), I64_LT_S], [.LocalGet(0), .I32(9), I32_LT_S]),
+        ([.LocalGet(0), EXTEND_U, .I64(9), I64_LT_S], [.LocalGet(0), .I32(9), .Plain(0x49)]),
+        ([.LocalGet(0), EXTEND_U, .I64(0xffff_ffff), I64_LT_U], [.LocalGet(0), .I32(-1), .Plain(0x49)]),
+        // Too large for an i32, or less than one that has no sign.
+        ([.LocalGet(0), EXTEND, .I64(0x8000_0000), I64_LT_S], [.LocalGet(0), EXTEND, .I64(0x8000_0000), I64_LT_S]),
+        ([.LocalGet(0), EXTEND_U, .I64(-1), I64_LT_S], [.LocalGet(0), EXTEND_U, .I64(-1), I64_LT_S]),
+    ]
+    for (ops, short) in numbers {
+        assert_eq(tidy(ops, results: 1), short)
+    }
+}
+
+test "each comparison has one that is so if it is not" {
+    for code in 0x46..0x5b {
+        if let Some(other) = opposite(code) {
+            assert_eq(opposite(other), Some(code))
+        } else {
+            // i64.eqz.
+            assert_eq(code, 0x50)
+        }
+    }
+}

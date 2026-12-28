@@ -832,6 +832,11 @@ test "the rules of an object need no check where they were proved" {
     need_fewer_checks([
         [r"class Tally { var n: Int, invariant n >= 0 }", r"print(Tally { n: 1 }.n)"],
         [r"class Tally { var n: Int, invariant n >= 0 }", r#"let t = Tally { n: int("1") }"#, "t.n = 5"],
+    ])?
+}
+
+test "nor do they after a method that keeps them" {
+    need_fewer_checks([
         [r"class Tally { var n: Int, invariant n >= 0 }", r"fn Tally.clear(self) { self.n = 0 }", r#"Tally { n: int("1") }.clear()"#],
     ])?
 }
@@ -1046,10 +1051,23 @@ fn world_session() -> Session {
     from
 }
 
-test "a file of a world has code for all that crosses" {
-    let from = world_session()
-    assert_eq(compiled(from, WORLD_FILE, .World(known_boundary())), "compiled")
-    assert_eq(compiled(from, ["fn slow() {{ await yield_now() }}", "await slow()"], .World(Boundary { exports: [], ..known_boundary() })), "a module's top-level code cannot suspend")
+/// The boundary of a file that exports only these of what `WORLD_FILE` has. All at once take the
+/// interpreter too many steps for one test.
+fn boundary_with(exports: List<Str>) -> Boundary {
+    let known = known_boundary()
+    Boundary { exports: known.exports.iter().filter(fn(one) { exports.contains(one.target) }).to_list(), ..known }
+}
+
+test "a file of a world has code for the values that cross" {
+    assert_eq(compiled(world_session(), WORLD_FILE, .World(boundary_with(["all", "few", "give", "nothing", "Counter.new", "Counter.add"]))), "compiled")
+}
+
+test "a file of a world has code for resources and streams that cross, and for waiting" {
+    assert_eq(compiled(world_session(), WORLD_FILE, .World(boundary_with(["read", "keep", "flow", "later", "both"]))), "compiled")
+}
+
+test "a module's top-level code cannot suspend" {
+    assert_eq(compiled(world_session(), ["fn slow() {{ await yield_now() }}", "await slow()"], .World(Boundary { exports: [], ..known_boundary() })), "a module's top-level code cannot suspend")
 }
 
 test "a call of a world's export ends with its result if nothing goes on" {
@@ -1065,7 +1083,7 @@ test "a file of a world that starts tasks has code to stop them where they wait"
         "    await task.result()",
         r"}",
     ]
-    let known = known_boundary()
+    let known = boundary_with(["read"])
     let begins = WorldExport { func: func("begins", [12], Some(4), is_async: true), target: "begins", name: "test:a/file#begins" }
     assert_eq(compiled(world_session(), file, .World(Boundary { exports: known.exports + [begins], ..known })), "compiled")
 }

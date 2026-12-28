@@ -28,6 +28,8 @@ pub const MAX_CORES: usize = 8;
 pub const WAKE: u32 = 0;
 pub const STOP: u32 = 1;
 pub const HALT: u32 = 2;
+/// Time has passed: whatever WebAssembly this core runs has to let others run.
+pub const TICK: u32 = 3;
 
 /// A core's stacks, each with an unmapped guard page below it, so that an
 /// overflow faults instead of corrupting what lies below. The kernel runs
@@ -285,6 +287,22 @@ pub fn wake(number: usize) {
     }
 }
 
+/// Tell the other cores that the timer ticked, but for those that wait for
+/// something to do. For the timer's interrupt handler.
+pub fn tick_others() {
+    let busy = CORES
+        .iter()
+        .enumerate()
+        .filter(|(number, core)| {
+            core.state.load(Ordering::Acquire) == ONLINE && !schedule::is_waiting(*number)
+        })
+        .fold(0, |bits, (_, core)| bits | core.gic_bit.load(Ordering::Relaxed));
+    let busy = busy & !this().gic_bit.load(Ordering::Relaxed);
+    if busy != 0 {
+        gic::send(TICK, busy);
+    }
+}
+
 /// Whether a core wants the others to stand still.
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
@@ -392,7 +410,8 @@ fn halt_if_asked() {
 pub fn handle_irq(intid: u32) -> bool {
     match intid {
         // Having been interrupted is all it takes: see `schedule`'s `idle`.
-        WAKE => {}
+        // What a tick is for, the interrupt handler does.
+        WAKE | TICK => {}
         STOP | HALT => stop_if_asked(),
         _ => return false,
     }

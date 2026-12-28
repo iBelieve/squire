@@ -196,7 +196,7 @@ fn Compiler.open_op(self, whole: Whole) -> Op {
                     gen.emit_all([.LocalGet(locals[0]), .I32(tag), I32_EQ])
                     gen.when(fn() {
                         for (field, part) in case.at.iter().enumerate().skip(1) {
-                            gen.emit_all([.LocalGet(0), .Cast(case.ty), .Get { ty: case.ty, field }, .LocalSet(locals[part])])
+                            gen.emit_all([.LocalGet(0), .Case(case.ty), .Get { ty: case.ty, field }, .LocalSet(locals[part])])
                         }
                     })
                 }
@@ -265,11 +265,11 @@ fn Unboxer.discard(self, count: Int) {
         match self.out.last() {
             Some(op) if op.only_pushes() => { left -= 1 }
             // It takes one, or fields, which go next.
-            Some(.Get { .. } | .Cast(_)) => {}
+            Some(.Get { .. } | .Cast(_) | .Case(_)) => {}
             Some(op) if op == WRAP || op == EXTEND || op == EXTEND_U => {}
             Some(.New(ty)) => { left += self.c.m.sizes[ty].0 - 1 }
             // The string of a constant.
-            Some(.Call(func)) if self.c.m.text_func.map(fn(known) { known.0 }) == Some(func) => { left += 2 }
+            Some(.Call(func)) if self.c.m.text_func.map(fn(known) { known.0 }) == Some(func) => {}
             _ => {
                 self.out.push(DROP)
                 left -= 1
@@ -456,7 +456,7 @@ fn Unboxer.part(self, i: Int, op: Op, kept: Kept) {
         .Null(_) => self.arrange([], kept.whole, kept.parts),
         .New(ty) => self.make(i, ty, kept),
         .Get { ty, field } => self.arrange(kept.parts, kept.whole, [self.c.m.wholes[ty].at[field]]),
-        .Cast(_) => {}
+        .Cast(_) | .Case(_) => {}
         // It is dropped.
         _ => self.discard(kept.parts.len()),
     }

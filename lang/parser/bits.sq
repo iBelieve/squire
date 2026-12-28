@@ -1,0 +1,32 @@
+// Sets of small numbers, such as places in a list: 64 of them take a word.
+
+pub class Bits { var words: List<Int> }
+
+pub fn Bits.new() -> Bits { Bits { words: [] } }
+
+pub fn Bits.insert(self, n: Int) requires n >= 0 {
+    while self.words.len() <= n / 64 {
+        self.words.push(0)
+    }
+    self.words[n / 64] = self.words[n / 64] | 1 << n % 64
+}
+
+pub fn Bits.contains(self, n: Int) -> Bool requires n >= 0 { n / 64 < self.words.len() && self.words[n / 64] >> n % 64 & 1 == 1 }
+
+/// Add those of `other`, and tell whether that is more.
+pub fn Bits.add(self, other: Bits) -> Bool {
+    var is_more = false
+    for (i, word) in other.words.iter().enumerate() {
+        if i >= self.words.len() {
+            self.words.push(0)
+        }
+        let all = self.words[i] | word
+        is_more = is_more || all != self.words[i]
+        self.words[i] = all
+    }
+    is_more
+}
+
+pub fn Bits.none(self) -> Bool { self.words.iter().all(fn(word) { word == 0 }) }
+
+pub fn Bits.clear(self) { self.words = [] }

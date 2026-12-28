@@ -226,7 +226,7 @@ fn Program.sets_var(self, name: Str, does: Doing) {
 
 fn Program.sets_field(self, base: Expr, field: Str, does: Doing) {
     match base.note.ty {
-        Some(.Named { name, .. }) => does.own_changes.fields.insert((name, field)),
+        Some(.Named { name, .. }) => does.own_changes.fields.insert(self.field(of: name, name: field)),
         _ => { does.own_changes.all = true }
     }
 }

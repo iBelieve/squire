@@ -38,7 +38,7 @@ use @/constants/Data
 use @/defs/Defs
 use @/lexer/Pos
 use @/prove_changes/is_list
-use @/prove_found/{Check, Found, Never}
+use @/prove_found/{Check, Followed, Found, Never}
 use @/prove_given/asked_by
 use @/prove_nodes/{Places, each_node}
 use @/prove_program/Program
@@ -128,15 +128,26 @@ fn Proofs.note(self, check: Check, shown: Shown) {
     self.contracts.push(shown)
 }
 
-/// Find the checks in a program that are not needed: `blocks` is its code, the prelude's
-/// first, with the functions that `defs` has, checked by `checker`, and `built` the values of
-/// its consts. It gives up on a function past `fuel` expressions, or `FUEL` of them.
-pub fn prove(checker: Checker, defs: Defs, blocks: List<List<Stmt>>, built: Map<Str, Data>, asked: Asked, fuel: Option<Int> = None) -> Proofs {
+/// A program whose checks are looked at.
+pub class Proving {
+    asked: Asked,
+    defs: Defs,
+    blocks: List<List<Stmt>>,
+    proofs: Proofs,
+    /// What to follow, if there is something to prove.
+    var following: Option<Following>,
+}
+
+/// Get ready to find the checks in a program that are not needed: `blocks` is its code, the
+/// prelude's first, with the functions that `defs` has, checked by `checker`, and `built` the
+/// values of its consts. It gives up on a function past `fuel` expressions, or `FUEL` of them.
+pub fn Proving.new(checker: Checker, defs: Defs, blocks: List<List<Stmt>>, built: Map<Str, Data>, asked: Asked, fuel: Option<Int> = None) -> Proving {
     let places = Places.new()
     let proofs = Proofs { proved: Set(), never: [], contracts: [], built_in: [], rules: Map(), right: [], seen: None, places }
+    let proving = Proving { asked, defs, blocks, proofs, following: None }
     let has_rules = checker.known.types.values().any(fn(info) { info.rules.len() > 0 })
     if !asked.is_all && !has_rules && !defs.fns.values().any(fn(def) { has_claims(def.body) }) {
-        return proofs
+        return proving
     }
     var prelude: Set<Int> = Set()
     for stmt in blocks[0] {
@@ -147,14 +158,64 @@ pub fn prove(checker: Checker, defs: Defs, blocks: List<List<Stmt>>, built: Map<
     let fns = used(defs, places, prelude, blocks, asked.roots)
     proofs.seen = Some(Set.from(fns.values().map(fn(def) { places.of_function(def) })))
     let program = Program.new(checker, fns, prelude, defs.keepers, places, built, blocks)
-    let following = Following { program, code: code_of(fns, blocks), is_all: asked.is_all, fuel: fuel.unwrap_or(FUEL), broken: Set.from(program.unsteady_rules().iter()) }
+    let code = code_of(fns, blocks)
+    // In an order that has nothing to do with which of it is followed first.
+    for one in code {
+        each_node(match one { .Fn { def, .. } => def.body, .Top { stmt, .. } => [stmt] }, into_functions: true, fn(node) {
+            if let .Expr(expr) = node {
+                let _ = places.of(expr)
+            }
+        })
+    }
+    let numbered = (places.notes.len(), places.functions.len())
+    proving.following = Some(Following { program, code, is_all: asked.is_all, fuel: fuel.unwrap_or(FUEL), numbered, broken: Set.from(program.unsteady_rules().iter()), found: [], is_old: [], left: (0..code.len()).iter().to_list() })
+    proving
+}
+
+/// Some of the code to follow, each piece by itself.
+pub record Round {
+    /// Their numbers.
+    pieces: List<Int>,
+    /// The rules that may be broken where others see it, by their types and places there.
+    broken: List<(Str, Int)>,
+}
+
+/// The pieces of code to follow next: none once all is found.
+pub fn Proving.round(self) -> Round {
+    match self.following {
+        Some(following) => Round { pieces: list(following.left), broken: following.broken.iter().to_list() },
+        None => Round { pieces: [], broken: [] },
+    }
+}
+
+/// Follow those of `round`, for `add` of another one that proves the same, which may be in
+/// another process. None is one that it has to follow itself.
+pub fn Proving.follow(self, round: Round) -> List<Option<Followed>> {
+    let Some(following) = self.following else { return [] }
+    following.broken = Set.from(round.broken.iter())
+    round.pieces.iter().map(fn(i) { following.follow(following.code[i]).followed(following.numbered) }).to_list()
+}
+
+/// Add what was found in each piece of the last `round`.
+pub fn Proving.add(self, found: List<Option<Followed>>) {
+    if let Some(following) = self.following {
+        following.add(found)
+    }
+}
+
+/// Find the checks, following what is left.
+pub fn Proving.finish(self) -> Proofs {
+    let (proofs, blocks) = (self.proofs, self.blocks)
+    let Some(following) = self.following else { return proofs }
+    let program = following.program
+    let places = program.places
     let found = following.settle()
-    proofs.leave_lost(program, found, asked.is_all)
+    proofs.leave_lost(program, found, self.asked.is_all)
     let calls = called(program, blocks)
     proofs.never = mistakes(found.never)
     // Nothing calls what is left out.
     let seen = proofs.seen.unwrap_or(Set())
-    for def in defs.fns.values() {
+    for def in self.defs.fns.values() {
         if !seen.contains(places.of_function(def)) {
             for claim in asked_by(def) {
                 proofs.note(.Claim(places.of(claim.condition)), Shown { at: claim.condition.at, what: claim.title, outcome: .NotCalled })
@@ -162,7 +223,7 @@ pub fn prove(checker: Checker, defs: Defs, blocks: List<List<Stmt>>, built: Map<
         }
     }
     var noted: Set<Int> = Set()
-    for (_, def) in by_name(fns) {
+    for (_, def) in by_name(program.fns) {
         let place = places.of_function(def)
         // A trait's method that several types have.
         if !noted.contains(place) {
@@ -240,8 +301,16 @@ class Following {
     code: List<Code>,
     is_all: Bool,
     fuel: Int,
+    /// How many expressions and functions its code has, which have the first of the numbers.
+    numbered: (Int, Int),
     /// The rules that may be broken where others see it.
     var broken: Set<(Str, Int)>,
+    /// What was found in each piece of the code, once all were followed.
+    var found: List<Found>,
+    /// Whether that may be something else by now.
+    var is_old: List<Bool>,
+    /// Those to follow next.
+    var left: List<Int>,
 }
 
 fn Following.follow(self, code: Code) -> Found {
@@ -306,46 +375,55 @@ fn rules_checked_at(program: Program, node: Node) -> Option<(Str, Check)> {
 
 /// Follow all of it, until no code counts on a rule that some of it may show broken.
 fn Following.settle(self) -> Found {
-    var each = self.code.iter().map(fn(code) { self.follow(code) }).to_list()
-    // Whether what each came to may be something else by now.
-    var is_old = [false].repeat(each.len())
-    while true {
-        var new: Set<Str> = Set()
-        for found in each {
-            for rule in found.seen_broken.iter() {
-                if !self.broken.contains(rule) {
-                    self.broken.insert(rule)
-                    new.insert(rule.0)
-                }
-            }
-        }
-        for (i, found) in each.iter().enumerate() {
-            // Only what counted on one of these can.
-            is_old[i] = is_old[i] || new.iter().any(fn(name) { found.counted_on.contains(name) })
-        }
-        if !is_old.contains(true) {
-            break
-        }
-        // Those that may find more such rules go first, so that the others are followed once
-        // more, and not for each rule.
-        let any_breaks = each.iter().zip(is_old).any(fn(one) { one.1 && one.0.breaks })
-        for i in 0..each.len() {
-            let was = each[i]
-            if is_old[i] && (was.breaks || !any_breaks) {
-                let now = self.follow(self.code[i])
-                // What is never true was so too with more known, or else the program never
-                // comes there.
-                now.never = now.never.iter().filter(fn(one) { was.never.contains(one) }).to_list()
-                each[i] = now
-                is_old[i] = false
-            }
-        }
+    while self.left.len() > 0 {
+        self.add([])
     }
     let all = Found.new()
-    for found in each {
+    for found in self.found {
         all.add(found)
     }
     all
+}
+
+/// Add what was found in each piece that was `left`, or follow it now where that is not known,
+/// and work out which to follow next.
+fn Following.add(self, found: List<Option<Followed>>) {
+    let is_first = self.found.len() == 0
+    for (k, i) in self.left.iter().enumerate() {
+        let now = match found.get(k) {
+            Some(Some(followed)) => followed.found(),
+            _ => self.follow(self.code[i]),
+        }
+        if is_first {
+            self.found.push(now)
+            self.is_old.push(false)
+        } else {
+            // What is never true was so too with more known, or else the program never comes
+            // there.
+            let was = self.found[i]
+            now.never = now.never.iter().filter(fn(one) { was.never.contains(one) }).to_list()
+            self.found[i] = now
+            self.is_old[i] = false
+        }
+    }
+    var new: Set<Str> = Set()
+    for one in self.found {
+        for rule in one.seen_broken.iter() {
+            if !self.broken.contains(rule) {
+                self.broken.insert(rule)
+                new.insert(rule.0)
+            }
+        }
+    }
+    for (i, one) in self.found.iter().enumerate() {
+        // Only what counted on one of these can.
+        self.is_old[i] = self.is_old[i] || new.iter().any(fn(name) { one.counted_on.contains(name) })
+    }
+    // Those that may find more such rules go first, so that the others are followed once more,
+    // and not for each rule.
+    let old = (0..self.found.len()).iter().filter(fn(i) { self.is_old[i] }).to_list()
+    let first = old.iter().filter(fn(i) { self.found[i].breaks }).to_list()
+    self.left = list(if first.len() > 0 { first } else { old })
 }
 
 // What came of it.

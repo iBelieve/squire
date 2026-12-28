@@ -1,0 +1,46 @@
+// Tests of prove_found.sq.
+
+fn all_kinds() -> List<Check> { [.Claim(1), .Made(2), .Set(3), .Index(4), .SetIndex(5), .Math(6), .SetMath(7), .Kept(8)] }
+
+fn seen(is_right: Bool) -> Seen { Seen { is_right, at: Pos { line: 1, col: 2 }, of: "x" } }
+
+test "what one checker found becomes what another did" {
+    let found = Found.new()
+    for check in all_kinds() {
+        found.note(check, seen(true))
+    }
+    found.note(.Index(4), seen(false))
+    found.note_call((1, 2), true)
+    found.note_call((1, 3), false)
+    found.note_broken([("A", 0)])
+    found.breaks = true
+    found.counted_on.insert("B")
+    found.lost.push(8)
+    found.unsure.insert(("A", .Set(3)))
+    found.never.push(Never { at: Pos { line: 3, col: 4 }, is_here: true, title: "n > 0" })
+    let followed = found.followed((8, 9)).expect("all of it has a number")
+    assert_eq((followed.checks.len(), followed.calls, followed.lost, followed.breaks), (8, [(1, 2, true), (1, 3, false)], [8], true))
+    assert_eq(followed.found().followed((8, 9)), Some(followed))
+    let all = Found.new()
+    all.add(followed.found())
+    assert_eq((all.checks.get(.Index(4)), all.checks.get(.Kept(8))), (Some(seen(false)), Some(seen(true))))
+}
+
+test "what only one checker has a number for stays there" {
+    for check in all_kinds() {
+        let found = Found.new()
+        found.note(check, seen(true))
+        let numbered = if check is .Kept(_) { (0, 9) } else { (8, 0) }
+        assert(found.followed(numbered) is Some(_), "{check}")
+        assert(found.followed((numbered.1, numbered.0)) is None, "{check}")
+        let unsure = Found.new()
+        unsure.unsure.insert(("A", check))
+        assert(unsure.followed((0, 0)) is None, "{check}")
+    }
+    let called = Found.new()
+    called.note_call((1, 5), true)
+    assert((called.followed((6, 0)) is Some(_)) && called.followed((5, 0)) is None, "a call")
+    let lost = Found.new()
+    lost.lost.push(3)
+    assert((lost.followed((0, 4)) is Some(_)) && lost.followed((9, 3)) is None, "a function given up on")
+}
