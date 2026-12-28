@@ -197,6 +197,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Put in the log of a `fake` (`Egress.calls`) what it leaves out now: Streams, resources held in a list or record, and the end of a resource, its `drop`.
 - Give `U8x16` more to do, each once some code needs it: writing 16 bytes into Bytes, arithmetic, picking bytes by a table, comparing with another `U8x16`, and wider parts such as four U32s. Checksums, ciphers and drawing need those. It only searches now.
 - Use `U8x16` where the prelude and the compiler's lexer search text one byte at a time (`byte_find`, comments, names), once the seed knows the type. Measure it on a Raspberry Pi too: the numbers so far are from x86.
+- Let a contract pass a record or an enum of another package's interface, as it can a resource. It has to define its own now.
+- Let a call lend a resource inside a list or a record.
+- End the loan of a shared buffer when its caller cancels the call. The callee can use it until its call ends now, even if the caller gave the buffer to another component since.
 
 ## System
 

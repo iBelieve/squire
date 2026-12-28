@@ -12,8 +12,8 @@ use crate::devices::{Claim, Device, Slot};
 use crate::launch::Grant;
 use crate::output::Output;
 use crate::{
-    Budget, Guest, LINK, Missing, Platform, console, link_device_types, link_optional, link_to_device,
-    link_to_kernel,
+    APP_MEMORY, Budget, Guest, LINK, Missing, Platform, console, link_device_types, link_optional,
+    link_to_device, link_to_kernel,
 };
 use alloc::boxed::Box;
 use alloc::format;
@@ -346,6 +346,7 @@ impl Context {
             optional: squire_optional::read(&loaded.wasm)?,
             links,
             stop: stop.clone(),
+            shared: Budget::new(APP_MEMORY),
             output: output.clone(),
             captured,
             spawned: spawned.clone(),
@@ -492,6 +493,9 @@ struct Recipe {
     links: Vec<(String, Provided)>,
     /// Set when someone stops it: it is not restarted then.
     stop: Arc<AtomicBool>,
+    /// What its shared buffers can still take. Those that it gave away before
+    /// it was restarted still count.
+    shared: Budget,
     /// Where what it prints goes, if that is `captured`, and how its `run` in
     /// the background ended.
     output: Arc<Output>,
@@ -677,6 +681,7 @@ async fn instantiate(
         &context.budget,
     );
     guest.stop = recipe.stop.clone();
+    guest.shared = recipe.shared.clone();
     guest.output = recipe.captured.then(|| recipe.output.clone());
     let mut linker = Linker::new(&engine);
     let mut kernel_links = Links::new(context.scheduler.clone(), context.cleanups.clone());
@@ -913,7 +918,7 @@ pub(crate) fn short_name(path: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::VIRTIO_DEVICE;
     use crate::devices::{Interrupt, Kind};
@@ -922,7 +927,7 @@ mod tests {
     use squire_virtio::{Dma, Mmio, Region};
 
     /// A platform, a clock, an interrupt and DMA memory that do nothing.
-    struct Nothing;
+    pub(crate) struct Nothing;
 
     /// A virtio transport whose registers all read as this.
     struct Reads(u32);
