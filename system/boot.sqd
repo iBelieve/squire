@@ -203,6 +203,7 @@ instance "virtio-gpu" {
     restart: true
     link console { from: .Kernel }
     link device { from: .Device("virtio-gpu") }
+    link memory { from: .Kernel }
 }
 
 instance "virtio-input" {
@@ -218,6 +219,7 @@ instance compositor {
     link console { from: .Kernel }
     link display { from: .Instance("virtio-gpu") }
     link keyboard { from: .Instance("virtio-input") }
+    link memory { from: .Kernel }
     link pointer { from: .Instance("virtio-input") }
     link timer { from: .Kernel }
     run { background: true }
@@ -226,6 +228,7 @@ instance compositor {
 instance sketch {
     component: "services/sketch/sketch.wasm"
     link console { from: .Kernel }
+    link memory { from: .Kernel }
     link windows { from: .Instance("compositor") }
     run { background: true }
 }
@@ -233,6 +236,7 @@ instance sketch {
 instance counter {
     component: "services/counter/counter.wasm"
     link console { from: .Kernel }
+    link memory { from: .Kernel }
     link windows { from: .Instance("compositor") }
     run { background: true }
 }

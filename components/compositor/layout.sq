@@ -90,9 +90,10 @@ pub class Field {
     var sent: List<Str>,
 }
 
-// A canvas, and what the app painted on it, if it has.
+// A canvas, and what the app painted on it, if it has: the number that paint
+// keeps the image by.
 pub class CanvasState {
-    var pixels: Option<Bytes>,
+    var image: Option<U32>,
 }
 
 // What a node is, as the compositor keeps it.
@@ -143,8 +144,7 @@ pub fn Item.is_field(self) -> Bool {
 
 pub fn Item.is_container(self) -> Bool {
     match self.look {
-        .Column => true,
-        .Row => true,
+        .Column | .Row => true,
         _ => false,
     }
 }
@@ -173,6 +173,11 @@ pub class Tree {
     height: Int,
     // Where the tree is in the window.
     content: Box,
+}
+
+// The images on its canvases.
+pub fn Tree.images(self) -> List<U32> {
+    self.nodes.iter().map(fn(node) { match node.look { .Canvas(canvas) => canvas.image, _ => None } }).flatten().to_list()
 }
 
 // The node at `p` in the window that is not a column or a row, by place,
@@ -318,7 +323,7 @@ fn make(spec: Spec, old: Option<Tree>) -> Result<Item, Str> {
             if width < 1 || height < 1 || width > MAX_SIZE || height > MAX_SIZE {
                 return Err("canvas {id} is {width}x{height}: a canvas is 1 to {MAX_SIZE} pixels each way")
             }
-            Ok(item(id, .Canvas(CanvasState { pixels: canvas_like(id, width, height, old) }), width, height))
+            Ok(item(id, .Canvas(CanvasState { image: canvas_like(id, width, height, old) }), width, height))
         }
     }
 }
@@ -363,13 +368,13 @@ fn field_like(id: Int, given: Str, old: Option<Tree>) -> Field {
 }
 
 // What the app painted on the canvas `id` of `old`, if it is the same size.
-fn canvas_like(id: Int, width: Int, height: Int, old: Option<Tree>) -> Option<Bytes> {
+fn canvas_like(id: Int, width: Int, height: Int, old: Option<Tree>) -> Option<U32> {
     match old {
         Some(tree) => match tree.place_of(id) {
             Some(place) => {
                 let item = tree.nodes[place]
                 match item.look {
-                    .Canvas(canvas) => if item.place.w == width && item.place.h == height { canvas.pixels } else { None },
+                    .Canvas(canvas) => if item.place.w == width && item.place.h == height { canvas.image } else { None },
                     _ => None,
                 }
             }

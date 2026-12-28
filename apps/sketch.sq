@@ -6,6 +6,7 @@
 // canvas with the left button down draws a line in ink; the buttons pick
 // black, red or blue ink, or clear the page.
 use squire:ui/Windows
+use squire:shared/Memory
 
 // The page's size.
 const WIDTH = 480
@@ -45,6 +46,11 @@ fn tree() -> List<Windows.Node> {
     nodes
 }
 
+// Rows of the page, from `top` up to `bottom`.
+record Rows { top: Int, bottom: Int }
+
+const WHOLE_PAGE = Rows { top: 0, bottom: HEIGHT }
+
 // The page, and the stroke being drawn on it.
 class Sketch {
     // 4 bytes a pixel, as the canvas takes them.
@@ -53,8 +59,8 @@ class Sketch {
     // Where the stroke in progress is, and how many points it has.
     var last: Option<Spot>,
     var points: Int,
-    // Whether the page changed since it was last painted.
-    var changed: Bool,
+    // What of the page changed since it was last painted.
+    var changed: Option<Rows>,
 }
 
 // A page all paper: one pixel, doubled until there are enough.
@@ -68,7 +74,9 @@ fn blank() -> Bytes {
 
 // Ink a brush's square at `at`.
 fn Sketch.stamp(self, at: Spot) {
-    for y in max(at.y - BRUSH / 2, 0)..min(at.y + BRUSH / 2, HEIGHT) {
+    let top = max(at.y - BRUSH / 2, 0)
+    let bottom = min(at.y + BRUSH / 2, HEIGHT)
+    for y in top..bottom {
         for x in max(at.x - BRUSH / 2, 0)..min(at.x + BRUSH / 2, WIDTH) {
             let i = (y * WIDTH + x) * 4
             self.page[i] = self.ink.red
@@ -76,7 +84,8 @@ fn Sketch.stamp(self, at: Spot) {
             self.page[i + 2] = self.ink.blue
         }
     }
-    self.changed = true
+    let so_far = self.changed.unwrap_or(Rows { top, bottom })
+    self.changed = Some(Rows { top: min(so_far.top, top), bottom: max(so_far.bottom, bottom) })
 }
 
 fn sign(n: Int) -> Int {
@@ -143,7 +152,7 @@ fn Sketch.handle(self, event: Windows.Event) {
         .Clicked(id) => {
             if int(id) == CLEAR {
                 self.page = blank()
-                self.changed = true
+                self.changed = Some(WHOLE_PAGE)
                 print("cleared the page")
             }
             for ink in INKS {
@@ -157,19 +166,29 @@ fn Sketch.handle(self, event: Windows.Event) {
     }
 }
 
+// Paint the canvas of `window` if the page changed. What changed goes into
+// `shown`, which has the rest from before.
+fn Sketch.paint(self, window: Windows.Window, shown: Memory.SharedBuffer) -> Result<Nil, Str> {
+    if let Some(Rows { top, bottom }) = self.changed {
+        let row = WIDTH * 4
+        shown.write(offset: u32(top * row), self.page[top * row..bottom * row])
+        self.changed = None
+        window.paint(u32(CANVAS), shown)?
+    }
+    Ok(nil)
+}
+
 fn run(_args: List<Str>) -> Result<Nil, Str> {
     let window = Windows.open("Sketch")?
     window.show(tree())?
-    let sketch = Sketch { page: blank(), ink: INKS[0], last: None, points: 0, changed: false }
-    window.paint(u32(CANVAS), sketch.page)?
+    let sketch = Sketch { page: blank(), ink: INKS[0], last: None, points: 0, changed: Some(WHOLE_PAGE) }
+    let shown = Memory.allocate(u32(WIDTH * HEIGHT * 4))?
+    sketch.paint(window, shown)?
     print("ready: a {WIDTH}x{HEIGHT} page")
     while true {
         for event in await window.next_events(u64(1_000_000_000))? {
             sketch.handle(event)
         }
-        if sketch.changed {
-            sketch.changed = false
-            window.paint(u32(CANVAS), sketch.page)?
-        }
+        sketch.paint(window, shown)?
     }
 }

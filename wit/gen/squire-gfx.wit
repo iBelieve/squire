@@ -9,6 +9,8 @@ package squire:gfx@0.1.0;
 /// Every function returns a result, so a caller gets an error, not a trap,
 /// if the driver traps.
 interface display {
+  use squire:shared/memory@0.1.0.{shared-buffer};
+
   /// A screen's size, in pixels.
   record dimensions {
     width: u32,
@@ -26,9 +28,9 @@ interface display {
   /// The screen's size. The screen is black until something is drawn.
   size: func() -> result<dimensions, string>;
 
-  /// Show `pixels` in `area`: rows from the top, each from the left, 4
-  /// bytes a pixel: red, green, blue, and one that is ignored. An error
-  /// if the area is empty, goes off the screen, or `pixels` is not its
-  /// width * height * 4 bytes.
-  draw: func(area: area, pixels: list<u8>) -> result<_, string>;
+  /// Show the pixels at the start of `pixels` in `area`: rows from the
+  /// top, each from the left, 4 bytes a pixel: red, green, blue, and one
+  /// that is ignored. An error if the area is empty, goes off the screen,
+  /// or takes more bytes than `pixels` has.
+  draw: func(area: area, pixels: borrow<shared-buffer>) -> result<_, string>;
 }

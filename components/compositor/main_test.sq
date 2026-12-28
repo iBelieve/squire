@@ -16,10 +16,10 @@ fake Display {
 
     fn size() -> Result<Display.Dimensions, Str> { Ok(Display.Dimensions { width: u32(WIDE), height: u32(HIGH) }) }
 
-    fn draw(area: Display.Area, pixels: Bytes) -> Result<Nil, Str> {
+    fn draw(area: Display.Area, pixels: Memory.SharedBuffer) -> Result<Nil, Str> {
         if !display_works { return Err("it went") }
         let b = Box { x: int(area.x), y: int(area.y), w: int(area.width), h: int(area.height) }
-        assert_eq(pixels.len(), b.w * b.h * 4)
+        assert(int(pixels.size()) >= b.w * b.h * 4, "room for {b}")
         drawn.push(b)
         Ok(nil)
     }
@@ -29,17 +29,42 @@ fake Display {
 fake Paint {
     var paint_works = true
     var last: List<Paint.Shape> = []
+    // The bytes of each image it keeps, by its number.
+    var images: Map<U32, Int> = Map()
 
     fn measure(text: Str, font: Paint.Font) -> Result<Paint.TextSize, Str> {
         Ok(Paint.TextSize { width: s32(8 * text.char_len()), height: s32(int(font.size) + 4) })
     }
 
-    fn draw(area: Paint.Rect, shapes: List<Paint.Shape>) -> Result<Bytes, Str> {
+    fn keep(image: U32, size: Paint.ImageSize, pixels: Memory.SharedBuffer) -> Result<Nil, Str> {
         if !paint_works { return Err("it trapped") }
+        assert_eq(pixels.size(), size.width * size.height * u32(4))
+        images[image] = int(pixels.size())
+        Ok(nil)
+    }
+
+    fn forget(image: U32) -> Result<Nil, Str> {
+        let _ = images.remove(image)
+        Ok(nil)
+    }
+
+    fn draw(area: Rect, shapes: List<Shape>, into: Memory.SharedBuffer) -> Result<Nil, Str> {
+        if !paint_works { return Err("it trapped") }
+        assert(int(into.size()) >= int(area.width) * int(area.height) * 4, "room for {area}")
         last = list(shapes)
-        Ok(bytes(int(area.width) * int(area.height) * 4))
+        Ok(nil)
     }
 }
+
+fake Memory {
+    resource SharedBuffer { size: U32 }
+
+    fn allocate(size: U32) -> Result<SharedBuffer, Str> { Ok(SharedBuffer { size }) }
+
+    fn SharedBuffer.size(self) -> U32 { self.size }
+}
+
+fn buffer(size: Int) -> Memory.SharedBuffer { Memory.SharedBuffer { size: u32(size) } }
 
 // Devices that hand out what is `coming`, a batch a read.
 fake Keyboard {
@@ -170,16 +195,35 @@ test "the pointer over a canvas, and held after a press on it" {
 
 test "a painted canvas must be the canvas's size" {
     let window = controls()?
-    window.paint(u32(3), bytes(100 * 50 * 4))?
-    assert_eq(window.paint(u32(3), bytes(10)), Err("canvas 3 is 100x50, which takes 20000 bytes, not 10"))
-    assert_eq(window.paint(u32(7), bytes(10)), Err("node 7 is not a canvas in the window"))
-    assert_eq(window.paint(u32(70), bytes(10)), Err("node 70 is not a canvas in the window"))
-    // The pixels stay while the app shows a tree with the same canvas.
+    window.paint(u32(3), buffer(100 * 50 * 4))?
+    assert_eq(window.paint(u32(3), buffer(10)), Err("canvas 3 is 100x50, which takes 20000 bytes, not 10"))
+    assert_eq(window.paint(u32(7), buffer(10)), Err("node 7 is not a canvas in the window"))
+    assert_eq(window.paint(u32(70), buffer(10)), Err("node 70 is not a canvas in the window"))
+    // Painted again, it is the same image.
+    window.paint(u32(3), buffer(100 * 50 * 4))?
+    assert_eq(images.iter().to_list(), [(u32(1), 100 * 50 * 4)])
+    // The image stays while the app shows a tree with the same canvas.
     window.show([node(0, None, .Column), node(3, Some(0), .Canvas(Windows.Size { width: u32(100), height: u32(50) }))])?
     match windows[0].tree.nodes[1].look {
-        .Canvas(canvas) => assert_eq(canvas.pixels, Some(bytes(100 * 50 * 4))),
+        .Canvas(canvas) => assert_eq(canvas.image, Some(u32(1))),
         _ => assert(false, "a canvas"),
     }
+    assert_eq(images.len(), 1)
+    // And goes with one of another size, or with the window.
+    window.show([node(0, None, .Column), node(3, Some(0), .Canvas(Windows.Size { width: u32(10), height: u32(5) }))])?
+    assert_eq(images.len(), 0)
+    window.paint(u32(3), buffer(10 * 5 * 4))?
+    assert_eq(images.iter().to_list(), [(u32(2), 10 * 5 * 4)])
+    close(windows[0].id)
+    assert_eq(images.len(), 0)
+}
+
+test "a canvas that paint cannot keep stays as it was" {
+    let window = controls()?
+    paint_works = false
+    assert_eq(window.paint(u32(3), buffer(100 * 50 * 4)), Err("paint: it trapped"))
+    paint_works = true
+    assert_eq(windows[0].tree.images(), [])
 }
 
 test "typing goes into the field clicked, and tab goes to the next" {

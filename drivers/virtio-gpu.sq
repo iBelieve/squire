@@ -6,8 +6,8 @@
 // kernel's `squire:virtio/gpu` interface (wit/virtio.wit), through which it
 // gets memory for its pixels. It never sees an address. It makes one 2D
 // resource the size of the first screen, has the kernel attach a backing to
-// it, and shows it. Then each `draw` writes pixels into the backing by
-// handle and asks the device to copy that rectangle to the resource and the
+// it, and shows it. Then each `draw` has the kernel copy pixels into the
+// backing by handle, without seeing them itself, and asks the device to copy that rectangle to the resource and the
 // screen. The kernel checks each request it submits: only the 2D requests
 // without addresses get through.
 //
@@ -18,6 +18,7 @@ use squire:virtio/Device for "virtio:gpu"
 use squire:virtio/Dma
 use squire:virtio/Virtqueue
 use squire:virtio/Gpu
+use squire:shared/Memory
 
 // The size of the control queue: a request and its reply at a time.
 const QUEUE_SIZE = u16(16)
@@ -100,7 +101,7 @@ provide squire:gfx/Display {
         Ok(Display.Dimensions { width: u32(screen.width), height: u32(screen.height) })
     }
 
-    fn draw(area: Display.Area, pixels: Bytes) -> Result<Nil, Str> { screen.draw(area, pixels) }
+    fn draw(area: Display.Area, pixels: Memory.SharedBuffer) -> Result<Nil, Str> { screen.draw(area, pixels) }
 }
 
 // Start the GPU with its control queue, find the first screen, and show a
@@ -169,15 +170,15 @@ fn Screen.show(self, area: Display.Area) -> Result<Nil, Str> {
     self.control.ok(FlushRequest { x, y, width, height, resource: RESOURCE, padding: 0 }.to_bytes())
 }
 
-fn Screen.draw(self, area: Display.Area, pixels: Bytes) -> Result<Nil, Str> {
+fn Screen.draw(self, area: Display.Area, pixels: Memory.SharedBuffer) -> Result<Nil, Str> {
     let (x, y, width, height) = (int(area.x), int(area.y), int(area.width), int(area.height))
     if width < 1 || height < 1 || x + width > self.width || y + height > self.height {
         return Err("a {width}x{height} rectangle at ({x}, {y}) is not on a {self.width}x{self.height} screen")
     }
-    if pixels.len() != width * height * BPP {
-        return Err("{pixels.len()} bytes for a {width}x{height} rectangle (4 bytes a pixel)")
+    if int(pixels.size()) < width * height * BPP {
+        return Err("{pixels.size()} bytes for a {width}x{height} rectangle (4 bytes a pixel)")
     }
     let stride = self.width * BPP
-    self.backing.write_rows(offset: u32((y * self.width + x) * BPP), stride: u32(stride), row_len: u32(width * BPP), pixels)
+    self.backing.copy_rows(offset: u32((y * self.width + x) * BPP), stride: u32(stride), row_len: u32(width * BPP), rows: u32(height), pixels)
     self.show(area)
 }

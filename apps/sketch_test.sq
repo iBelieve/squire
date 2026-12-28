@@ -16,9 +16,9 @@ fake Windows {
         Ok(nil)
     }
 
-    fn Window.paint(self, id: U32, pixels: Bytes) -> Result<Nil, Str> {
+    fn Window.paint(self, id: U32, pixels: Memory.SharedBuffer) -> Result<Nil, Str> {
         assert_eq(int(id), CANVAS)
-        pages.push(bytes(pixels))
+        pages.push(bytes(pixels.bytes))
         Ok(nil)
     }
 
@@ -28,8 +28,22 @@ fake Windows {
     }
 }
 
+fake Memory {
+    // How many bytes were written.
+    var written = 0
+
+    resource SharedBuffer { var bytes: Bytes }
+
+    fn allocate(size: U32) -> Result<SharedBuffer, Str> { Ok(SharedBuffer { bytes: bytes(int(size)) }) }
+
+    fn SharedBuffer.write(self, offset: U32, data: Bytes) {
+        self.bytes.set_bytes(int(offset), data)
+        written += data.len()
+    }
+}
+
 fn new_sketch() -> Sketch {
-    Sketch { page: blank(), ink: INKS[0], last: None, points: 0, changed: false }
+    Sketch { page: blank(), ink: INKS[0], last: None, points: 0, changed: None }
 }
 
 /// The red of the pixel at (`x`, `y`) of `page`.
@@ -59,7 +73,7 @@ test "a line is inked from end to end, in each direction" {
     for pair in ends {
         let sketch = new_sketch()
         sketch.line(from: pair.0, to: pair.1)
-        assert_eq(sketch.changed, true)
+        assert_eq(sketch.changed, Some(Rows { top: min(pair.0.y, pair.1.y) - 3, bottom: max(pair.0.y, pair.1.y) + 3 }))
         assert_eq(red_at(sketch.page, pair.0), 0x20)
         assert_eq(red_at(sketch.page, pair.1), 0x20)
         assert_eq(red_at(sketch.page, Spot { x: 100, y: 100 }), 0xf5)
@@ -77,7 +91,7 @@ test "a brush at the page's corner stays on the page" {
 test "moving with no button down draws nothing" {
     let sketch = new_sketch()
     sketch.pointer(Spot { x: 5, y: 5 }, down: false)
-    assert_eq(sketch.changed, false)
+    assert_eq(sketch.changed, None)
     assert_eq(sketch.last is None, true)
 }
 
@@ -109,4 +123,6 @@ test "inks, clearing and a stroke on the canvas" {
     assert_eq(red_at(pages[2], Spot { x: 30, y: 30 }), 0xd0)
     assert_eq(red_at(pages[2], Spot { x: 1, y: 1 }), 0xf5)
     assert_eq(pages[3], blank())
+    // Two whole pages, and the six rows of each stroke.
+    assert_eq(written, (2 * HEIGHT + 2 * BRUSH) * WIDTH * 4)
 }

@@ -19,8 +19,9 @@
 // only waits for its window's events.
 use @/layout/{Box, Point, Tree, Spec, Given, Field, lay_out, TITLE_HEIGHT, MAX_TEXT, MAX_SENT}
 use @/keys/{Keys, Action}
-use @/screen/{Screen, Drawn, Spot, screen_size, keys, spots, window_shapes}
+use @/screen/{Screen, Drawn, Spot, screen_size, keys, spots, window_shapes, keep_image, forget_images}
 use squire:clock/Timer
+use squire:shared/Memory
 
 // The most windows on the screen at once.
 const MAX_WINDOWS = 16
@@ -63,6 +64,7 @@ let screen = Screen.new(size)
 // From the bottom to the top: the last has the keyboard.
 var windows: List<Win> = []
 var next_id = 1
+var next_image = u32(1)
 // Which of the pointer's buttons were down.
 var buttons = 0
 var dragging: Option<Drag> = None
@@ -87,9 +89,8 @@ provide squire:ui/Windows {
         shown
     }
 
-    fn Window.paint(self, id: U32, pixels: Bytes) -> Result<Nil, Str> {
-        // The call only lends the pixels: the canvas keeps a copy.
-        let painted = paint(id: self.id, canvas_id: int(id), bytes(pixels))
+    fn Window.paint(self, id: U32, pixels: Memory.SharedBuffer) -> Result<Nil, Str> {
+        let painted = paint(id: self.id, canvas_id: int(id), pixels)
         flush()?
         painted
     }
@@ -186,6 +187,7 @@ fn close(id: Int) {
                 }
             }
             windows = kept
+            forget_images(win.tree, None)
             screen.add_damage(win.place())
             match dragging {
                 Some(d) => if d.id == id { dragging = None },
@@ -242,6 +244,7 @@ fn show(id: Int, nodes: List<Windows.Node>) -> Result<Nil, Str> {
     win.focus = same_node(win.focus, old: win.tree, new: tree)
     win.pressed = same_node(win.pressed, old: win.tree, new: tree)
     screen.add_damage(win.place())
+    forget_images(win.tree, Some(tree))
     win.tree = tree
     redraw(i)
 }
@@ -277,7 +280,7 @@ fn same_node(place: Option<Int>, old: Tree, new: Tree) -> Option<Int> {
     }
 }
 
-fn paint(id: Int, canvas_id: Int, own pixels: Bytes) -> Result<Nil, Str> {
+fn paint(id: Int, canvas_id: Int, pixels: Memory.SharedBuffer) -> Result<Nil, Str> {
     let i = index(id)?
     let win = windows[i]
     let place = match win.tree.place_of(canvas_id) {
@@ -288,10 +291,15 @@ fn paint(id: Int, canvas_id: Int, own pixels: Bytes) -> Result<Nil, Str> {
     match node.look {
         .Canvas(canvas) => {
             let r = node.place
-            if pixels.len() != r.w * r.h * 4 {
-                return Err("canvas {canvas_id} is {r.w}x{r.h}, which takes {r.w * r.h * 4} bytes, not {pixels.len()}")
+            if int(pixels.size()) != r.w * r.h * 4 {
+                return Err("canvas {canvas_id} is {r.w}x{r.h}, which takes {r.w * r.h * 4} bytes, not {pixels.size()}")
             }
-            canvas.pixels = Some(pixels)
+            let image = canvas.image.unwrap_or(next_image)
+            keep_image(image, width: r.w, height: r.h, pixels)?
+            if canvas.image is None {
+                next_image += u32(1)
+                canvas.image = Some(image)
+            }
             redraw(i)
         }
         _ => Err("node {canvas_id} is not a canvas in the window"),

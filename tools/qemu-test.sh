@@ -769,18 +769,18 @@ expected_boot=(
     # (paint, in Rust, joined into it), and two apps with windows, in Squire.
     "wasm: virtio-gpu ("
     "[virtio-gpu] virtio-gpu driver ready: 1280x800"
-    "[init] started virtio-gpu (restarts if it traps): console <- kernel, device <- kernel virtio-gpu"
+    "[init] started virtio-gpu (restarts if it traps): console <- kernel, device <- kernel virtio-gpu, memory <- kernel"
     "wasm: virtio-input ("
     "[virtio-input] virtio-input driver ready: QEMU Virtio Tablet"
     "[init] started virtio-input (restarts if it traps): console <- kernel, keyboard-device <- kernel virtio-input-keyboard, tablet-device <- kernel virtio-input-tablet"
     "wasm: compositor ("
     "[compositor] showing windows on a 1280x800 screen"
-    "[init] started compositor (restarts if it traps): console <- kernel, display <- virtio-gpu, keyboard <- virtio-input, pointer <- virtio-input, timer <- kernel"
+    "[init] started compositor (restarts if it traps): console <- kernel, display <- virtio-gpu, keyboard <- virtio-input, memory <- kernel, pointer <- virtio-input, timer <- kernel"
     "wasm: sketch ("
-    "[init] started sketch (restarts if it traps): console <- kernel, windows <- compositor"
+    "[init] started sketch (restarts if it traps): console <- kernel, memory <- kernel, windows <- compositor"
     "[init] spawned sketch"
     "wasm: counter ("
-    "[init] started counter (restarts if it traps): console <- kernel, windows <- compositor"
+    "[init] started counter (restarts if it traps): console <- kernel, memory <- kernel, windows <- compositor"
     "[init] spawned counter"
 )
 
