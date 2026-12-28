@@ -56,6 +56,7 @@ pub mod devices;
 mod init;
 mod instances;
 mod launch;
+mod memory;
 mod output;
 pub mod precompiled;
 pub mod shared;
@@ -94,6 +95,7 @@ mod capabilities {
             "../../wit/console.wit",
             "../../wit/clock.wit",
             "../../wit/hw.wit",
+            "../../wit/shared.wit",
             "../../wit/virtio.wit",
             "../../wit/launch.wit",
             "../../wit/power.wit",
@@ -121,6 +123,7 @@ mod capabilities {
             "squire:hw/irq.line": crate::devices::Line,
             "squire:virtio/dma.buffer": squire_virtio::Buffer,
             "squire:virtio/virtqueue.queue": crate::virtio::QueueHandle,
+            "squire:shared/memory.shared-buffer": squire_link::SharedBuffer,
             "squire:launch/launcher.component": crate::launch::Component,
             "squire:launch/launcher.instance": crate::launch::Instance,
         },
@@ -224,6 +227,10 @@ pub const LAUNCHER: &str = "squire:launch/launcher@0.1.0";
 
 /// The power interface, which the kernel provides.
 pub const POWER: &str = "squire:power/power@0.1.0";
+
+/// The interface of the buffers that components share, which the kernel
+/// provides.
+pub use squire_link::MEMORY;
 
 /// What a component can ask about its own links (`wit/link.wit`): the kernel
 /// gives it to each one that imports it.
@@ -391,6 +398,9 @@ struct Guest {
     name: String,
     limits: Limits,
     links: Links<Guest>,
+    /// What the shared buffers that it makes can still take, of
+    /// [`APP_MEMORY`] (and of the shared budget).
+    shared: Budget,
     /// Its devices, one for each device it imports, by [`devices::Slot`].
     /// Declared before `buffers`, so a virtio device is reset before any
     /// of its memory goes back (the buffers in the table are not in
@@ -427,6 +437,7 @@ impl Guest {
             name: name.into(),
             limits: Limits::new(budget),
             links: Links::new(scheduler.clone(), Default::default()),
+            shared: Budget::new(APP_MEMORY),
             devices: Vec::new(),
             buffers: table::Table::new(virtio::MAX_BUFFERS),
             dma_used: 0,
@@ -534,7 +545,7 @@ impl<T> capabilities::squire::clock::timer::HostWithStore<T> for HasSelf<Guest> 
 /// implementation of it in `linker`. An error if the kernel does not provide
 /// it, or only with a device.
 fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Result<()> {
-    use capabilities::squire::{clock, launch, power};
+    use capabilities::squire::{clock, launch, power, shared};
     let linker = &mut linker.instance(name)?;
     match interface {
         CONSOLE => console::squire::console::console::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
@@ -544,6 +555,7 @@ fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Re
         SET_CLOCK => clock::set_clock::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         LAUNCHER => launch::launcher::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         POWER => power::power::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        MEMORY => shared::memory::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         DEVICE | VIRTIO_DEVICE => bail!("the kernel provides {interface} only with a device"),
         _ if DEVICE_TYPES.contains(&interface) || VIRTIO_TYPES.contains(&interface) => {
             bail!("the kernel provides {interface} with a device")

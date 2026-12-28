@@ -789,6 +789,28 @@ pub fn package_file(source: impl Into<Source>, path: &str, resolve: Resolve) -> 
     package_file_in(&source, path, resolve, true).map_err(|e| source.locate(e))
 }
 
+/// The resources of the interfaces that `uses` name, for
+/// [`crate::export::wit`].
+fn used_resources(resolve: &Resolve, uses: &[Use]) -> Result<crate::export::Used, String> {
+    let mut used = HashMap::new();
+    for one in uses.iter().filter(|one| !one.every) {
+        let at = |e: String| format!("line {}: {e}", one.line);
+        let id = package(resolve, &one.package, one.version.as_deref()).map_err(at)?;
+        let name = &resolve.packages[id].name;
+        let version = name.version.as_ref().map(|v| format!("@{v}")).unwrap_or_default();
+        for (wanted, alias) in &one.interfaces {
+            let (wit, iface) = interface(resolve, id, &type_name(wanted)).map_err(at)?;
+            let path = format!("{}:{}/{wit}{version}", name.namespace, name.name);
+            let types = resolve.interfaces[iface].types.iter();
+            let resources = types.filter(|(_, t)| matches!(resolve.types[**t].kind, TypeDefKind::Resource));
+            let here = alias.clone().unwrap_or_else(|| type_name(wanted));
+            let named = |resource: &str| format!("{here}.{}", type_name(resource));
+            used.extend(resources.map(|(resource, _)| (named(resource), path.clone())));
+        }
+    }
+    Ok(used)
+}
+
 /// [`package_file`]; without `check`, the file's code is not checked to see
 /// which exports suspend (they are taken not to), so that
 /// [`diagnostics`] finds every error in it.
@@ -825,9 +847,10 @@ fn package_file_in(
             format!("{}:{}/{wit}{version}", name.namespace, name.name),
         );
     }
+    let used = used_resources(&resolve, uses)?;
     let make = |suspends: &dyn Fn(&str) -> bool| -> Result<PackageFile, String> {
         let mut resolve = resolve.clone();
-        let wit = crate::export::wit(package, &exports, &program, suspends, path)?;
+        let wit = crate::export::wit(package, &exports, &used, &program, suspends, path)?;
         if let Some(wit) = &wit {
             resolve
                 .push_str(format!("{path} (generated WIT)"), wit)

@@ -196,6 +196,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Say why a variable of a `fake` cannot use a top-level `let` of the file: it is set before them, since they can call the fake. The error only says that the `let` is not defined, or has no value yet.
 - Give `U8x16` more to do, each once some code needs it: writing 16 bytes into Bytes, arithmetic, picking bytes by a table, comparing with another `U8x16`, and wider parts such as four U32s. Checksums, ciphers and drawing need those. It only searches now.
 - Use `U8x16` where the prelude and the compiler's lexer search text one byte at a time (`byte_find`, comments, names), once the seed knows the type. Measure it on a Raspberry Pi too: the numbers so far are from x86.
+- Let a contract pass a record or an enum of another package's interface, as it can a resource. It has to define its own now.
+- Let a call lend a resource inside a list or a record.
+- End the loan of a shared buffer when its caller cancels the call. The callee can use it until its call ends now, even if the caller gave the buffer to another component since.
 
 ## System
 

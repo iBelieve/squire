@@ -31,6 +31,7 @@
 //! are any, though the calls that passed them returned long ago.
 
 use crate::for_each_handle;
+use crate::shared::{Loan, Shared, SharedBuffer, SharedBuffers};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -482,21 +483,23 @@ impl<D: 'static, T: Ending> FutureProducer<D> for ToReader<Value<T>> {
     }
 }
 
-/// A stream or future on its way from one store to another. The writer finds
-/// its reader gone if it is dropped.
+/// A stream, a future or a shared buffer (see `shared.rs`) on its way from one
+/// store to another. A stream's writer finds its reader gone if it is dropped.
 pub(crate) enum Passing {
+    Buffer(Shared),
     Bytes(Reading<Bytes>),
     Ending(Reading<Value<Result<(), String>>>),
     EmptyEnding(Reading<Value<Result<(), ()>>>),
 }
 
-/// Take the streams and futures in `values`, in order, out of their writer's
-/// `store`, on the `side` of the link that it is. What is left of them in
+/// Take the streams, futures and shared buffers in `values`, in order, out of
+/// the `store` that passes them, on the `side` of the link that it is. What is left of them in
 /// `values` means nothing, until [`give`] replaces it.
 pub(crate) fn take_out<T: 'static>(
     mut store: StoreContextMut<'_, T>,
     values: &mut [Val],
     streams: &Streams,
+    buffers: &SharedBuffers,
     side: Side,
 ) -> Result<Vec<Passing>> {
     let mut passing = Vec::new();
@@ -518,6 +521,12 @@ pub(crate) fn take_out<T: 'static>(
                     result = Err(e);
                 }
             },
+            Val::Resource(resource) if SharedBuffer::is(resource) => {
+                match buffers.take_out(&mut store, *resource) {
+                    Ok(buffer) => passing.push(Passing::Buffer(buffer)),
+                    Err(e) => result = Err(e),
+                }
+            }
             Val::Stream(stream) => {
                 let _ = stream.close(&mut store);
             }
@@ -583,23 +592,37 @@ fn connect<T: Default + Send + 'static>(
     Ok((Reading(relay), from))
 }
 
-/// Give what is `passing` to its reader's `store`, on the `side` of the link
-/// that it is, as the streams and futures in `values`.
+/// Give what is `passing` to the `store` it goes to, on the `side` of the link
+/// that it is, as the streams, futures and shared buffers in `values`. The
+/// buffers that are only lent are for as long as the caller keeps the loans.
 pub(crate) fn give<T: 'static>(
     mut store: StoreContextMut<'_, T>,
     values: &mut [Val],
     passing: Vec<Passing>,
     streams: &Streams,
+    buffers: &SharedBuffers,
     side: Side,
-) -> Result<()> {
+) -> Result<Vec<Loan>> {
     let mut passing = passing.into_iter();
     let mut given: Vec<Val> = Vec::new();
+    let mut loans = Vec::new();
     let result = for_each_handle(values, &mut |value, has_future| {
-        if let Val::Stream(_) | Val::Future(_) = value {
-            let passing = passing.next().expect("one for each");
-            *value = give_one(&mut store, passing, has_future, streams, side)?;
-            given.push(value.clone());
+        let is_passed = match value {
+            Val::Resource(resource) => SharedBuffer::is(resource),
+            _ => matches!(value, Val::Stream(_) | Val::Future(_)),
+        };
+        if !is_passed {
+            return Ok(());
         }
+        *value = match passing.next().expect("one for each") {
+            Passing::Buffer(buffer) => {
+                let (handle, loan) = buffers.give(&mut store, buffer)?;
+                loans.extend(loan);
+                Val::Resource(handle)
+            }
+            passing => give_one(&mut store, passing, has_future, streams, side)?,
+        };
+        given.push(value.clone());
         Ok(())
     });
     if result.is_err() {
@@ -607,11 +630,15 @@ pub(crate) fn give<T: 'static>(
             let _ = match value {
                 Val::Stream(stream) => stream.close(&mut store),
                 Val::Future(future) => future.close(&mut store),
+                // (Not a loan, which ends by itself.)
+                Val::Resource(resource) if resource.owned() => {
+                    buffers.take_out(&mut store, *resource).map(drop)
+                }
                 _ => Ok(()),
             };
         }
     }
-    result
+    result.map(|()| loans)
 }
 
 fn give_one<T: 'static>(
@@ -635,6 +662,7 @@ fn give_one<T: 'static>(
             Ok(Val::Stream(StreamAny::try_from_stream_reader(store, reader)?))
         }
         Passing::Ending(reading) => give_future(store, reading, end),
+        Passing::Buffer(_) => unreachable!("not a stream"),
         Passing::EmptyEnding(reading) => give_future(store, reading, end),
     }
 }
