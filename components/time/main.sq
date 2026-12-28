@@ -114,7 +114,7 @@ fn time_from(config: Config) -> Result<Option<Found>, Str> {
 }
 
 /// The time from one of the addresses of `server`.
-fn ask_server(server: Str, config: Config, settings: Settings) -> Result<Int, Str> {
+fn ask_server(server: Str, config: Config, settings: Sockets.Settings) -> Result<Int, Str> {
     let (host, port) = host_and_port(server, NTP_PORT)?
     let found = match ipv4(host) {
         Some(address) => [address],
@@ -131,7 +131,7 @@ fn ask_server(server: Str, config: Config, settings: Settings) -> Result<Int, St
 }
 
 /// The time in nanoseconds since 1970, from the server at `address`.
-fn ask(address: Ipv4Address, port: U16) -> Result<Int, Str> {
+fn ask(address: Sockets.Ipv4Address, port: U16) -> Result<Int, Str> {
     let socket = Sockets.udp_bind()?
     let number = Entropy.read(8)?.u64_be(0)
     await socket.send_to(address, port, request(number))?
@@ -146,7 +146,7 @@ fn ask(address: Ipv4Address, port: U16) -> Result<Int, Str> {
 }
 
 /// The addresses of `name`, 4 bytes each.
-fn look_up(name: Str, config: Config, settings: Settings) -> Result<List<Bytes>, Str> {
+fn look_up(name: Str, config: Config, settings: Sockets.Settings) -> Result<List<Bytes>, Str> {
     let (server, port) = dns_server(config, settings)?
     var why = ""
     for _ in 0..DNS_TRIES {
@@ -168,7 +168,7 @@ fn look_up(name: Str, config: Config, settings: Settings) -> Result<List<Bytes>,
 }
 
 /// The configured DNS server, or the network's first.
-fn dns_server(config: Config, settings: Settings) -> Result<(Ipv4Address, U16), Str> {
+fn dns_server(config: Config, settings: Sockets.Settings) -> Result<(Sockets.Ipv4Address, U16), Str> {
     let Some(text) = config.dns else {
         return Ok((settings.dns_servers.first().ok_or("the network has no DNS server")?, DNS_PORT))
     }
@@ -178,7 +178,7 @@ fn dns_server(config: Config, settings: Settings) -> Result<(Ipv4Address, U16), 
 
 /// The next datagram from `address` and `port`, or None once the time for an
 /// answer to what was sent at `start` is over.
-fn receive(socket: UdpSocket, address: Ipv4Address, port: U16, start: U64) -> Result<Option<Bytes>, Str> {
+fn receive(socket: Sockets.UdpSocket, address: Sockets.Ipv4Address, port: U16, start: U64) -> Result<Option<Bytes>, Str> {
     while Clock.now() - start < u64(ANSWER_SECONDS) * SECOND {
         if let Some(datagram) = await socket.receive_from()? and datagram.address == address && datagram.port == port {
             return Ok(Some(datagram.data))
@@ -187,9 +187,9 @@ fn receive(socket: UdpSocket, address: Ipv4Address, port: U16, start: U64) -> Re
     Ok(None)
 }
 
-fn address_of(numbers: Bytes) -> Ipv4Address
+fn address_of(numbers: Bytes) -> Sockets.Ipv4Address
     requires numbers.len() == 4
 
 {
-    Ipv4Address { a: numbers[0], b: numbers[1], c: numbers[2], d: numbers[3] }
+    Sockets.Ipv4Address { a: numbers[0], b: numbers[1], c: numbers[2], d: numbers[3] }
 }

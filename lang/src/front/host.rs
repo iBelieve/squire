@@ -167,6 +167,7 @@ const FILES: &[(&str, &str)] = &[
     ("prove_value.sq", include_str!("../../parser/prove_value.sq")),
     ("prove_walk.sq", include_str!("../../parser/prove_walk.sq")),
     ("purity.sq", include_str!("../../parser/purity.sq")),
+    ("qualified.sq", include_str!("../../parser/qualified.sq")),
     ("records.sq", include_str!("../../parser/records.sq")),
     ("refined.sq", include_str!("../../parser/refined.sq")),
     ("reflect.sq", include_str!("../../parser/reflect.sq")),

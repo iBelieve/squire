@@ -105,7 +105,7 @@ fake Clock {
 }
 
 // What `shell` shows for `typed` until it waits for a line.
-fn shown_for(shell: Shell, typed: Str) -> Result<Str, Str> {
+fn shown_for(shell: Shells.Shell, typed: Str) -> Result<Str, Str> {
     let out = StrBuilder()
     var shown = shell.typed(bytes(typed))?
     out.push(shown.text)

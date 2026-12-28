@@ -905,7 +905,7 @@ impl FnDef {
     pub fn checks(&self, ty: &str) -> bool {
         self.name
             .as_deref()
-            .and_then(|name| name.split_once('.'))
+            .and_then(|name| name.rsplit_once('.'))
             .is_some_and(|(of, name)| of == ty && matches!(name, crate::rules::KEEPER | crate::rules::MAKER))
     }
 }

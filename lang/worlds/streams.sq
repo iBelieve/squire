@@ -106,16 +106,16 @@ provide test:flow/Answers {
     }
 }
 
-fn reply_at(at: U32) -> Answer {
-    Answer { code: u32(200), body: body(at) }
+fn reply_at(at: U32) -> Answers.Answer {
+    Answers.Answer { code: u32(200), body: body(at) }
 }
 
-fn body(at: U32) -> Stream<Bytes, Broke> {
+fn body(at: U32) -> Stream<Bytes, Answers.Broke> {
     if at == u32(0) {
-        Err(Broke.Empty)?
+        Err(Answers.Broke.Empty)?
     }
     yield bytes("hello")
-    Err(Broke.At(at))?
+    Err(Answers.Broke.At(at))?
 }
 
 fn parts_of(n: Int) -> Stream<Bytes, Str> {

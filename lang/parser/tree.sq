@@ -2,6 +2,7 @@
 // its own (lang/src/ast.rs), made from this one: see wire.sq.
 use @/lexer/Pos
 use @/notes/{FunctionNote, Note}
+use @/qualified/Interfaces
 
 /// A name in the code that can mean something of another file's, or that
 /// defines something others can name. Names (names.sq) says what it means.
@@ -38,6 +39,8 @@ pub record File {
     prints: Bool,
     stmts: List<Stmt>,
     fakes: List<Fake>,
+    /// Those whose types it can name.
+    interfaces: Interfaces,
 }
 
 /// What a file's first lines say.
@@ -73,9 +76,9 @@ pub record ItemUse {
     at: Pos,
     /// Whether others can use them from here: `pub use`.
     public: Bool,
-    /// Whether it is in a `provide` or `interface` block, whose contract then
-    /// has the types.
-    in_contract: Bool,
+    /// The name of the `provide` or `interface` block that it is in, if it is in one, whose
+    /// contract then has the types.
+    block: Option<Str>,
     /// Whether it is a module of the same package (`@/url`), not a library.
     inside: Bool,
     path: List<Str>,

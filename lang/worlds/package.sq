@@ -79,7 +79,7 @@ provide Points {
         await Waiter.wait(n) + u32(1)
     }
 
-    fn form_of(i: U8) -> Form {
+    fn form_of(i: U8) -> Forms.Form {
         match i {
             0 => .Blank,
             1 => .Tile(u32(3)),
@@ -88,14 +88,14 @@ provide Points {
         }
     }
 
-    fn area(f: Form) -> U32 {
+    fn area(f: Forms.Form) -> U32 {
         Shapes.area(f)
     }
 }
 
 /// Shapes.
 provide Shapes {
-    fn area(f: Form) -> U32 {
+    fn area(f: Forms.Form) -> U32 {
         match f {
             .Tile(side) => side * side,
             .Framed { side, title: Some(_) } => side * side + u32(1),
@@ -113,7 +113,7 @@ interface Archive {
     fn Shelf.new(name: Str) -> Shelf
 
     /// Put `p` on it.
-    fn Shelf.put(self, p: Point, at: U32 = 0, why: Str = "{{new}}") -> Result<Nil, Str>
+    fn Shelf.put(self, p: Points.Point, at: U32 = 0, why: Str = "{{new}}") -> Result<Nil, Str>
 
     /// Move what is on `other` here, and give both back as one.
     fn Shelf.merge(self, other: Shelf, own last: Shelf) -> Shelf
@@ -123,7 +123,7 @@ interface Archive {
     fn Shelf.all() -> List<Shelf>
 
     /// Keep `p`; whether there was room.
-    fn keep(p: Point, why: Option<Str> = None) -> Bool
+    fn keep(p: Points.Point, why: Option<Str> = None) -> Bool
 
     fn find(name: Str, or_name: Str) -> Result<Shelf, Str>
         symmetric(name, or_name)

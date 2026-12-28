@@ -22,6 +22,7 @@
 package squire:virtio-rng@0.1.0
 use squire:virtio/Device for "virtio:rng"
 use squire:virtio/Dma
+use squire:virtio/Virtqueue
 
 // The size of its one queue (requestq): one buffer at a time is plenty.
 const QUEUE_SIZE = u16(4)
@@ -45,7 +46,7 @@ provide squire:random/Entropy {
 }
 
 // Start the device: no features, one queue.
-fn open() -> Result<Queue, Str> {
+fn open() -> Result<Virtqueue.Queue, Str> {
     // A device starts once per driver: anything that fails from here on
     // fails the driver's start, and the kernel resets the device as it
     // drops the driver, rather than leave it started with no queue.
@@ -58,12 +59,12 @@ fn open() -> Result<Queue, Str> {
 
 // `n` bytes from the device, in as many requests as it takes: each a
 // buffer the device fills, dropped (freed) once read.
-fn fill(q: Queue, n: Int) -> Result<Bytes, Str> {
+fn fill(q: Virtqueue.Queue, n: Int) -> Result<Bytes, Str> {
     var out = bytes(0)
     while out.len() < n {
         let want = u32(n - out.len())
         let buffer = Dma.allocate(want)?
-        let _ = q.submit([Part { buffer: buffer, len: want, device_writes: true }])
+        let _ = q.submit([Virtqueue.Part { buffer: buffer, len: want, device_writes: true }])
         let used = q.wait()
         for b in used.buffers {
             out = out + b.read(offset: u32(0), len: used.written)
@@ -74,12 +75,14 @@ fn fill(q: Queue, n: Int) -> Result<Bytes, Str> {
 
 // A device that fills at most 100 bytes of a buffer at a time, with ones.
 fake Device {
-    resource Queue { var chain: List<Part> }
-
-    fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Queue>, Str> {
+    fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Virtqueue.Queue>, Str> {
         assert_eq(queue_sizes, [QUEUE_SIZE])
-        Ok([Queue { chain: [] }])
+        Ok([Virtqueue.Queue { chain: [] }])
     }
+}
+
+fake Virtqueue {
+    resource Queue { var chain: List<Part> }
 
     fn Queue.size(self) -> U32 { u32(QUEUE_SIZE) }
 

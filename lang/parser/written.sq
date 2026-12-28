@@ -4,7 +4,7 @@ use @/checker/{Checker, NO_GENERICS}
 use @/effects/Provisional
 use @/known/Slot
 use @/parser/same_type
-use @/scope/BUILT_IN_TYPES
+use @/scope/{BUILT_IN_TYPES, method_parts}
 use @/tree/{Expr, Function, Generic, Name, Param, Type}
 use @/types/{Eff, NEVER, Ty, width_named}
 use @/tree/FieldValue
@@ -128,6 +128,9 @@ fn Checker.named_type(self, name: Str, args: List<Type>) -> Result<Ty, Str> {
         return Ok(.Iter { item: self.written_type(args[0])?, eff })
     }
     let Some(info) = self.known.types.get(name) else {
+        if let Some(hint) = self.as_a_type(name) {
+            return Err("unknown type {name}{hint}")
+        }
         return Err("unknown type {name} (the types: Nil, Bool, Int, U8, U16, U32, U64, S8, S16, S32, Float, Char, Str, Bytes, U8x16, Mask16, Range, List<T>, Secret<T>, Option<T>, Result<T, E>, (T, U), fn(T) -> U, and records and enums)")
     }
     takes_arguments(name, args: args.len(), wanted: info.generics.len())?
@@ -385,7 +388,7 @@ pub fn Function.is_static(self) -> Bool {
 /// A method's own name: `show` in `Point.show`.
 pub fn Function.method_name(self) -> Str {
     let name = self.title()
-    match name.byte_find(".") { Some(dot) => name.byte_slice(start: dot + 1, end: name.byte_len()), None => name }
+    match method_parts(name) { Some((_, last)) => last, None => name }
 }
 
 /// Whether it `requires` something of its arguments: whether some calls of it are

@@ -1,0 +1,158 @@
+// The types of interfaces, which code names after them: `Display.Dimensions`. It is one
+// name, the type's in the whole program too, so that two interfaces can each have a type
+// `Dimensions`. The lexer makes three tokens of it, and these functions one, before the
+// parser reads them. In an interface's own block, whose types have short names there, they
+// give each its whole one.
+use @/lexer/Token
+use @/tree/Header
+
+/// Whether `name` is one a type or a case can have.
+pub fn is_capital(name: Str) -> Bool { name != "" && char(name.byte_at(0)).is_ascii_uppercase() }
+
+/// The interface that the type `name` is named after, and its name there: `Display` and
+/// `Dimensions`.
+pub fn interface_type(name: Str) -> Option<(Str, Str)> {
+    let (of, short) = name.rsplit_once(".")?
+    if is_capital(short) { Some((of, short)) } else { None }
+}
+
+/// The type's name with no interface before it, as in its block: `Dimensions`.
+pub fn short_name(name: Str) -> Str {
+    match interface_type(name) { Some((_, short)) => short, None => name }
+}
+
+/// The interfaces whose types a file names.
+pub record Interfaces {
+    names: Set<Str>,
+    /// Whether it does not say which they are, as one with a `world` line: then all are
+    /// that are no enums.
+    unsaid: Bool,
+    /// The enums that it defines or takes from other files.
+    enums: Set<Str>,
+}
+
+pub let NO_INTERFACES = Interfaces { names: Set(), unsaid: false, enums: Set() }
+
+/// The interfaces of code that the compiler made.
+pub fn Interfaces.made(tokens: List<Token>) -> Interfaces { Interfaces { names: Set(), unsaid: true, enums: enums_in(tokens) } }
+
+/// Those of the file whose first lines are `header`, and whose code is `tokens`. If it has
+/// the tests of another, it knows what that does, `tested`.
+pub fn Interfaces.of(header: Header, tokens: List<Token>, tested: Option<Interfaces>) -> Interfaces {
+    var names: Set<Str> = Set()
+    for line in header.interfaces {
+        for one in line.names {
+            names.insert(one.alias.unwrap_or(one.name))
+        }
+    }
+    for (i, token) in tokens.iter().enumerate() {
+        if token.tok is .Provide | .Interface and let Some(name) = block_name(tokens, i + 1) {
+            names.insert(name)
+        }
+    }
+    var enums = enums_in(tokens)
+    for line in header.items {
+        for one in line.names {
+            enums.insert(one.alias.unwrap_or(one.name))
+        }
+    }
+    match tested {
+        Some(other) => Interfaces { names: names.union(other.names), unsaid: other.unsaid, enums: enums.union(other.enums) },
+        None => Interfaces { names, unsaid: header.world is Some(_), enums },
+    }
+}
+
+/// The name of the block whose path starts at the token `start`: the last before its brace.
+fn block_name(tokens: List<Token>, start: Int) -> Option<Str> {
+    var name: Option<Str> = None
+    for token in tokens[start..tokens.len()] {
+        match token.tok {
+            .Name(one) => { name = Some(one) }
+            .LBrace => return name,
+            .Newline | .Eof => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The enums that `tokens` define, and the prelude's.
+fn enums_in(tokens: List<Token>) -> Set<Str> {
+    var enums = Set.from(["Option", "Result"].iter())
+    for i in 1..tokens.len() {
+        // `enum Http.Method` is a type of an interface.
+        let is_dotted = i + 1 < tokens.len() && tokens[i + 1].tok == .Dot
+        if !is_dotted and let (.Enum, .Name(name)) = (tokens[i - 1].tok, tokens[i].tok) {
+            enums.insert(name)
+        }
+    }
+    enums
+}
+
+fn Interfaces.has(self, name: Str) -> Bool { is_capital(name) && (self.names.contains(name) || (self.unsaid && !self.enums.contains(name))) }
+
+/// The tokens with each `Display.Dimensions` as one name.
+pub fn Interfaces.joined(self, tokens: List<Token>) -> List<Token> {
+    if self.names.len() == 0 && !self.unsaid {
+        return tokens
+    }
+    var joined: List<Token> = []
+    var i = 0
+    while i < tokens.len() {
+        let token = tokens[i]
+        let goes_on = i + 2 < tokens.len() && (i == 0 || tokens[i - 1].tok != .Dot)
+        if goes_on and let (.Name(of), .Dot, .Name(short)) = (token.tok, tokens[i + 1].tok, tokens[i + 2].tok) and is_capital(short) && self.has(of) {
+            joined.push(Token { tok: .Name("{of}.{short}"), end: tokens[i + 2].end, ..token })
+            i += 3
+        } else {
+            joined.push(token)
+            i += 1
+        }
+    }
+    joined
+}
+
+/// Whether the code itself has the name `name` at `token`, and not a type's short one.
+pub fn Token.has_whole(self, name: Str) -> Bool { int(self.end) - int(self.start) >= name.byte_len() }
+
+/// An interface's block, or one that stands in for it, in which its types have short names.
+pub record Block {
+    /// What the code calls the interface.
+    name: Str,
+    /// Those short names.
+    types: Set<Str>,
+}
+
+/// The whole name of the type of the block's that `tokens[i]` is, if it is one.
+pub fn Block.whole_name(self, tokens: List<Token>, i: Int) -> Option<Str> {
+    let .Name(name) = tokens[i].tok else { return None }
+    if !self.types.contains(name) || (i > 0 && tokens[i - 1].tok == .Dot) {
+        return None
+    }
+    // One with the name of the interface: in `Shell.open()` it is that, but not in
+    // `fn Shell.close(self)`, as the interface's own functions are defined without it.
+    if name == self.name && tokens.get(i + 1).map(fn(next) { next.tok }) == Some(.Dot) && !(i > 0 && tokens[i - 1].tok == .Fn) {
+        return None
+    }
+    Some("{self.name}.{name}")
+}
+
+/// The types that the block whose first token is `tokens[from]` defines.
+pub fn defined_types(tokens: List<Token>, from: Int) -> List<Str> {
+    var depth = 0
+    var types: List<Str> = []
+    for i in from..tokens.len() - 1 {
+        match (tokens[i].tok, tokens[i + 1].tok) {
+            (.LBrace, _) => { depth += 1 }
+            (.RBrace, _) => {
+                depth -= 1
+                if depth < 0 {
+                    break
+                }
+            }
+            (.Record | .Enum | .Class | .Resource, .Name(name)) if depth == 0 => types.push(name),
+            _ => {}
+        }
+    }
+    types
+}

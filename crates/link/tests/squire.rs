@@ -152,9 +152,9 @@ interface Folders {
 interface Volumes {
     enum VolumeState { Ready, Locked { why: Str } }
 
-    fn open(path: Str) -> Result<Folder, Str>
+    fn open(path: Str) -> Result<Folders.Folder, Str>
     fn state(all: Bool = false) -> VolumeState
-    fn largest() -> Option<Entry>
+    fn largest() -> Option<Folders.Entry>
     async fn wait(turns: U32) -> U32
 }
 "#;
@@ -183,12 +183,12 @@ provide test:files/Folders {{
 }}
 
 provide test:files/Volumes {{
-    fn open(path: Str) -> Result<Folder, Str> {{
+    fn open(path: Str) -> Result<Folders.Folder, Str> {{
         if path == "none" {{ return Err("no none") }}
-        Ok(Folder {{ files: [path] }})
+        Ok(Folders.Folder {{ files: [path] }})
     }}
     fn state(all: Bool) -> VolumeState {{ if all {{ .Locked {{ why: "{name}" }} }} else {{ .Ready }} }}
-    fn largest() -> Option<Entry> {{ Some(Entry {{ name: "big", size: u32({size}) }}) }}
+    fn largest() -> Option<Folders.Entry> {{ Some(Folders.Entry {{ name: "big", size: u32({size}) }}) }}
     fn wait(turns: U32) -> U32 {{
         for _ in 0..int(turns) {{ await yield_now() }}
         turns

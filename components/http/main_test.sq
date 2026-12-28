@@ -133,7 +133,7 @@ test "get asks for the page and gives the response" {
 test "each method's function sends that method, the body and the headers" {
     let url = "https://example.com/x"
     let two = [("X-Two", "2")]
-    let sends = fn(line: Str, body: Str, response: Result<Response, Str>) {
+    let sends = fn(line: Str, body: Str, response: Result<Http.Response, Str>) {
         match response {
             Ok(got) => assert_eq(got.status, u16(204)),
             Err(why) => assert(false, why),
@@ -174,10 +174,10 @@ test "a host that is not granted is an error" {
 }
 
 /// A POST of `size` bytes, no piece of which is like another.
-fn posted(size: Int) -> Request {
+fn posted(size: Int) -> Http.Request {
     var body = bytes(size)
     for i in 0..size { body[i] = u8(i % 127) }
-    Request {
+    Http.Request {
         method: .Post,
         url: "https://example.com/",
         headers: [("X-Two", "2")],
@@ -229,8 +229,8 @@ test "a server that sends anything but the body is cut off too" {
 }
 
 /// A GET, for `Http.stream`.
-fn page() -> Request {
-    Request { method: .Get, url: "https://example.com/", headers: [], body: bytes(0) }
+fn page() -> Http.Request {
+    Http.Request { method: .Get, url: "https://example.com/", headers: [], body: bytes(0) }
 }
 
 test "a stream gives the body as it comes, and then its connection back" {
