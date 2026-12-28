@@ -97,7 +97,16 @@ pub fn guard_fails(i: Int) -> Int { 2 * i + PAST }
 pub let FITS = -2
 pub let FITS_NOT = -1
 
+/// Places in the order that a step takes them.
+pub class Places { all: List<Int> }
+
+/// What code ends, in the order that it got it.
+pub class Ending { held: List<Held> }
+
 /// The arguments of a call are `count` places from `first`.
+///
+/// The interpreter reads one for all that it does, so no step has a list right in it, only in an
+/// object: reading a list marks it, as more than one name has it then.
 pub enum Step {
     /// `a sign b`, of two Ints, and the same where `b` is a number in the code.
     Ints { sign: Sign, a: Int, b: Int, to: Int },
@@ -159,10 +168,10 @@ pub enum Maker {
     Not(Int),
     Negative(Int),
     /// A function, which captures what is in these places.
-    Function { code: Code, captures: List<Int>, to: Int },
+    Function { code: Code, captures: Places, to: Int },
     /// Leave nothing in the field that `path` leads to of the record in a place, if what was
     /// `taken` from there is a resource.
-    Without { of: Int, path: List<Int>, taken: Int },
+    Without { of: Int, path: Places, taken: Int },
     CaseIndex(Int),
 }
 
@@ -216,7 +225,7 @@ pub enum Owner {
     /// Iter, which uses it from now on.
     Done { uses: Int, to: Int },
     /// End what is in these places, the last first.
-    Drop(List<Int>),
+    Drop(Places),
     /// Start a loop over the value.
     Walk { of: Int, backwards: Bool, to: Int },
     /// Start one over the Iter in the place.
@@ -235,7 +244,7 @@ pub enum Passing {
 /// The other ways that code goes.
 pub enum Flow {
     /// End what code holds, the last first.
-    End(List<Held>),
+    End(Ending),
     /// Give an item to the loop, or the task, that asked for it.
     Yield(Int),
     /// Go to `misfit` unless the value is equal to this one, or in this range.

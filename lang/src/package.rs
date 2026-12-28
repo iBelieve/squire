@@ -614,11 +614,15 @@ impl Source {
     /// What the files are besides their code.
     fn read_as(&self, mut outline: Outline, faked: AllFaked) -> Read {
         let mut text = String::new();
+        // Of the line that the text ends in.
+        let mut line = 1;
         for file in &self.sources().files {
-            while text.matches('\n').count() + 1 < file.line as usize {
+            while line < file.line {
                 text.push('\n');
+                line += 1;
             }
             text.push_str(file.text);
+            line += file.text.matches('\n').count() as u32;
         }
         let exports = std::mem::take(&mut outline.exports);
         let header = self.header_of(outline);
