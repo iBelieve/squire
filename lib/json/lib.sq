@@ -9,7 +9,9 @@
 // - A record is an object with fields of the same names. Fields that the
 //   record does not have are passed by when reading. One that is missing is
 //   an error, unless the record has a default for it, or it is an Option,
-//   which is then None. A field that is None is left out when writing.
+//   which is then None. A field that is None is left out when writing, or is
+//   null if the record has another default for it.
+// - null is None for any Option, that of a `Json` too.
 // - A Map with Str keys is an object too, and a List a list.
 // - An enum whose cases hold nothing is a string: `.ToolUse` is "tool_use".
 // - Any other enum is an object whose field `type` says the case. What the

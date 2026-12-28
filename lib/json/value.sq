@@ -75,7 +75,8 @@ const EXACT = 9007199254740992.0
 
 /// The whole number this is. JSON does not tell `1` from `1.0`, so one with a
 /// point or an exponent will do, unless it is so big that the Float may not
-/// be what was written.
+/// be what was written. It goes by the Float, so 0.99999999999999999999, for
+/// which the nearest one is 1.0, is 1. `from_json` goes by the digits.
 pub fn Json.as_int(self) -> Result<Int, Str> {
     match self {
         .Int(n) => Ok(n),

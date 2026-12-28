@@ -1381,6 +1381,12 @@ mod tests {
                     let port: Option<Port> = made(80)\nlet t: Option<T> = made(1)\nprint(port, t)\n";
         let found = errors(&[("p/main.sq", &format!("{main}{RUN}")), ("p/a.sq", a)]);
         assert_eq!(found, Vec::<String>::new());
+
+        // A plain type parameter has no functions, and does not stand for the root's type.
+        let a = "pub fn made<T>(x: T) -> Bool {\n    let _ = x\n    T.from(0) is None\n}\n";
+        let main = "use @/a/made\ntype T = U16 where self != 0\nlet t: T = 1\nprint(made(\"s\"), t)\n";
+        let found = errors(&[("p/main.sq", &format!("{main}{RUN}")), ("p/a.sq", a)]);
+        assert!(found[0].contains("T is in p/main.sq, the root"), "{found:?}");
     }
 
     /// A type's rules go with it to the files that use it.

@@ -12,6 +12,8 @@ enum Part { Text { text: Str }, Image(Image), LineBreak }
 
 record Message { role: Role, content: List<Part>, port: Port = 80, extra: Option<Map<Str, Json>> }
 
+record Limits { soft: Option<Int> = Some(5), hard: Option<Int> = None }
+
 record Tree { name: Str, children: List<Tree> = [] }
 
 record Numbers { a: Int, b: U8, c: S16, d: U64, e: Float, f: Finite }
@@ -107,6 +109,23 @@ test "numbers that do not fit are errors" {
     }
     let read: Result<Float, Str> = from_json("1e999")
     assert_eq(read, Err("the value: this number is too big for a Float"))
+}
+
+test "a whole number goes by its digits" {
+    let ints: List<Int> = from_json("[9007199254740993.0, -9223372036854775808.0, 9.223372036854775807e18, 120000000000000000000000E-22, -0.0, 0e99999999999999999999, 1e+2]")?
+    assert_eq(ints, [9007199254740993, -9223372036854775807 - 1, 9223372036854775807, 12, 0, 0, 100])
+    for text in ["4503599627370497.5", "0.99999999999999999999", "1e-400", "9223372036854775808.0", "-9223372036854775809.0", "1e20", "1e9223372036854775807", "1e-9223372036854775808", "1e99999999999999999999"] {
+        let read: Result<Int, Str> = from_json(text)
+        assert(read is Err(_), text)
+    }
+    let sizes: List<U64> = from_json("[1.00000000000000000, 1.000000000000000000, 18446744073709551615.0, -0]")?
+    assert_eq(sizes, [1, 1, 0xffff_ffff_ffff_ffff, 0])
+}
+
+test "a None that is not the default is written" {
+    let limits = Limits { soft: None, hard: None }
+    assert_eq(to_json(limits), r#"{"soft":null}"#)
+    assert_eq(from_json(to_json(limits)), Ok(limits))
 }
 
 test "names of cases" {

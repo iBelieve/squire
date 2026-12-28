@@ -127,8 +127,16 @@ fn Scan.skip(self) {
 
 /// An error at byte `at`.
 pub fn Scan.error(self, at: Int, message: Str) -> Str {
-    let before = self.text.byte_slice(start: 0, end: at).split("\n")
-    "line {before.len()}, column {before[before.len() - 1].char_len() + 1}: {message}"
+    // Only counted: a list of the lines could take all of a program's memory.
+    var line = 1
+    var start = 0
+    for i in 0..at {
+        if self.text.byte_at(i) == '\n' {
+            line += 1
+            start = i + 1
+        }
+    }
+    "line {line}, column {self.text.byte_slice(start, end: at).char_len() + 1}: {message}"
 }
 
 fn Scan.expected(self, wanted: Str) -> Str {

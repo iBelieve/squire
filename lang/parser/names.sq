@@ -520,7 +520,7 @@ class Names {
     /// The local names around the code, innermost last.
     var scopes: List<Set<Str>>,
     /// The type parameters around it.
-    var generics: List<Str>,
+    var generics: List<Generic>,
     /// The names of `use` lines it has used.
     var used: Set<Str>,
     /// Where the code is.
@@ -571,14 +571,15 @@ fn Names.meaning(self, name: Str) -> Str {
 fn Names.global(self, name: Name) { name.means = self.meaning(name.text) }
 
 /// Set what the name of a value means: a local, a function or variable, or a
-/// type (`Type(args)`, `Type.f(args)`), which a comptime type parameter is too (`T.name`).
+/// type (`Type(args)`, `Type.f(args)`). A comptime type parameter (`T.name`) is no
+/// one's but its function's.
 fn Names.value(self, name: Name) {
     for scope in self.scopes {
         if scope.contains(name.text) {
             return
         }
     }
-    if !self.generics.contains(name.text) {
+    if !self.generics.iter().any(fn(generic) { generic.comptime && generic.name == name.text }) {
         self.global(name)
     }
 }
@@ -614,7 +615,7 @@ fn Names.leave(self) { let _ = self.scopes.pop() }
 fn Names.enter_generics(self, generics: List<Generic>) -> Int {
     let outer = self.generics.len()
     for generic in generics {
-        self.generics.push(generic.name)
+        self.generics.push(generic)
     }
     for generic in generics {
         for bound in generic.traits {
@@ -633,7 +634,7 @@ fn Names.leave_generics(self, outer: Int) {
 fn Names.ty(self, ty: Type) {
     match ty {
         .Named { name, args } => {
-            if !self.generics.contains(name.text) {
+            if !self.generics.iter().any(fn(generic) { generic.name == name.text }) {
                 self.global(name)
             }
             self.types(args)
