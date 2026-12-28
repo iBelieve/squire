@@ -22,7 +22,7 @@ provide Syntax {
     use @/crossing_streams/StreamNames
     use @/dupes/{Repeat, Site}
     use @/expand/Expanded
-    use @/fakes/{Import, ImportParam}
+    use @/fakes/{Import, Log}
     use @/fix/{Edit, Fix}
     use @/lexer/{Pos, SyntaxError}
     use @/module/{Code, Func, Global, HostFunc, Names, Print, Section, Segment}

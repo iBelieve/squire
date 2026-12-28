@@ -113,25 +113,25 @@ fn entropy(len: Int) -> Bytes
 fake Clock {
     var time = u64(1_000)
 
-    fn now() -> U64 { time }
+    fn now() { time }
 }
 
 fake Timer {
-    fn wait_for(ns: U64) {
+    fn wait_for(ns) {
         await yield_now()
         time += ns
     }
 }
 
 fake WallClock {
-    fn now() -> U64 { 1_800_000_000 }
+    fn now() { 1_800_000_000 }
 }
 
 // A driver whose bytes count up.
 fake Entropy {
     var last = 0
 
-    fn read(len: U32) -> Result<Bytes, Str> {
+    fn read(len) {
         if len == 0 || len > 4096 { return Err("not {len} bytes") }
         var random = bytes(int(len))
         for i in 0..random.len() {

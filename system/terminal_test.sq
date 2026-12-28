@@ -19,7 +19,7 @@ fake Port {
     // What the terminal shows.
     fn shown() -> Str { screen.to_str() }
 
-    fn read() -> Result<Bytes, Str> {
+    fn read() {
         await yield_now()
         if coming.len() == 0 {
             return Err("no port")
@@ -29,8 +29,8 @@ fake Port {
         Ok(bytes(next.keys?))
     }
 
-    fn write(data: Bytes) -> Result<Nil, Str> {
-        match data.utf8() {
+    fn write(bytes) {
+        match bytes.utf8() {
             Some(text) => {
                 screen.push(text)
                 Ok(nil)
@@ -69,16 +69,16 @@ fake Shells {
         Ok(Shown { text, doing, has_failed: false, unread: bytes(unread), number })
     }
 
-    fn open(is_terminal: Bool) -> Result<Shell, Str> {
+    fn open(is_terminal) {
         await yield_now()
         assert(is_terminal, "the port is a terminal")
         opened += 1
         Ok(Shell { number: opened, program: Program { is_running: false, has_trapped: false, is_late: false, is_overtaken: false }, is_greeted: false, is_started: false, ahead: "", answers: 0 })
     }
 
-    fn Shell.typed(self, typed: Bytes) -> Result<Shown, Str> {
+    fn Shell.typed(self, bytes) {
         await yield_now()
-        let text = typed.utf8().unwrap_or("").replace(from: "\u{3}", to: "^C")
+        let text = bytes.utf8().unwrap_or("").replace(from: "\u{3}", to: "^C")
         if text == "trap" {
             self.program.has_trapped = true
             self.program.is_overtaken = true
@@ -102,7 +102,7 @@ fake Shells {
         self.answer(shown, doing, unread)
     }
 
-    fn Shell.more(self) -> Result<Shown, Str> {
+    fn Shell.more(self) {
         await yield_now()
         if !replace(self.is_started, true) {
             return self.answer("started ", .Running)

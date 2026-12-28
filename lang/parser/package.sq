@@ -3,6 +3,7 @@
 // one thing it means (names.sq), and all of their statements become one list,
 // which the rest of the compiler takes as it takes a single file's.
 use @/lexer/{Pos, SyntaxError}
+use @/fakes/LOG
 use @/names/{Modules, Passed, Private}
 use @/parser/{parse, parse_made}
 use @/tree/{Doc, File, Function, Header, InterfaceUse, Named, Stmt, StmtKind, Type, TypeDef, Used}
@@ -361,6 +362,8 @@ pub record Faked {
     types: List<FakedType>,
     /// Whether it has a function `available() -> Bool`.
     says_available: Bool,
+    /// Whether some code reads the log of its calls, `Egress.calls`.
+    is_read: Bool,
 }
 
 /// A type of an interface's, as its fake defines it.
@@ -531,11 +534,14 @@ fn Parsed.fakes(self, kind: Kind, world: Set<Str>) -> Result<List<Faked>, Proble
                     _ => {}
                 }
             }
-            found.push(Faked { name: fake.name, at: fake.at, end: fake.end, fns, types, says_available })
+            found.push(Faked { name: fake.name, at: fake.at, end: fake.end, fns, types, says_available, is_read: self.reads("{fake.name}.{LOG}") })
         }
     }
     Ok(found)
 }
+
+/// Whether the files name the log `name`.
+fn Parsed.reads(self, name: Str) -> Bool { self.files.iter().any(fn(file) { file.mentions.iter().any(fn(m) { m.is_log && "{m.of}.{m.name}" == name }) }) }
 
 fn is_bool(ty: Option<Type>) -> Bool { match ty { Some(.Named { name, .. }) => name.text == "Bool", _ => false } }
 

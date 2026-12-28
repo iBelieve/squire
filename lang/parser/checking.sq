@@ -9,7 +9,7 @@ use @/consts/Worked
 use @/prove/{Asked, Findings}
 use @/data_files/with_readers
 use @/expand/Expanded
-use @/fakes/Import
+use @/fakes/{Import, Log}
 use @/lexer/Pos
 use @/making/Caller
 use @/own_code/OwnCode
@@ -44,6 +44,8 @@ pub record World {
     /// whether that has to be there to call it, or to be missing.
     optional: List<(Str, Str, Bool)>,
     imports: List<Import>,
+    /// The logs of the fakes, of those whose tests read them.
+    logs: List<Log>,
 }
 
 /// Why a component's code outside functions cannot suspend.
@@ -127,9 +129,10 @@ pub fn Session.files(self, world: Option<World>, wants_all: Bool) -> Result<Writ
         checker.has_timer = true
     }
     let Some(of) = world else { return self.check(read.stmts, Some(sources), wants_all, passed_on: read.passed_on.iter().map(fn(one) { one.global }).to_list()) }
-    let program = read.fit_fakes(of.imports).map_err(refused)?
+    let program = read.fit_fakes(of.imports, of.logs, of.line).map_err(refused)?
     let made = made_code(of.preamble, of.line).map_err(fn(e) { refused([Problem { at: e.at, message: e.message, is_syntax: true }]) })?
-    var stmts = made.iter().map(fn(stmt) { Placed { file: sources.files.len() + 1, stmt, in_library: false, in_fake: false } }).to_list()
+    let logs = of.logs.iter().map(fn(log) { log.starts(Pos { line: of.line, col: 1 }) }).to_list()
+    var stmts = (logs + made).iter().map(fn(stmt) { Placed { file: sources.files.len() + 1, stmt, in_library: false, in_fake: false } }).to_list()
     for one in program.stmts {
         stmts.push(one)
     }

@@ -184,24 +184,22 @@ pub struct World {
     /// whether that has to be there to call it, or to be missing.
     pub optional: Vec<(String, String, bool)>,
     pub imports: Vec<Import>,
+    /// The interfaces whose fakes have a log of their calls that some test reads, and
+    /// the enum of those: `Clock` and `Clock.Call`.
+    pub logs: Vec<(String, String)>,
 }
 
 /// A function that a world imports, as calls of it go.
 pub struct Import {
     pub name: String,
-    pub params: Vec<ImportParam>,
+    /// It as code, without a body: `fn Clock.now() -> U64`.
+    pub signature: String,
+    /// The parameters that a call has to name.
+    pub named: Vec<String>,
     /// Whether it can wait.
     pub is_async: bool,
-}
-
-pub struct ImportParam {
-    pub name: String,
-    /// Whether a call has to name it.
-    pub is_named: bool,
-    /// What it is if a call leaves it out, if one can: a constant, as code.
-    pub default: Option<String>,
-    /// Whether a call can swap it with those beside it.
-    pub is_symmetric: bool,
+    /// The parameters that go in the log of its interface's fake, if its calls do.
+    pub recorded: Option<Vec<String>>,
 }
 
 /// What is known of a function.
@@ -607,12 +605,6 @@ macro_rules! from_wire {
         }
 
         fn world_to_wire(world: &super::World) -> $wire::World {
-            let param = |p: &super::ImportParam| $wire::ImportParam {
-                name: p.name.clone(),
-                is_named: p.is_named,
-                default: p.default.clone(),
-                is_symmetric: p.is_symmetric,
-            };
             $wire::World {
                 preamble: world.preamble.clone(),
                 line: world.line,
@@ -621,8 +613,16 @@ macro_rules! from_wire {
                 imports: (world.imports.iter())
                     .map(|f| $wire::Import {
                         name: f.name.clone(),
-                        params: f.params.iter().map(param).collect(),
+                        signature: f.signature.clone(),
+                        named: f.named.clone(),
                         is_async: f.is_async,
+                        recorded: f.recorded.clone(),
+                    })
+                    .collect(),
+                logs: (world.logs.iter())
+                    .map(|(of, calls)| $wire::Log {
+                        of: of.clone(),
+                        calls: calls.clone(),
                     })
                     .collect(),
             }

@@ -404,7 +404,7 @@ fake Sockets {
     resource TcpConnection { address: Int, server: Server, var hello: Bytes }
     resource UdpSocket { var answers: List<Datagram> }
 
-    fn current_settings() -> Result<Option<Settings>, Str> {
+    fn current_settings() {
         await yield_now()
         if !has_address {
             time += SECOND
@@ -414,9 +414,9 @@ fake Sockets {
         Ok(Some(Settings { address: address_of(bytes([10, 0, 0, 9])), prefix_len: 24, gateway: None, dns_servers: [dns] }))
     }
 
-    fn udp_bind() -> Result<UdpSocket, Str> { Ok(UdpSocket { answers: [] }) }
+    fn udp_bind() { Ok(UdpSocket { answers: [] }) }
 
-    fn UdpSocket.send_to(self, address: Ipv4Address, port: U16, data: Bytes) -> Result<Nil, Str> {
+    fn UdpSocket.send_to(self, address, port, data) {
         await yield_now()
         time += send_time
         called.push("{address.d}:{port}")
@@ -436,14 +436,14 @@ fake Sockets {
         Ok(nil)
     }
 
-    fn UdpSocket.receive_from(self) -> Result<Option<Datagram>, Str> {
+    fn UdpSocket.receive_from(self) {
         await yield_now()
         if self.answers.len() > 0 { return Ok(Some(self.answers.pop())) }
         time += SECOND
         Ok(None)
     }
 
-    fn tcp_connect(address: Ipv4Address, port: U16) -> Result<TcpConnection, Str> {
+    fn tcp_connect(address, port) {
         crypto = toy_crypto()
         called.push("{address.d}:{port}")
         open += 1
@@ -451,13 +451,13 @@ fake Sockets {
         Ok(TcpConnection { address: int(address.d), server: Server(name), hello: bytes(0) })
     }
 
-    fn TcpConnection.established(self) -> Result<Bool, Str> {
+    fn TcpConnection.established(self) {
         await yield_now()
         time += SECOND
         Ok(!silent.contains(self.address))
     }
 
-    fn TcpConnection.send(self, bytes: Bytes) -> Result<U32, Str> {
+    fn TcpConnection.send(self, bytes) {
         if takes == 0 { return Err("the connection is reset") }
         let count = min(bytes.len(), min(room, takes))
         takes -= count
@@ -510,19 +510,19 @@ fake Sockets {
         }
     }
 
-    fn TcpConnection.has_room(self) -> Result<Bool, Str> {
+    fn TcpConnection.has_room(self) {
         await yield_now()
         time += SECOND
         Ok(room > 0)
     }
 
-    fn TcpConnection.receive(self, max: U32) -> Result<Option<Bytes>, Str> {
+    fn TcpConnection.receive(self, max) {
         await yield_now()
         if answers.len() == 0 { time += SECOND }
         self.take(max)
     }
 
-    fn TcpConnection.take(self, _max: U32) -> Result<Option<Bytes>, Str> {
+    fn TcpConnection.take(self) {
         if answers.len() == 0 { return Ok(Some(bytes(0))) }
         let next = answers.pop_first()
         Ok(if next == "gone" { None } else { Some(self.said(next)) })
@@ -557,19 +557,19 @@ fake Sockets {
 }
 
 fake Entropy {
-    fn read(len: U32) -> Result<Bytes, Str> { Ok(bytes(int(len))) }
+    fn read(len) { Ok(bytes(int(len))) }
 }
 
 fake Clock {
     var time = 5
 
-    fn now() -> U64 { u64(time) }
+    fn now() { u64(time) }
 }
 
 fake WallClock {
     var seconds = u64(1_800_000_000)
 
-    fn now() -> U64 { seconds }
+    fn now() { seconds }
 }
 
 test "without a configuration nothing is reached" {

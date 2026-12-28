@@ -2,6 +2,7 @@
 use @/builtins/builtin
 use @/checker/Checker
 use @/define/KEPT
+use @/fakes/NUMBER
 use @/known/TypeInfo
 use @/lookup/{Part, case_of, hints_of}
 use @/notes/{Filled, Note}
@@ -18,7 +19,7 @@ pub fn left_out<T>(def: List<(Str, T)>, given: List<Str>) -> Option<Str> {
 
 /// That `name`, whose fields are `def`, has no field `field`.
 pub fn no_field<T>(name: Str, field: Str, def: List<(Str, T)>) -> Str {
-    "{name} has no field {field} (its fields: {def.iter().map(fn(f) { f.0 }).to_list().join(", ")})"
+    "{name} has no field {field} (its fields: {def.iter().map(fn(f) { f.0 }).filter(fn(one) { one != NUMBER }).to_list().join(", ")})"
 }
 
 /// Why `Name { ..base }` cannot be made: it would copy a resource.
@@ -34,7 +35,7 @@ fn Checker.record_made(self, name: Str) -> Result<(TypeInfo, List<(Str, Ty)>), S
     let .Record(def) = info.body else {
         return Err("{name} is an enum, not a record: make one with one of its cases, like {case_of(name, info.body)}")
     }
-    if def.iter().any(fn(f) { f.0.starts_with("__") }) {
+    if def.iter().any(fn(f) { f.0.starts_with("__") && f.0 != NUMBER }) {
         return Err("{name} is a resource the world imports: make one with {name}(...), if it has a constructor")
     }
     if !self.may_look_into(name) {
@@ -160,7 +161,7 @@ pub fn Checker.field(self, expr: Expr, base: Expr, field: Str) -> Result<Ty, Str
 
 /// The type of `.field` of a `ty`.
 pub fn Checker.field_of(self, ty: Ty, field: Str) -> Result<Ty, Str> {
-    if field.starts_with("__") {
+    if field.starts_with("__") && !self.is_made(self.at) {
         return Err("{field} is the world's: only the code made for a world's imports can use a field starting with __")
     }
     let known = self.unknowns.concrete(ty)

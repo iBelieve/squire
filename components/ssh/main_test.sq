@@ -31,7 +31,7 @@ fake Listen {
     resource Listener { number: Int }
     resource Accepted { var parts: List<Bytes>, var left: Int }
 
-    fn tcp_listen(port: U16) -> Result<Listener, Str> {
+    fn tcp_listen(port) {
         if failures > 0 {
             failures -= 1
             return Err("the port is taken")
@@ -39,15 +39,15 @@ fake Listen {
         Ok(Listener { number: int(port) })
     }
 
-    fn Listener.accept(self) -> Result<Option<Accepted>, Str> {
+    fn Listener.accept(self) {
         await yield_now()
         if arriving.len() == 0 { return if stays { Ok(None) } else { Err("port {self.number} is gone") } }
         Ok(Some(Accepted { parts: arriving.pop(), left: room }))
     }
 
-    fn Accepted.peer(self) -> Result<Str, Str> { Ok("client {self.parts.len()}") }
+    fn Accepted.peer(self) { Ok("client {self.parts.len()}") }
 
-    fn Accepted.send(self, bytes: Bytes) -> Result<U32, Str> {
+    fn Accepted.send(self, bytes) {
         if takes == 0 { return Err("the connection is reset") }
         let count = min(bytes.len(), min(self.left, takes))
         self.left -= count
@@ -56,14 +56,14 @@ fake Listen {
         Ok(u32(count))
     }
 
-    fn Accepted.has_room(self) -> Result<Bool, Str> {
+    fn Accepted.has_room(self) {
         await yield_now()
         if room == 0 { time += u64(SECOND) }
         self.left = room
         Ok(room > 0)
     }
 
-    fn Accepted.receive(self, _max: U32) -> Result<Option<Bytes>, Str> {
+    fn Accepted.receive(self) {
         await yield_now()
         if self.parts.len() > 0 { return Ok(Some(self.parts.pop_first())) }
         if !stays { return Ok(None) }
@@ -72,29 +72,21 @@ fake Listen {
         Ok(Some(bytes(0)))
     }
 
-    fn Accepted.close(self) -> Result<Nil, Str> { Ok(nil) }
 }
 
 fake Clock {
     var time = u64(0)
 
-    fn now() -> U64 { time }
+    fn now() { time }
 }
 
-fake Timer {
-    var waits = 0
-
-    fn wait_for(_ns: U64) {
-        waits += 1
-        await yield_now()
-    }
-}
+fake Timer {}
 
 /// A source that traps every other time.
 fake Entropy {
     var works = true
 
-    fn read(len: U32) -> Result<Bytes, Str> {
+    fn read(len) {
         works = !works
         if works { Ok(bytes(int(len))) } else { Err("it trapped") }
     }
@@ -112,7 +104,7 @@ test "a server goes on after arriving that do not speak SSH, and without its por
     failures = 2
     arriving = [[bytes("GET / HTTP/1.1\r\n")], [], [bytes("SSH-"), bytes("2.0-Nmap\r\n")]]
     let server = start run(["ssh", "host-key {"01".repeat(32)}\n{LINE}\n{LINE}"])
-    while waits < 4 { await yield_now() }
+    while Timer.calls.len() < 4 { await yield_now() }
     await server.stop()
     // All three heard who this is, and the last one the server's offer.
     let version = bytes("SSH-2.0-Squire\r\n")

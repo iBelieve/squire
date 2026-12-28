@@ -344,6 +344,8 @@ pub struct Faked {
     pub types: Vec<FakedType>,
     /// Whether it has a function `available() -> Bool`.
     pub says_available: bool,
+    /// Whether some code reads the log of its calls, `Egress.calls`.
+    pub is_read: bool,
 }
 
 /// Why a [`Source`] is not a program: an error in its syntax, or every one in

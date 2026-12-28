@@ -2,6 +2,7 @@
 // is as it is written, and that of anything a file defines is one of its own
 // in the whole program (`url/Url`, `squire:http/get`; the root's keep
 // theirs). lang/src/package.rs says which names a file has.
+use @/fakes/LOG
 use @/lexer/Pos
 use @/package/{is_test_module, Faked, Placed, Problem, Sources}
 use @/qualified/{interface_type, is_capital, short_name}
@@ -548,6 +549,11 @@ fn Names.meaning(self, name: Str) -> Str {
             self.wrong("{of} has no type {short}")
             return name
         }
+        let _ = self.meaning(of)
+        return name
+    }
+    // The log of a fake too.
+    if let Some((of, short)) = name.rsplit_once(".") and short == LOG {
         let _ = self.meaning(of)
         return name
     }

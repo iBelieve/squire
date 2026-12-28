@@ -60,28 +60,28 @@ fake Drive {
 
     fn Drive.provider_name(self) -> Str { self.name }
 
-    fn Drive.create(self, name: Str) -> Result<Folder, Str> {
+    fn Drive.create(self, name) {
         made.push("{self.name}/{name}")
         Ok(Folder { name, drive: self.name, files: [] })
     }
 
-    fn Drive.names(self) -> Result<List<Str>, Str> {
+    fn Drive.names(self) {
         let start = "{self.name}/"
         Ok(made.iter().filter(fn(path) { path.starts_with(start) }).to_list())
     }
 
-    fn Drive.has(self, folder: Folder) -> Result<Bool, Str> {
+    fn Drive.has(self, folder) {
         if folder.drive == self.name { Ok(true) } else { Err("not mine") }
     }
 
-    fn Drive.smash(self) -> Result<Nil, Str> {
+    fn Drive.smash(self) {
         smashed.push(self.name)
         Err("smashed")
     }
 
-    fn Folder.files(self) -> Result<Str, Str> { Ok(self.files.join(" ")) }
+    fn Folder.files(self) { Ok(self.files.join(" ")) }
 
-    fn Folder.save(self, name: Str) -> Result<Nil, Str> {
+    fn Folder.save(self, name) {
         self.files.push(name)
         Ok(nil)
     }
