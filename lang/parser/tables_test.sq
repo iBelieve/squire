@@ -53,6 +53,23 @@ test "a function with comptime parameters goes by how it is written" {
     assert_eq(lines(".Text(x) => \"{{x}}\",\n.Name(x) => \"{{x}}\","), [])
 }
 
+test "a comptime for goes by its body, not by its rounds" {
+    let session = begun()
+    let lines = fn(arms: Str) {
+        let source = "enum Kind {{ Row, Line, Rest }}\nfn f(kind: Kind) {{\n    comptime for i in 0..3 {{ print(i, match kind {{\n{arms}\n        _ => \"\",\n    }}) }}\n}}"
+        session.checked_file(source).program().problems(None, repeated: false).iter().map(fn(one) { one.at.line }).to_list()
+    }
+    assert_eq(lines(".Row => \"a\",\n.Line => \"a\","), [5])
+    assert_eq(lines(".Row => \"a\",\n.Line => \"b\","), [])
+}
+
+test "methods of traits and impls count too" {
+    let body = "match self {{\n.Row => 1,\n.Line => 1,\n.Rest => 2,\n}}"
+    let source = "enum Kind {{ Row, Line, Rest }}\ntrait Sized {{ fn size(self) -> Int }}\nimpl Sized for Kind {{ fn size(self) -> Int {{ {body} }} }}\nfn Kind.width(self) -> Int {{ {body} }}"
+    let found = begun().checked_file(source).program().problems(None, repeated: false)
+    assert_eq(found.iter().map(fn(one) { one.at.line }).to_list(), [5, 10])
+}
+
 test "the error says which arms, and how to write them as one" {
     let source = "enum Kind {{ Row, Text(Str), Name(Str) }}\nfn f(kind: Kind) -> Str {{\n    match kind {{\n        .Row => \"\",\n        .Text(s) => s,\n        .Name(s) => s,\n    }}\n}}"
     let found = begun().checked_file(source).program().problems(None, repeated: false)

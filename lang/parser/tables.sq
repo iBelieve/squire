@@ -8,11 +8,12 @@
 // takes a value that the one that moves would. A `_` arm is for what the others leave out, so
 // one before it may say the same.
 use @/consts/CONVERSIONS
+use @/dupes/functions_of
 use @/items/{Item, Items}
 use @/package/Problem
 use @/tree/{Arm, Expr, FieldPattern, Pattern, Stmt}
 use @/types/Ty
-use @/walk/{each_node, stmts}
+use @/walk/{Node, each_node, stmts}
 
 /// Whether the arm only says what its case is.
 pub fn is_plain(arm: Arm) -> Bool { arm.guard is None && arm.body.is_plain() }
@@ -47,13 +48,31 @@ fn Expr.is_plain(self) -> Bool {
 /// a function with comptime parameters, that goes by how it is written, not by its copies: two
 /// arms may give the same in only some of those.
 pub fn same_arms(program: List<Stmt>) -> List<Problem> {
-    var found: List<Problem> = []
     let written = program.iter().filter(fn(stmt) { match stmt.kind { .Fn(def) => !def.is_copy(), _ => true } }).to_list()
-    each_node(stmts(written), into_functions: true, fn(node) {
-        if let .Expr(expr) = node and let .Match { arms, form: .Match, .. } = expr.runs() and arms.iter().all(is_plain) {
-            found.push_all(same_in(arms))
+    same_inside(stmts(written))
+}
+
+fn same_inside(nodes: List<Node>) -> List<Problem> {
+    var found: List<Problem> = []
+    for node in nodes {
+        let inside = match node {
+            .Stmt(stmt) => {
+                for def in functions_of(stmt.kind) {
+                    found.push_all(same_inside(stmts(def.body)))
+                }
+                node.parts(into_functions: false)
+            }
+            .Expr(expr) => {
+                // A `comptime for` goes by its body as it is written too, not by its rounds.
+                let kind = if (expr.kind is .For { .. }) { expr.kind } else { expr.runs() }
+                if let .Match { arms, form: .Match, .. } = kind and arms.iter().all(is_plain) {
+                    found.push_all(same_in(arms))
+                }
+                kind.parts(into_functions: true)
+            }
         }
-    })
+        found.push_all(same_inside(inside))
+    }
     found
 }
 
