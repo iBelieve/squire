@@ -1,0 +1,21 @@
+test "a set of numbers has those put in it, and no others" {
+    let set = Bits.new()
+    assert(set.none(), "the numbers")
+    for n in [0, 63, 64, 200] {
+        set.insert(n)
+    }
+    assert_eq((0..400).iter().filter(fn(n) { set.contains(n) }).to_list(), [0, 63, 64, 200])
+    assert(!set.none(), "the numbers")
+    set.clear()
+    assert(set.none() && !set.contains(63), "the numbers")
+}
+
+test "adding a set tells whether that is more" {
+    let (few, many) = (Bits.new(), Bits.new())
+    few.insert(3)
+    many.insert(3)
+    many.insert(130)
+    assert(!many.add(few), "the numbers")
+    assert(few.add(many), "the numbers")
+    assert(few.contains(130) && !few.add(many), "the numbers")
+}

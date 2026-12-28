@@ -385,7 +385,7 @@ fn Gen.write_case(self, base: Int, cases: List<Case>) -> Result<Nil, Str> {
                     self.enter("{name} {{ ... }}", nests: false)
                     self.put("{name} {{ ")
                     let value = self.local(.Ref(ty))
-                    self.emit_all([.LocalGet(0), .Cast(ty), .LocalSet(value)])
+                    self.emit_all([.LocalGet(0), .Case(ty), .LocalSet(value)])
                     self.write_fields(value, ty, first: 1, fields)?
                     self.put(" }}")
                     self.leave(nests: false)
@@ -424,13 +424,18 @@ fn Gen.write_map(self, ty: Ty) -> Result<Nil, Str> {
     self.enter("{name} {{ ... }}", nests: true)
     self.put("{name} {{")
     self.emit(.LocalGet(0))
-    // A Set's Map, whose keys are its items.
-    let is_set = collection(ty) is Some(.Set)
-    let map_ty = if is_set { self.field_named(ty, "map")? } else { ty }
-    let map = self.stash(self.c.shapes.val(map_ty))
-    let hashes = self.map_list(map, map_ty, "hashes")?
-    let keys = self.map_list(map, map_ty, "keys")?
-    let values = self.map_list(map, map_ty, "values")?
+    let map = self.stash(self.c.shapes.val(ty))
+    var set = map
+    var set_ty = ty
+    var values: Option<MapList> = None
+    if collection(ty) is Some(.Map) {
+        values = Some(self.map_list(map, ty, "values")?)
+        self.emit(.LocalGet(map))
+        set_ty = self.field_named(ty, "keys")?
+        set = self.stash(self.c.shapes.val(set_ty))
+    }
+    let hashes = self.map_list(set, set_ty, "hashes")?
+    let items = self.map_list(set, set_ty, "items")?
     let i = self.local(.I32)
     let shown = self.local(.I32)
     self.count_to(i, fn() { self.length(ty: hashes.ty, at: hashes.local) }, fn() {
@@ -445,10 +450,10 @@ fn Gen.write_map(self, ty: Ty) -> Result<Nil, Str> {
         self.put(" ")
         self.close()
         self.emit_all([.I32(1), .LocalSet(shown)])
-        self.write_item(keys, i)?
-        if !is_set {
+        self.write_item(items, i)?
+        if let Some(known) = values {
             self.put(": ")
-            self.write_item(values, i)?
+            self.write_item(known, i)?
         }
         self.stop_if_full()
         self.close()
@@ -461,7 +466,7 @@ fn Gen.write_map(self, ty: Ty) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-/// One of a Map's lists, in a local: what its items are, its struct and its array.
+/// One of a Map's or a Set's lists, in a local: what its items are, its struct and its array.
 record MapList { item: Ty, ty: Int, array: Int, local: Int }
 
 fn Gen.map_list(self, map: Int, map_ty: Ty, name: Str) -> Result<MapList, Str> {

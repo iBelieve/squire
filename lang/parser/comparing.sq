@@ -100,7 +100,7 @@ fn Gen.field_of_both(self, ty: Int, field: Int) {
 
 /// Push a field of what an enum's case holds: its struct is `ty`, and the local holds the
 /// enum's.
-pub fn Gen.held(self, local: Int, ty: Int, field: Int) { self.emit_all([.LocalGet(local), .Cast(ty), .Get { ty, field }]) }
+pub fn Gen.held(self, local: Int, ty: Int, field: Int) { self.emit_all([.LocalGet(local), .Case(ty), .Get { ty, field }]) }
 
 /// Do `body` if `tag`, which pushes the tag of an enum, gives that of case `k`.
 pub fn Gen.in_case(self, tag: List<Op>, k: Int, body: sync fn() -> Result<Nil, Str>) -> Result<Nil, Str> {
@@ -210,11 +210,12 @@ fn Compiler.is_object(self, ty: Ty) -> Bool {
     }
 }
 
-/// The function that Squire code has to compare these: the prelude's for a Map, and what a
-/// class's `impl Eq` says. A Set is equal by its Map, as a record by its fields.
+/// The function that Squire code has to compare these: the prelude's for a Map or a Set, and what a
+/// class's `impl Eq` says.
 fn Compiler.own_equal(self, ty: Ty) -> Result<Option<Int>, Str> {
     match ty {
-        .Named { name: "Map", .. } => Ok(Some(self.map_method("Map.same", ty)?)),
+        .Named { name: "Map", args } => Ok(Some(self.copy("Map.same", args, [])?)),
+        .Named { name: "Set", args } => Ok(Some(self.copy("Set.same", args, [])?)),
         .Named { name, args } if collection(ty) is None && self.checker.known.types[name].is_class => Ok(Some(self.copy("{name}.eq", args, [])?)),
         _ => Ok(None),
     }

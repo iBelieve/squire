@@ -130,6 +130,25 @@ test "a checked program becomes a module" {
     assert_eq(checker.module(given)?.slice(start: 0, end: 8), bytes("\0asm") + bytes([1, 0, 0, 0]))
 }
 
+test "several checkers prove a program together" {
+    let checker = Syntax.Checker.new()
+    let source = "class Tally {{ var n: Int, invariant n > 0 }}\nfn Tally.add(self) {{ self.n += 1 }}\nfn half(n: Int) -> Int requires n > 0 {{ n / 2 }}\nTally {{ n: 1 }}.add()\nprint(half(4))"
+    let _ = checker.code(source, 1, None).map_err(why)?
+    let asked = Syntax.Asked { roots: [], is_all: true }
+    let other = checker.fork()
+    let alone = checker.fork().prove(asked)?
+    var round = checker.to_follow(asked)?
+    assert_eq(other.to_follow(asked)?.pieces, round.pieces)
+    assert(round.pieces.len() > 1, "it is all one piece")
+    while round.pieces.len() > 0 {
+        // The first piece of each round is left to the checker itself.
+        round = checker.followed([None] + other.follow(Syntax.Round { pieces: round.pieces[1..round.pieces.len()], broken: round.broken }))
+    }
+    let found = checker.prove(asked)?
+    assert_eq((found.contracts, found.built_in, found.never), (alone.contracts, alone.built_in, alone.never))
+    assert(found.contracts.len() > 0 && found.contracts.iter().all(fn(one) { one.outcome is .Proved }), "{found.contracts}")
+}
+
 /// The lines that the prompt shows for an input, and whether it failed.
 fn at_prompt(checker: Syntax.Checker, input: Str) -> (List<Str>, Bool) {
     if let Err(refused) = checker.code(input, 1, None) {

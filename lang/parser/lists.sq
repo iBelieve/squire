@@ -191,7 +191,7 @@ pub fn Gen.empty(self, ty: Ty) -> Result<Nil, Str> {
     }
     match self.c.shapes.shape_of(ty) {
         Some(.List { ty: list_ty, array }) => self.emit_all([.I32(0), self.c.no_items(array), .I32(0), .New(list_ty)]),
-        // A Map's lists and how many keys it has, or a Set's Map.
+        // A Set's lists and how many items it has, or a Map's Set of keys and its values.
         Some(.Record { ty: struct_ty, fields }) => {
             for (_, field) in fields {
                 if field == INT {

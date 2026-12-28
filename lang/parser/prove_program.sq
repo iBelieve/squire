@@ -77,6 +77,8 @@ pub class Program {
     var runs: Map<Str, Int>,
     /// The values of the program's consts.
     built: Map<Str, Data>,
+    /// The numbers of the fields that anything asked for.
+    var fields: Map<(Str, Str), Int>,
     /// Which globals may not stay as they are.
     var changing: Map<Str, Bool>,
     /// Every type's method that a trait gives it, by its own name.
@@ -106,6 +108,7 @@ pub fn Program.new(checker: Checker, fns: Map<Str, Function>, prelude: Set<Int>,
         defined: Map(),
         runs: Map(),
         built,
+        fields: Map(),
         changing: Map(),
         of_traits: Map(),
     }
@@ -124,6 +127,16 @@ pub fn Program.new(checker: Checker, fns: Map<Str, Function>, prelude: Set<Int>,
     program.note_rules()
     program.order(work, blocks)
     program
+}
+
+/// The number of the field `name` of the class `of`.
+pub fn Program.field(self, of: Str, name: Str) -> Int ensures result >= 0 {
+    if let Some(known) = self.fields.get((of, name)) {
+        return known
+    }
+    let new = self.fields.len()
+    self.fields.insert((of, name), new)
+    new
 }
 
 /// Whether the function is the prelude's own.

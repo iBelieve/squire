@@ -376,7 +376,7 @@ fn Walk.make(self, s: State, expr: Expr, maker: Maker, fields: List<FieldValue>,
     if is_class {
         // From here on, any code may change these.
         let any_time = self.any_time()
-        s.fields.retain(fn(key, field) { !any_time.sets(of: field.0, field: key.1) })
+        s.fields.retain(fn(key, field) { !any_time.sets(self.program.field(of: field.0, name: key.1)) })
     }
     Some(made)
 }

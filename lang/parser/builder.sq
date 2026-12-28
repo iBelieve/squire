@@ -11,9 +11,9 @@
 //
 // The names are those of the program's functions (`fib` or `List.map<Int, Str>`), their
 // parameters and locals, its globals, and its types and their fields.
-use @/module/{Code, Func, Global, HostFunc, Names, Parts, Print, Section, Segment}
-use @/ops/{Op, Sink, Val, function_code, value_code}
-use @/structs/{Field, Layout}
+use @/module/{Code, Func, Global, HostFunc, Names, Parts, Print, Section, Segment, Type}
+use @/ops/{END, I32_ADD, I32_MUL, I32_SUB, Op, REF_IS_NULL, Sink, Val, function_code, value_code}
+use @/structs/{Field, Layout, packed}
 use @/whole/{Whole, type_sizes}
 use @/whole/Takes
 
@@ -72,6 +72,12 @@ fn Signature.write(self, to: Sink) {
     }
 }
 
+fn Signature.code(self) -> Code {
+    let sink = Sink.new()
+    self.write(sink)
+    sink.finish()
+}
+
 /// The names of the program's own things, by number.
 class OwnNames {
     var funcs: Map<Int, Str>,
@@ -89,11 +95,17 @@ pub class Builder {
     tags_at: Map<Str, Int>,
     /// The program's types, as they are written, from the runtime's last on: empty until
     /// defined, so that a type can refer to itself.
-    var types: List<Bytes>,
+    var types: List<Type>,
     /// The layouts of the structs whose fields are not kept as code handles them.
     var layouts: Map<Int, Layout>,
     /// The parameters and results of each function type, and the fields of each struct.
     var sizes: List<(Int, Int)>,
+    /// The types of each struct's fields, as code has them.
+    var fields: Map<Int, List<Val>>,
+    /// How often code makes each struct so far, and the functions that make those that it makes
+    /// often.
+    var made: Map<Int, Int>,
+    var makers: Map<Int, Int>,
     /// The structs whose values code may keep the parts of instead (unboxing.sq).
     var wholes: Map<Int, Whole>,
     /// The functions that give a value of such a struct as its parts.
@@ -112,6 +124,8 @@ pub class Builder {
     var globals: List<Global>,
     /// The program's texts, one after another: its one data segment.
     var texts: Bytes,
+    /// Where each of them ends.
+    var text_ends: List<Int>,
     /// Each text's number, and where it starts.
     var text_at: Map<Str, (Int, Int)>,
     /// The same for bytes that are no string, by their digits.
@@ -148,6 +162,9 @@ pub fn Builder.new(runtime: Runtime) -> Builder {
         types: [],
         layouts: Map(),
         sizes: runtime.sizes(),
+        fields: Map(),
+        made: Map(),
+        makers: Map(),
         wholes: Map(),
         in_parts: Map(),
         takes: Map(),
@@ -158,6 +175,7 @@ pub fn Builder.new(runtime: Runtime) -> Builder {
         print: .Console,
         globals: [],
         texts: bytes(0),
+        text_ends: [],
         text_at: Map(),
         data_at: Map(),
         text_func: None,
@@ -181,33 +199,37 @@ pub fn Builder.rt_tag(self, name: Str) -> Int { self.tags_at[name] }
 
 /// A type's number, to define it later.
 pub fn Builder.reserve_type(self) -> Int {
-    self.types.push(bytes(0))
+    self.types.push(NO_TYPE)
     self.sizes.push((0, 0))
     int(self.runtime.types) + self.types.len() - 1
 }
 
-fn Builder.define_type(self, index: Int, write: fn(Sink) -> Nil) {
+/// One that is not defined yet.
+let NO_TYPE = Type { code: Code { bytes: bytes(0), numbers: [], datas: [] }, of: None }
+
+fn Builder.define_type(self, index: Int, of: Option<Int>, write: fn(Sink) -> Nil) {
     let sink = Sink.new()
     await write(sink)
-    self.types[index - int(self.runtime.types)] = sink.finish().bytes
+    self.types[index - int(self.runtime.types)] = Type { code: sink.finish(), of }
 }
 
 /// Define a struct whose fields are kept as `layout` says: final, or open to subtypes, and
 /// its supertype.
 pub fn Builder.define_struct(self, index: Int, layout: Layout, is_final: Bool, of: Option<Int>) {
-    self.define_type(index, fn(sink) {
+    self.define_type(index, of: of, fn(sink) {
         // One with a supertype, or that is not final, says so first.
         if !is_final || of is Some(_) {
             sink.byte(if is_final { 0x4f } else { 0x50 })
             sink.number(if of is Some(_) { 1 } else { 0 })
             if let Some(ty) = of {
-                sink.number(ty)
+                sink.type_number(ty)
             }
         }
         sink.byte(0x5f)
         layout.write(sink)
     })
     self.layouts[index] = layout
+    self.fields[index] = layout.fields.iter().map(fn(field) { field.val }).to_list()
     self.sizes[index] = (layout.fields.len(), 0)
 }
 
@@ -225,7 +247,7 @@ pub fn Builder.plain_struct(self, fields: List<Field>, is_final: Bool, of: Optio
 
 /// Define an array of these, which can change.
 pub fn Builder.define_array(self, index: Int, item: Val) {
-    self.define_type(index, fn(sink) {
+    self.define_type(index, of: None, fn(sink) {
         sink.byte(0x5e)
         sink.val(item)
         sink.byte(1)
@@ -234,7 +256,7 @@ pub fn Builder.define_array(self, index: Int, item: Val) {
 
 pub fn Builder.define_func_type(self, index: Int, params: List<Val>, results: List<Val>) {
     self.sizes[index] = (params.len(), results.len())
-    self.define_type(index, fn(sink) { Signature { params, results }.write(sink) })
+    self.define_type(index, of: None, fn(sink) { Signature { params, results }.write(sink) })
 }
 
 /// A function type, made once for each signature.
@@ -271,6 +293,60 @@ pub fn Builder.func_size(self, index: Int) -> (Int, Int) {
     self.sizes[ty]
 }
 
+/// Where a function's code, before `packed`, makes a struct that others make too, call a
+/// function that does: an allocation is about 80 bytes of native code each time, and with it go
+/// the fields' own sizes and order.
+///
+/// Not in a loop, where the call would cost more time than it saves room.
+pub fn Builder.share_makers(self, ops: List<Op>) -> List<Op> {
+    var loops = 0
+    // Whether each block that is open is a loop.
+    var open = []
+    ops.iter().map(fn(op) {
+        match op {
+            .Loop => {
+                loops += 1
+                open.push(true)
+            },
+            .Block(_) | .If(_) | .Try { .. } => open.push(false),
+            _ if op == END => if open.len() > 0 && open.pop() {
+                loops -= 1
+            },
+            .New(ty) if loops == 0 => if let Some(func) = self.maker(ty) {
+                return Op.Call(func)
+            },
+            _ => {},
+        }
+        op
+    }).to_list()
+}
+
+/// How many places make a struct before a function does it for the next ones.
+let FEW = 2
+
+/// The most parameters that a function of WebAssembly can have.
+let MOST_PARAMS = 1000
+
+/// The function that makes this struct, if there is one by now.
+fn Builder.maker(self, ty: Int) -> Option<Int> {
+    if let Some(func) = self.makers.get(ty) {
+        return Some(func)
+    }
+    let vals = self.fields.get(ty)?
+    let count = self.made.get(ty).unwrap_or(0) + 1
+    self.made[ty] = count
+    if count <= FEW || vals.len() == 0 || vals.len() > MOST_PARAMS {
+        return None
+    }
+    let func = self.add_func(self.func_type(params: vals, results: [.Ref(ty)]))
+    let gets = (0..vals.len()).iter().map(fn(i) { Op.LocalGet(i) }).to_list()
+    let (ops, locals) = packed(gets + [.New(ty)], self.layouts, vals)
+    self.define_func(func, function_code(locals.iter().skip(vals.len()).to_list(), ops))
+    self.name_func(func, "new {self.names.types.get(ty).unwrap_or("a struct")}")
+    self.makers[ty] = func
+    Some(func)
+}
+
 // Functions and globals.
 
 /// Add a function of type `ty`, whose code comes later.
@@ -296,7 +372,7 @@ pub fn Builder.add_global(self, val: Val, is_mutable: Bool, init: List<Op>) -> I
     let sink = Sink.new()
     sink.val(val)
     sink.byte(if is_mutable { 1 } else { 0 })
-    self.globals.push(Global { ty: sink.finish().bytes, init: value_code(init) })
+    self.globals.push(Global { ty: sink.finish(), init: value_code(init) })
     int(self.runtime.globals) + self.globals.len() - 1
 }
 
@@ -307,15 +383,18 @@ pub fn Builder.export_func(self, name: Str, func: Int) { self.exports.push((name
 
 // Texts.
 
-/// The text among the program's texts (one of each distinct text): its number and where it
-/// starts, and the function that gives its string, given those and its length.
+/// The text's number among the program's texts, one of each distinct text, and the function
+/// that gives its string, given that.
 ///
 /// Every string constant calls that one function, which makes each string once and keeps
 /// it: strings never change, so a constant is not a new string each time code comes past
 /// it. `array.new_data` in its place would be shorter WebAssembly, but about 450 bytes of
 /// native code: an allocation, a copy, and a check for each way they can fail.
-pub fn Builder.text(self, text: Str) -> (Int, Int, Int) {
-    let (number, at) = match self.text_at.get(text) {
+pub fn Builder.text(self, text: Str) -> (Int, Int) { (self.placed_text(text).0, self.texts_func()) }
+
+/// The text's number, and where it starts.
+fn Builder.placed_text(self, text: Str) -> (Int, Int) {
+    match self.text_at.get(text) {
         Some(known) => known,
         None => {
             let place = self.place_text(bytes(text))
@@ -323,13 +402,13 @@ pub fn Builder.text(self, text: Str) -> (Int, Int, Int) {
             place
         }
     }
-    (number, at, self.texts_func())
 }
 
 /// Where the same bytes start among the texts: any, not only a string's.
 pub fn Builder.data(self, data: Bytes) -> Int {
+    let _ = self.texts_func()
     if let Some(text) = data.utf8() {
-        return self.text(text).1
+        return self.placed_text(text).1
     }
     let key = data.hex()
     let (_, at) = match self.data_at.get(key) {
@@ -340,52 +419,58 @@ pub fn Builder.data(self, data: Bytes) -> Int {
             place
         }
     }
-    let _ = self.texts_func()
     at
 }
 
 /// Add these bytes to the texts: their number, and where they start.
 fn Builder.place_text(self, data: Bytes) -> (Int, Int) {
-    let place = (self.text_at.len() + self.data_at.len(), self.texts.len())
+    let place = (self.text_ends.len(), self.texts.len())
     self.texts.push_bytes(data)
+    self.text_ends.push(self.texts.len())
     place
 }
 
-/// Its global's array holds each text's string, by number, or null until something first
-/// asks for it.
+/// The function that gives each text's string, whose code `finish` makes.
 fn Builder.texts_func(self) -> Int {
     if let Some((func, _)) = self.text_func {
         return func
     }
-    let string = Val.Ref(self.rt_type("bytes"))
     let strings = self.rt_type("arr_str")
     // `finish` knows how many texts there are.
     let made = self.add_global(.Ref(strings), false, [.Null(strings)])
     self.name_global(made, "texts")
-    let func = self.add_func(self.func_type(params: [.I32, .I32, .I32], results: [string]))
-    let (number, at, count, text) = (0, 1, 2, 3)
-    self.define_func(func, function_code([string], [
-        .GlobalGet(made),
-        .LocalGet(number),
-        .Array { code: 0x0b, ty: strings },
-        .LocalTee(text),
-        .Plain(0xd1),
-        .If(None),
-        .GlobalGet(made),
-        .LocalGet(number),
-        .LocalGet(at),
-        .LocalGet(count),
-        .ArrayData { ty: self.rt_type("bytes"), data: self.runtime.segments.len() },
-        .LocalTee(text),
-        .Array { code: 0x0e, ty: strings },
-        .Plain(0x0b),
-        .LocalGet(text),
-    ]))
+    let func = self.add_func(self.func_type(params: [.I32], results: [.Ref(self.rt_type("bytes"))]))
     self.name_func(func, "text")
-    self.name_locals(func, [(number, "number"), (at, "at"), (count, "len"), (text, "text")])
+    self.name_locals(func, [(NUMBER, "number"), (TEXT, "text"), (PLACE, "place")])
     self.text_func = Some((func, made))
     func
 }
+
+/// Make the code of the function that gives each text's string.
+///
+/// Its global's array holds those, by number, or null until something first asks for one. Where
+/// they start is after the texts, four bytes for each, and one more where the last ends.
+fn Builder.define_texts(self, func: Int, made: Int) {
+    let i = made - int(self.runtime.globals)
+    let strings = self.rt_type("arr_str")
+    self.globals[i] = Global { init: value_code([.I32(self.text_ends.len()), .Array { code: 7, ty: strings }]), ..self.globals[i] }
+    let places = self.texts.len()
+    for start in [0] + self.text_ends {
+        self.texts.push_bytes(bytes([0, 8, 16, 24].iter().map(fn(bits) { u8(start >> bits & 255) }).to_list()))
+    }
+    let string = self.rt_type("bytes")
+    let data = self.runtime.segments.len()
+    let place = fn(at: Int) -> List<Op> { [.LocalGet(PLACE), .I32(at), .LoadItems { code: 0x28, ty: string }] }
+    let find: List<Op> = [.GlobalGet(made), .LocalGet(NUMBER), .Array { code: 0x0b, ty: strings }, .LocalTee(TEXT), REF_IS_NULL, .If(None)]
+    let read: List<Op> = [.LocalGet(NUMBER), .I32(4), I32_MUL, .I32(places), I32_ADD, .I32(8), .ArrayData { ty: string, data }, .LocalSet(PLACE)]
+    let make = place(0) + place(4) + place(0) + [I32_SUB, .ArrayData { ty: string, data }, .LocalTee(TEXT), .Array { code: 0x0e, ty: strings }]
+    self.define_func(func, function_code([.Ref(string), .Ref(string)], find + read + [.GlobalGet(made), .LocalGet(NUMBER)] + make + [END, .LocalGet(TEXT)]))
+}
+
+/// The parameter and the locals of that function.
+let NUMBER = 0
+let TEXT = 1
+let PLACE = 2
 
 // Names.
 
@@ -448,20 +533,20 @@ fn Builder.all_names(self) -> Names {
 
 /// The finished module, which ends with its names if `is_named`.
 pub fn Builder.finish(self, is_named: Bool) -> Result<Bytes, Str> {
-    if let Some((_, made)) = self.text_func {
-        let i = made - int(self.runtime.globals)
-        self.globals[i] = Global { init: value_code([.I32(self.text_at.len() + self.data_at.len()), .Array { code: 7, ty: self.rt_type("arr_str") }]), ..self.globals[i] }
+    if let Some((func, made)) = self.text_func {
+        self.define_texts(func, made)
     }
     // The component model calls it for room in memory.
     self.export_func("cabi_realloc", self.rt("cabi_realloc"))
-    let types = self.all_types()?
+    if self.types.iter().any(fn(ty) { ty.code.bytes.len() == 0 }) {
+        return Err("a type was never defined")
+    }
     let plain = int(self.runtime.types) + self.types.len()
     let program = self.funcs.iter().map(fn(func) { if int(func.ty) >= PLAIN { Func { ty: u32(int(func.ty) - PLAIN + plain), ..func } } else { func } }).to_list()
     var sections: List<Section> = []
     for section in self.runtime.sections {
         sections.push(match int(section.id) {
-            // Types, and imports.
-            1 => Section { count: section.count + u32(types.1), items: section.items + types.0, ..section },
+            // Imports.
             2 if self.print is Print.Func(_) | Print.Nowhere => Section { count: 0, items: bytes(0), ..section },
             _ => section,
         })
@@ -472,6 +557,10 @@ pub fn Builder.finish(self, is_named: Bool) -> Result<Bytes, Str> {
         funcs: self.runtime.funcs + program,
         runtime_funcs: u32(self.runtime.funcs.len()),
         imports: self.imports,
+        runtime_types: int(self.runtime.types),
+        types: self.types,
+        plain: self.plain.iter().map(Signature.code).to_list(),
+        runtime_globals: int(self.runtime.globals),
         globals: self.globals,
         exports: self.exports,
         declared: self.declared.iter().map(u32).to_list().sort(),
@@ -479,23 +568,4 @@ pub fn Builder.finish(self, is_named: Bool) -> Result<Bytes, Str> {
         texts: if self.text_func is Some(_) { Some(self.texts) } else { None },
         names: if is_named { Some(self.all_names()) } else { None },
     }.module()
-}
-
-/// The program's types as items of their section, and how many those are.
-fn Builder.all_types(self) -> Result<(Bytes, Int), Str> {
-    let sink = Sink.new()
-    if self.types.len() > 0 {
-        sink.byte(0x4e)
-        sink.number(self.types.len())
-        for ty in self.types {
-            if ty.len() == 0 {
-                return Err("a type was never defined")
-            }
-            sink.add(ty)
-        }
-    }
-    for one in self.plain {
-        one.write(sink)
-    }
-    Ok((sink.finish().bytes, (if self.types.len() > 0 { 1 } else { 0 }) + self.plain.len()))
 }

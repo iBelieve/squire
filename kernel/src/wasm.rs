@@ -23,6 +23,11 @@
 //! where the trap is, or a read through null, whose page `mmu` leaves
 //! unmapped), and Wasmtime expects a signal handler to hand it such faults:
 //! [`redirect_fault`] does that from the exception handler.
+//!
+//! Time slices: baseline code looks at the engine's epoch by itself, which
+//! the timer advances. Optimized code does not, as that would take up to a
+//! fifth of its time. Instead, the timer's interrupt has it do what it would
+//! do then, wherever it is ([`interrupted`]).
 
 use crate::cores::{self, MAX_CORES};
 use crate::exceptions::TrapFrame;
@@ -109,11 +114,11 @@ extern "C" fn wasmtime_init_traps(handler: TrapHandler) -> i32 {
 
 /// The native code Wasmtime has loaded: the pages it made executable. A
 /// fault anywhere else is the kernel's own (see [`redirect_fault`]).
-static CODE: Mutex<Vec<Range<usize>>> = Mutex::new(Vec::new());
+static CODE: Mutex<Vec<(Range<usize>, Tier)>> = Mutex::new(Vec::new());
 
 /// Executable memory for Wasmtime: the pages of native code it loads,
-/// read-only and executable while it is loaded.
-struct CodeMemory;
+/// read-only and executable while it is loaded. For code of this tier.
+struct CodeMemory(Tier);
 
 impl CustomCodeMemory for CodeMemory {
     fn required_alignment(&self) -> usize {
@@ -123,13 +128,13 @@ impl CustomCodeMemory for CodeMemory {
     fn publish_executable(&self, ptr: *const u8, len: usize) -> Result<()> {
         let range = ptr.addr()..ptr.addr() + len;
         mmu::make_executable(range.clone()).map_err(|e| format_err!("making code executable: {e}"))?;
-        CODE.lock().push(range);
+        CODE.lock().push((range, self.0));
         Ok(())
     }
 
     fn unpublish_executable(&self, ptr: *const u8, len: usize) -> Result<()> {
         let range = ptr.addr()..ptr.addr() + len;
-        CODE.lock().retain(|code| *code != range);
+        CODE.lock().retain(|(code, _)| *code != range);
         mmu::make_data(range).map_err(|e| format_err!("making code data again: {e}"))
     }
 }
@@ -138,7 +143,7 @@ impl CustomCodeMemory for CodeMemory {
 pub fn init() {
     let engine = |tier: Tier| {
         let config = tier.config(Some(DEVICE_TARGET)).map(|mut config| {
-            config.with_custom_code_memory(Some(Arc::new(CodeMemory)));
+            config.with_custom_code_memory(Some(Arc::new(CodeMemory(tier))));
             config.with_host_memory(Arc::new(Memories));
             config
         });
@@ -179,22 +184,29 @@ const TRAP_STACK_SIZE: usize = 64 << 10;
 static TRAP_STACKS: [TrapStack; MAX_CORES] =
     [const { TrapStack(UnsafeCell::new([0; TRAP_STACK_SIZE])) }; MAX_CORES];
 
-/// How long [`redirect_fault`] waits for [`CODE`], which other cores have
+/// How long [`wasm_code`] waits for [`CODE`], which other cores have
 /// locked for far shorter. If it takes this long, it is this core that has it
 /// locked, and the fault is the kernel's own.
 const CODE_LIMIT_NS: u64 = 1_000_000_000;
 
-/// Whether `pc` is in native code that Wasmtime loaded. For the exception
-/// handler.
-fn is_wasm_code(pc: usize) -> bool {
+/// The tier of the native code that Wasmtime loaded and `pc` is in, if it is in
+/// any. For the exception handler.
+fn wasm_code(pc: usize) -> Option<Tier> {
+    // The kernel may have `CODE` locked where it was interrupted.
+    if mmu::is_kernel_code(pc) {
+        return None;
+    }
     let deadline = schedule::now_ns() + CODE_LIMIT_NS;
     loop {
         // Locked only to publish or unpublish code, never by WebAssembly.
         if let Some(code) = CODE.try_lock() {
-            return code.iter().any(|range| range.contains(&pc));
+            return code
+                .iter()
+                .find(|(range, _)| range.contains(&pc))
+                .map(|(_, tier)| *tier);
         }
         if schedule::now_ns() >= deadline {
-            return false;
+            return None;
         }
         // Interrupts are masked here, and the core that has it may have been
         // stopped by one that waits for this one to stop.
@@ -222,7 +234,7 @@ pub fn redirect_fault(frame: &mut TrapFrame, fault_address: Option<u64>) -> bool
         return false;
     }
     let pc = frame.elr as usize;
-    if !is_wasm_code(pc) {
+    if wasm_code(pc).is_none() {
         return false;
     }
     frame.x[0] = pc as u64;
@@ -258,6 +270,55 @@ extern "C" fn wasm_fault(pc: usize, fp: usize, has_faulting_addr: bool, faulting
         }
         false => panic!("WebAssembly code at {pc:#x} faulted, and Wasmtime has no trap there"),
     }
+}
+
+/// Two words at the top of what [`interrupted`] puts on a stack.
+const RECORD_SIZE: usize = size_of::<[u64; 2]>();
+
+/// Called from the exception handler for a tick of the timer that interrupted
+/// the kernel (`frame`). If optimized WebAssembly was running, have the
+/// interrupt return to [`wasm_let_others_run`] in place of the next instruction, as
+/// if the code had called that there, so that the task may go on later, and on
+/// another core. The code's registers, all of which it may be using, are on its
+/// own stack until then.
+///
+/// WebAssembly leaves room for that: it stops with a trap well before the end
+/// of its stack, for the kernel's functions that it calls.
+pub fn interrupted(frame: &mut TrapFrame) {
+    let pc = frame.elr;
+    if wasm_code(pc as usize) != Some(Tier::Optimized) {
+        return;
+    }
+    unsafe extern "C" {
+        /// In `vectors.s`.
+        fn wasm_interrupted();
+    }
+    let sp: usize;
+    // SAFETY: SP_EL0 is the stack pointer of the interrupted code, which
+    // `exceptions.rs` says ran on it. Nothing is in use below that, and
+    // the pages there are mapped.
+    unsafe {
+        core::arch::asm!("mrs {}, sp_el0", out(reg) sp, options(nomem, nostack));
+        let record = sp - RECORD_SIZE;
+        (record as *mut [u64; 2]).write([frame.x[29], pc]);
+        let saved = record - size_of::<TrapFrame>();
+        (saved as *mut TrapFrame).copy_from_nonoverlapping(frame, 1);
+        core::arch::asm!("msr sp_el0, {}", in(reg) saved, options(nomem, nostack));
+        frame.x[0] = pc;
+        frame.x[1] = record as u64;
+        frame.x[29] = record as u64;
+    }
+    frame.elr = wasm_interrupted as *const () as u64;
+}
+
+/// Called by `wasm_interrupted` in `vectors.s`, as the task of the WebAssembly
+/// that was interrupted at `pc`: do what that does when it finds that the
+/// epoch has moved on. If the instance is to stop, this does not return.
+#[unsafe(no_mangle)]
+extern "C" fn wasm_let_others_run(pc: usize, record: *const [usize; 2]) {
+    // SAFETY: `interrupted` found `pc` in code that Wasmtime loaded, and
+    // made the record, right below what the code uses of its stack.
+    unsafe { wasmtime::epoch_interrupted(pc, record) };
 }
 
 /// The kernel, as the runtime sees it.

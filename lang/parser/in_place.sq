@@ -20,6 +20,7 @@
 use @/compiler/Compiler
 use @/gen/{Binding, Context, For, Gen, Inline}
 use @/joining/Joined
+use @/notes/Callee
 use @/tree/{Arg, Expr, ExprKind, Function, Pattern, Stmt, StmtKind}
 use @/types/{Ty, WIDTHS}
 
@@ -28,8 +29,13 @@ use @/types/{Ty, WIDTHS}
 /// with a check for the end; twice as much makes neither a lexer faster nor programs bigger.
 let LIMIT = 24
 
-/// How much code a call is, with an operator as 1 and a name or a number as nothing.
+/// How much code a call of something built in is, with an operator as 1 and a name or a number
+/// as nothing.
 let CALL = 3
+
+/// How much a call of another function is, if that is not compiled in place too. A function that
+/// makes two such calls stays one: calling it is less code than both, and hardly slower.
+let CALL_OF_OTHER = 17
 
 /// How much code making an object is.
 let MAKE = 8
@@ -74,6 +80,8 @@ fn Compiler.small_function(self, name: Str, copy: For) -> Option<Small> {
     if let Some(known) = self.small.get(key) {
         return known
     }
+    // One that calls itself is a call.
+    self.small[key] = None
     let small = self.sized(name, self.defs.fns[name], copy)
     self.small[key] = small
     small
@@ -263,7 +271,7 @@ fn Size.expr(self, expr: Expr) -> Bool {
         .Binary { op, left, right } => self.add(if op is .To { MAKE } else { 1 }) && self.expr(left) && self.expr(right),
         .Index { base, index } => self.add(CALL) && self.expr(base) && self.expr(index),
         .Call { callee, args } => self.call(expr, callee, args),
-        .Method { base, args, .. } => self.add(CALL) && self.expr(base) && self.all(expr.all_args(args)),
+        .Method { base, args, .. } => self.calls(expr.note.callee) && self.expr(base) && self.all(expr.all_args(args)),
         .List(items) | .Tuple(items) => self.add(MAKE + items.len()) && self.all(items),
         // A `return` in a Body only ends that.
         .Block(body) | .Body(body) => self.block(body),
@@ -282,16 +290,39 @@ fn Size.expr(self, expr: Expr) -> Bool {
 }
 
 fn Size.call(self, expr: Expr, callee: Expr, args: List<Arg>) -> Bool {
-    let first = args.first().map(fn(arg) { arg.value.runs() })
+    let given = expr.all_args(args)
     match callee.runs() {
-        // `u8('a')`: a number.
-        .Var(name) | .Argument(name) if args.len() == 1 && first is Some(.Int(_) | .Char(_)) && WIDTHS.iter().any(fn(width) { width.conversion() == name.means }) => true,
-        // Its message is code for when it fails: next to nothing where the function is called,
-        // but it has to go somewhere.
-        .Var(name) | .Argument(name) if name.means == "assert" && args.len() > 1 && (args[1].value.runs() is .Interp(_)) => self.add(CALL) && self.expr(args[0].value) && self.message(args[1].value.runs()),
-        .Var(name) | .Argument(name) if name.means == "panic" && args.len() == 1 && (args[0].value.runs() is .Interp(_)) => self.add(CALL) && self.message(args[0].value.runs()),
-        _ => self.add(CALL) && self.expr(callee) && self.all(expr.all_args(args)),
+        .Var(name) | .Argument(name) => self.named(name.means, args, given),
+        .Case(_) => self.add(CALL) && self.all(given),
+        _ => self.calls(expr.note.callee) && self.expr(callee) && self.all(given),
     }
+}
+
+/// A call of the function `name` with `args`, which are `given` with the defaults.
+fn Size.named(self, name: Str, args: List<Arg>, given: List<Expr>) -> Bool {
+    let first = given.first().map(fn(arg) { arg.runs() })
+    // `u8('a')`: a number.
+    if given.len() == 1 && first is Some(.Int(_) | .Char(_)) && WIDTHS.iter().any(fn(width) { width.conversion() == name }) {
+        return true
+    }
+    // Its message is code for when it fails: next to nothing where the function is called,
+    // but it has to go somewhere.
+    let at = match name { "assert" => 1, "panic" => 0, _ => args.len() }
+    if at < args.len() && args[at].value.runs() is .Interp(_) {
+        return self.add(CALL) && self.all(given[0..at]) && self.message(args[at].value.runs())
+    }
+    (if self.c.defs.fns.contains_key(name) { self.calls(Some(.Static(name))) } else { self.add(CALL) }) && self.all(given)
+}
+
+/// A call of this function: as much code as that has, if it is little.
+fn Size.calls(self, callee: Option<Callee>) -> Bool {
+    let name = match callee {
+        Some(.Builtin | .Cases(_) | .CaseIndex) => return self.add(CALL),
+        Some(.Method(name) | .Static(name)) if self.c.defs.fns.contains_key(name) => name,
+        _ => return self.add(CALL_OF_OTHER),
+    }
+    let small = self.c.small_function(name, For { types: [], effs: [] })
+    self.add(match small { Some(known) => min(known.size, CALL_OF_OTHER), None => CALL_OF_OTHER })
 }
 
 fn Size.message(self, why: ExprKind) -> Bool {

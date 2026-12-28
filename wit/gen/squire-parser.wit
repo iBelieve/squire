@@ -300,9 +300,9 @@ interface syntax {
   /// that give a global its first value, without their end.
   record code {
     bytes: list<u8>,
-    /// Where in `bytes` a function's stand-in is. After an `i32.const`, it stands for the
-    /// function's place in the table.
-    funcs: list<u32>,
+    /// Where in `bytes` a stand-in for a number is, times 4, and what it numbers: `A_FUNC`,
+    /// `A_TYPE`, `A_HEAP_TYPE` or `A_GLOBAL`. The runtime's code names only functions so.
+    numbers: list<u32>,
     /// The data segments it reads.
     datas: list<u32>,
   }
@@ -312,12 +312,6 @@ interface syntax {
     ty: u32,
     /// None for an import, and for the runtime's `print`.
     code: option<code>,
-  }
-
-  /// A global: its type as it is written, and the value it starts with.
-  record global {
-    ty: list<u8>,
-    init: code,
   }
 
   record host-func {
@@ -483,12 +477,70 @@ interface syntax {
     all: s64,
   }
 
+  /// Some of the code to follow, each piece by itself.
+  record round {
+    /// Their numbers.
+    pieces: list<s64>,
+    /// The rules that may be broken where others see it, by their types and places there.
+    broken: list<tuple<string, s64>>,
+  }
+
   /// A check of a contract, to show.
   record shown {
     at: pos,
     /// What it checks: `take requires n > 0`, or `the rules of Span`.
     what: string,
     outcome: outcome,
+  }
+
+  /// A place that checks something, by its number (`Places`).
+  variant check {
+    /// A `requires` or `ensures`, or the `where` of a `type`: by its condition.
+    claim(s64),
+    /// The rules of the record or object made here.
+    made(s64),
+    /// The rules of the object one of whose fields gets this value.
+    set(s64),
+    /// The rules of the object whose method this is, as it returns.
+    kept(s64),
+    /// That the index of this `list[i]` is in the list.
+    index(s64),
+    /// The same of `list[i] = value`, by its value.
+    set-index(s64),
+    /// That this `a + b` does not overflow, nor divide by 0, nor shift by more bits than there
+    /// are.
+    math(s64),
+    /// The same of `x += value`, by its value.
+    set-math(s64),
+  }
+
+  /// What was found in some code, to hand to another checker of the same program.
+  record followed {
+    checks: list<tuple<check, seen>>,
+    calls: list<tuple<s64, s64, bool>>,
+    never: list<never>,
+    seen-broken: list<tuple<string, s64>>,
+    breaks: bool,
+    counted-on: list<string>,
+    lost: list<s64>,
+    unsure: list<tuple<string, check>>,
+  }
+
+  /// A contract that is sure to be false if the program comes to a place in some way.
+  record never {
+    at: pos,
+    /// Whether that place is an expression that needs it, and not the way there.
+    is-here: bool,
+    title: string,
+  }
+
+  /// A check that the walk came by.
+  record seen {
+    /// Whether it was right each time.
+    is-right: bool,
+    at: pos,
+    /// What it says, or whose rules it checks.
+    of: string,
   }
 
   /// What is known of a function.
@@ -659,8 +711,17 @@ interface syntax {
     fork: func() -> checker;
     /// Forget what the last input defined.
     undo: func();
+    /// Get ready to prove the program last checked: gives pieces of its code to follow for that,
+    /// each by itself, which several checkers can share.
+    to-follow: func(asked: asked) -> result<round, string>;
+    /// Follow some pieces, for `followed` of this checker or another that was given the same.
+    follow: func(round: round) -> list<option<followed>>;
+    /// Take what `follow` gave for each of the pieces that `to_follow` or this gave last, or
+    /// nothing for one that is to be followed here, and give the next ones, until there are none.
+    followed: func(found: list<option<followed>>) -> round;
     /// Find the checks in the program last checked that cannot fail, which `module` can
-    /// leave out then, and the contracts that are never true.
+    /// leave out then, and the contracts that are never true: what was not followed yet, this
+    /// does.
     prove: func(asked: asked) -> result<findings, string>;
     /// The WebAssembly module of the program last checked.
     module: func(given: given) -> result<list<u8>, string>;

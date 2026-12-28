@@ -6,16 +6,20 @@ pub fn object(name: Str, fields: List<(Str, Value)>) -> Object { Object.new(Shap
 
 /// A Map of the prelude's with these entries: the hash of each, its key and its value.
 pub fn map(entries: List<(Int, Str, Int)>) -> Object {
-    object("Map", [
+    object("Map", [("keys", .Object(set(entries))), ("values", listed(entries.iter().map(fn(one) { int_value(one.2) }).to_list()))])
+}
+
+/// The Set of its keys.
+fn set(entries: List<(Int, Str, Int)>) -> Object {
+    object("Set", [
         ("hashes", listed(entries.iter().map(fn(one) { int_value(one.0) }).to_list())),
-        ("keys", listed(entries.iter().map(fn(one) { Value.Str(one.1) }).to_list())),
-        ("values", listed(entries.iter().map(fn(one) { int_value(one.2) }).to_list())),
+        ("items", listed(entries.iter().map(fn(one) { Value.Str(one.1) }).to_list())),
     ])
 }
 
 test "values show as source text" {
     let point = Fields.new(Shape { name: "geometry/Point", names: ["x", "y"], is_resource: false }, [int_value(1), .Float(2.5)])
-    let two = map([(5, "a", 1), (-1, "gone", 2), (7, "b", 3)])
+    let entries = [(5, "a", 1), (-1, "gone", 2), (7, "b", 3)]
     let shown: List<(Value, Str)> = [
         (.Nil, "nil"),
         (.Bool(true), "true"),
@@ -32,8 +36,8 @@ test "values show as source text" {
         (tuple_value([int_value(1), .Nil]), "(1, nil)"),
         (.Record(point), "Point {{ x: 1, y: 2.5 }}"),
         (.Object(object("Counter", [("n", int_value(1))])), "Counter {{ n: 1 }}"),
-        (.Object(two), "Map {{ \"a\": 1, \"b\": 3 }}"),
-        (.Object(object("Set", [("map", .Object(two))])), "Set {{ \"a\", \"b\" }}"),
+        (.Object(map(entries)), "Map {{ \"a\": 1, \"b\": 3 }}"),
+        (.Object(set(entries)), "Set {{ \"a\", \"b\" }}"),
         (.Object(map([])), "Map {{}}"),
         (none(), "None"),
         (some(.Str("a")), "Some(\"a\")"),

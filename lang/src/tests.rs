@@ -2355,7 +2355,7 @@ fn traits_and_impls_change_live() {
         ])[..2],
         [
             "trait T",
-            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Char.to_digit, Eq, FirstDone, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.first, Iter.flatten, Iter.map, Iter.position, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, Iter.zip_bytes, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Located, Lock, Lock.hold, Lock.new, Map, Map.at, Map.clear, Map.code, Map.contains_key, Map.copy, Map.each_of, Map.entries, Map.entry_of, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.place, Map.rebuild, Map.remove, Map.same, Map.search, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, PipeReader, PipeReader.drop, PipeReader.items, PipeState, Range.iter, Range.rev, Range.step_by, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Sender, Sender.drop, Sender.end, Sender.send, Set, Set.clear, Set.contains, Set.copy, Set.difference, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.len, Set.new, Set.remove, Set.union, Str.around_byte, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.pad_end, Str.pad_start, Str.parse_int, Str.repeat, Str.replace, Str.rsplit_once, Str.split_once, Str.starts_with, Str.strip_prefix, Str.strip_suffix, Str.to_ascii_lowercase, Str.to_ascii_uppercase, Str.trim, Str.trim_end, Str.trim_start, Str.with_other_case, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, Task, Task.done, Task.drop, Task.is_done, Task.result, Task.stop, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq, finish, first_of, pipe, sqd_decimal, sqd_escaped, sqd_hex",
+            "and the prelude's: Bool.sort_false_first, Bool.sort_true_first, Bytes.chunks, Bytes.iter, Char.is_ascii, Char.is_ascii_alphabetic, Char.is_ascii_alphanumeric, Char.is_ascii_digit, Char.is_ascii_hexdigit, Char.is_ascii_lowercase, Char.is_ascii_uppercase, Char.is_ascii_whitespace, Char.len_utf8, Char.to_ascii_lowercase, Char.to_ascii_uppercase, Char.to_digit, Eq, FirstDone, Iter.all, Iter.any, Iter.chunks, Iter.count, Iter.enumerate, Iter.filter, Iter.find, Iter.first, Iter.flatten, Iter.map, Iter.position, Iter.reduce, Iter.skip, Iter.sum, Iter.take, Iter.to_list, Iter.zip, Iter.zip_bytes, List.contains, List.first, List.get, List.iter, List.last, List.repeat, List.rev, List.reverse, List.sort_by, Located, Lock, Lock.hold, Lock.new, Map, Map.at, Map.clear, Map.contains_key, Map.copy, Map.from, Map.get, Map.insert, Map.iter, Map.keys, Map.len, Map.new, Map.pack, Map.remove, Map.same, Map.values, Option, Option.and_then, Option.expect, Option.map, Option.ok_or, Option.unwrap_or, PipeReader, PipeReader.drop, PipeReader.items, PipeState, Range.iter, Range.rev, Range.step_by, Result, Result.and_then, Result.expect, Result.map, Result.map_err, Result.ok, Sender, Sender.drop, Sender.end, Sender.send, Set, Set.add, Set.clear, Set.code, Set.contains, Set.copy, Set.difference, Set.entry_of, Set.from, Set.insert, Set.intersection, Set.is_subset, Set.iter, Set.leave_out, Set.len, Set.new, Set.pack, Set.place, Set.rebuild, Set.remove, Set.same, Set.search, Set.union, Str.around_byte, Str.byte_find, Str.byte_find_from, Str.chars, Str.contains, Str.ends_with, Str.find, Str.holds_at_byte, Str.lines, Str.pad_end, Str.pad_start, Str.parse_int, Str.repeat, Str.replace, Str.rsplit_once, Str.split_once, Str.starts_with, Str.strip_prefix, Str.strip_suffix, Str.to_ascii_lowercase, Str.to_ascii_uppercase, Str.trim, Str.trim_end, Str.trim_start, Str.with_other_case, StrBuilder, StrBuilder.byte_len, StrBuilder.new, StrBuilder.push, StrBuilder.push_char, StrBuilder.to_str, Stream, Stream.drop, Stream.next, Task, Task.done, Task.drop, Task.is_done, Task.result, Task.stop, U8.is_ascii_alphabetic, U8.is_ascii_alphanumeric, U8.is_ascii_digit, U8.is_ascii_whitespace, assert_eq, finish, first_of, pipe, sqd_decimal, sqd_escaped, sqd_hex",
         ]
     );
 }
@@ -6445,11 +6445,11 @@ fn maps_and_sets_are_values_like_lists() {
     );
     // How they are kept is their own business.
     assert_eq!(
-        one("{ var m = Map(); m[1] = 1; m.table.len() }"),
+        one("{ var m = Map(); m[1] = 1; m.values.len() }"),
         "type error: Map's fields are its own: use its methods"
     );
     assert_eq!(
-        one("Set { map: Map() }.len()"),
+        one("Set { items: [1] }.len()"),
         "type error: Set's fields are its own: make one with Set(...), or call what gives one"
     );
     assert_eq!(
@@ -6735,8 +6735,8 @@ fn nothing_else_changes_how_a_map_works() {
         "type error: Map.at is built in: pick another name"
     );
     assert_eq!(
-        one("{ var m = Map(); m[1] = 1; m.place(2, 100) }"),
-        "type error: Map's method place is its own: use its others, like x.len()"
+        one("{ var m = Set(); m.insert(1); m.place(2, 100) }"),
+        "type error: Set's method place is its own: use its others, like x.len()"
     );
     assert_eq!(
         one("(1).__key_order(2)"),

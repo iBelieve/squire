@@ -37,7 +37,7 @@ test "values with parts have functions, one for each type" {
         assert_eq((ty.shown(), c.equal(ty) is Ok(_), c.equal(ty) == c.equal(ty)), (ty.shown(), true, true))
     }
     // Those that the Squire code of a type compares, by what is to be made.
-    assert_eq(c.jobs.iter().map(fn(job) { job.name }).to_list(), ["Open.eq", "Map.same", "Map.same"])
+    assert_eq(c.jobs.iter().map(fn(job) { job.name }).to_list(), ["Open.eq", "Map.same", "Set.same"])
     assert(c.compare(pair, .Numbers)? != c.compare(pair, .Placed)?, "Floats in it differ")
     assert(c.hash(pair) is Ok(_), "each of its parts has a hash")
     let refused = Ty.Writer
@@ -60,7 +60,7 @@ test "an enum's cases are told apart by its tag" {
             Ok(nil)
         })
     })
-    assert_eq(code, Ok([.LocalGet(0), .I32(2), I32_EQ, .If(None), .LocalGet(1), .Cast(9), .Get { ty: 9, field: 1 }, .Plain(0x0b)]))
+    assert_eq(code, Ok([.LocalGet(0), .I32(2), I32_EQ, .If(None), .LocalGet(1), .Case(9), .Get { ty: 9, field: 1 }, .Plain(0x0b)]))
     let loop = made(gen, fn() { gen.until([.LocalGet(0)], fn() { Ok(nil) }) })
     assert_eq(loop, Ok([.Block(None), .Loop, .LocalGet(0), .BrIf(1), .Br(0), .Plain(0x0b), .Plain(0x0b)]))
 }

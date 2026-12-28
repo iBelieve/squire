@@ -1,0 +1,54 @@
+// Tests of numbering.sq.
+use @/module/{A_HEAP_TYPE, A_TYPE}
+
+/// A type or code that names these: what each is, and its stand-in.
+
+fn naming(all: List<(Int, Int)>) -> Code {
+    var written = bytes(0)
+    var numbers: List<U32> = []
+    for (what, stand_in) in all {
+        numbers.push(u32(written.len() << 2 | what))
+        written.push(u8(stand_in))
+    }
+    Code { bytes: written, numbers, datas: [] }
+}
+
+test "what code names is counted" {
+    let uses = Uses.new(funcs: 4, types: 5, globals: 2)
+    uses.count(naming([(A_FUNC, 3), (A_TYPE, 4), (A_HEAP_TYPE, 4), (A_GLOBAL, 1), (A_FUNC, 3), (A_FUNC, 9)]))
+    uses.count_type(4)
+    uses.count_type(99)
+    assert_eq((uses.funcs, uses.types, uses.globals, uses.next), ([0, 0, 0, 2], [0, 0, 0, 0, 3], [0, 1], [3, 3, 9]))
+    assert_eq(by_use(all: [0, 1, 2, 3], uses: uses.funcs), [3, 0, 1, 2])
+}
+
+test "the most used globals have the smallest numbers" {
+    let uses = Uses.new(funcs: 0, types: 0, globals: 5)
+    uses.count(naming([(A_GLOBAL, 4), (A_GLOBAL, 4), (A_GLOBAL, 3), (A_GLOBAL, 0)]))
+    let numbers = fn(inits: List<Code>) {
+        let globals = Numbering.globals(inits.iter().map(fn(init) { Global { ty: naming([]), init } }).to_list(), after: 2, uses)
+        (globals.order, (0..5).iter().map(fn(i) { globals.number(i).ok().unwrap_or(-1) }).to_list())
+    }
+    assert_eq(numbers([naming([]), naming([(A_FUNC, 4)]), naming([(A_GLOBAL, 1)])]), ([2, 1, 0], [0, 1, 4, 3, 2]))
+    // But one that another starts with goes before it.
+    assert_eq(numbers([naming([]), naming([]), naming([(A_GLOBAL, 2)])]), ([0, 2, 1], [0, 1, 2, 4, 3]))
+}
+
+test "types that nothing names are left out, and the rest go after what they extend" {
+    // Of the program's, 10 to 14: 11 extends 10, 12 names 13, and nothing names 14.
+    let types = [
+        Type { code: naming([]), of: None },
+        Type { code: naming([(A_TYPE, 10), (A_TYPE, 2)]), of: Some(10) },
+        Type { code: naming([(A_HEAP_TYPE, 13)]), of: None },
+        Type { code: naming([]), of: None },
+        Type { code: naming([(A_TYPE, 12)]), of: None },
+    ]
+    let uses = Uses.new(funcs: 0, types: 15, globals: 0)
+    uses.count(naming([(A_TYPE, 11), (A_TYPE, 11), (A_TYPE, 12), (A_TYPE, 1)]))
+    let numbers = Numbering.types(types, after: 10, plain: 2, uses)
+    assert_eq(numbers.order, [0, 1, 2, 3])
+    let given = [3, 10, 11, 12, 13, 15, 16].iter().map(fn(i) { numbers.number(i).ok().unwrap_or(-1) }).to_list()
+    assert_eq(given, [3, 10, 11, 12, 13, 14, 15])
+    assert_eq(numbers.number(14), Err("the module has no type or global 14"))
+    assert_eq(numbers.of_all([(12, "c"), (14, "e"), (11, "b")]), [(11, "b"), (12, "c")])
+}

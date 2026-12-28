@@ -105,6 +105,5 @@ test "a function goes in the module" {
     gen.run("fail")
     assert_eq(gen.code, [.Call(1), UNREACHABLE])
     gen.define(index)?
-    gen.locals = [Val.I64].repeat(MAX_LOCALS + 2)
-    assert(gen.define(index) is Err(_), "it has one local too many")
+    assert_eq((locals_fit(MAX_LOCALS), locals_fit(MAX_LOCALS + 1) is Err(_)), (Ok(nil), true))
 }

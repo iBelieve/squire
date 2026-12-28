@@ -9,7 +9,8 @@ use @/constants/Data
 use @/defs/Defs
 use @/notes/Note
 use @/checker/Checker
-use @/prove/{Asked, Findings, Proofs, prove}
+use @/prove/{Asked, Findings, Proofs, Proving, Round}
+use @/prove_found/Followed
 use @/tree/Stmt
 use @/world_code/{Boundary, WorldAbsent, WorldTypes}
 
@@ -44,6 +45,8 @@ pub class Kept {
     var last: Option<Part>,
     /// What the prover found in the last input, if it was asked.
     var proofs: Option<Proofs>,
+    /// The prover at work on the last input.
+    var proving: Option<Proving>,
     /// How many notes all of its inputs had, those that are kept no more too.
     var notes: Int,
     places: Places,
@@ -56,10 +59,10 @@ pub record Part {
     keepers: List<Str>,
 }
 
-pub fn Kept.new() -> Kept { Kept { before: [], last: None, proofs: None, notes: 0, places: Places { count: 0 } } }
+pub fn Kept.new() -> Kept { Kept { before: [], last: None, proofs: None, proving: None, notes: 0, places: Places { count: 0 } } }
 
 /// The same, for another session: the code is the same, not a copy.
-pub fn Kept.fork(self) -> Kept { Kept { before: self.parts(), last: None, proofs: None, notes: self.notes, places: self.places } }
+pub fn Kept.fork(self) -> Kept { Kept { before: self.parts(), last: None, proofs: None, proving: None, notes: self.notes, places: self.places } }
 
 /// An input was right: its code, its notes, and the methods of it that check rules.
 pub fn Kept.add(self, code: List<Stmt>, notes: List<Note>, keepers: List<Str>) {
@@ -69,6 +72,7 @@ pub fn Kept.add(self, code: List<Stmt>, notes: List<Note>, keepers: List<Str>) {
     self.notes += notes.len()
     self.last = Some(Part { code, keepers })
     self.proofs = None
+    self.proving = None
 }
 
 /// The inputs after the last one use it.
@@ -81,6 +85,7 @@ pub fn Kept.keep_last(self) {
 pub fn Kept.undo(self) {
     self.last = None
     self.proofs = None
+    self.proving = None
 }
 
 /// The last input.
@@ -100,9 +105,39 @@ fn Kept.defs(self, checker: Checker) -> Defs {
     defs
 }
 
+/// The prover, ready for the last input with those from before.
+fn Kept.proving(self, checker: Checker, consts: Map<Str, Data>, asked: Asked, fuel: Option<Int>) -> Proving {
+    if let Some(proving) = self.proving and proving.asked == asked {
+        return proving
+    }
+    let proving = Proving.new(checker, self.defs(checker), self.parts().iter().map(fn(part) { part.code }).to_list(), consts, asked, fuel)
+    self.proving = Some(proving)
+    proving
+}
+
+/// The first pieces of code to follow, to prove what `asked` says.
+pub fn Kept.to_follow(self, checker: Checker, consts: Map<Str, Data>, asked: Asked) -> Round { self.proving(checker, consts, asked, None).round() }
+
+/// Follow some of them (`Proving.follow`).
+pub fn Kept.follow(self, round: Round) -> List<Option<Followed>> {
+    match self.proving { Some(proving) => proving.follow(round), None => [] }
+}
+
+/// Add what `follow` gave for the last pieces, and give the next ones.
+pub fn Kept.followed(self, found: List<Option<Followed>>) -> Round {
+    match self.proving {
+        Some(proving) => {
+            proving.add(found)
+            proving.round()
+        }
+        None => Round { pieces: [], broken: [] },
+    }
+}
+
 /// Find the checks in the last input, with those from before, that are not needed.
 pub fn Kept.prove(self, checker: Checker, consts: Map<Str, Data>, asked: Asked, fuel: Option<Int> = None) -> Findings {
-    let proofs = prove(checker, self.defs(checker), self.parts().iter().map(fn(part) { part.code }).to_list(), consts, asked, fuel)
+    let proofs = self.proving(checker, consts, asked, fuel).finish()
+    self.proving = None
     self.proofs = Some(proofs)
     proofs.findings()
 }

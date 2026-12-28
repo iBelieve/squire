@@ -1185,7 +1185,7 @@
 
   ;; Lists the runtime makes.
 
-  ;; Put entry `number` in a Map's tree (`Map.search` in the prelude), at
+  ;; Put entry `number` in a Set's tree (`Set.search` in the prelude), at
   ;; the end of `path`, in the part with entry `top` on top, whose nodes are
   ;; in `t`: the entry on top of that part now. The interpreter's is
   ;; `value::graft`.

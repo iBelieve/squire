@@ -41,7 +41,7 @@ class Node {
     /// annotation.
     var suspends: Option<Why>,
     /// The effect parameters in its class, by their places in `Effects.labels`.
-    var labels: Set<Int>,
+    var labels: List<Int>,
     /// Why it must not suspend, if it must not.
     var never: Option<Never>,
 }
@@ -75,6 +75,9 @@ pub record Solved {
 }
 
 /// Why a class suspends, if it does, and the labels that reach it.
+record Reached { why: Option<Why>, labels: List<Int> }
+
+/// The same as it is worked out.
 class Reach {
     var why: Option<Why>,
     var labels: Set<Int>,
@@ -90,7 +93,7 @@ pub class Effects {
     /// The functions of the input.
     var functions: Map<Str, Provisional>,
     /// Once `solve` ran, what reaches the root of each class.
-    var solved: Option<List<Reach>>,
+    var solved: Option<List<Reached>>,
 }
 
 pub fn Effects.new() -> Effects {
@@ -99,14 +102,14 @@ pub fn Effects.new() -> Effects {
 
 pub fn Effects.fresh(self) -> Int {
     let n = self.nodes.len()
-    self.nodes.push(Node { parent: n, suspends: None, labels: Set(), never: None })
+    self.nodes.push(Node { parent: n, suspends: None, labels: [], never: None })
     n
 }
 
 /// A node for effect parameter `index` of the top-level function `owner`.
 pub fn Effects.labelled(self, owner: Str, index: Int, of_iter: Bool = false) -> Int {
     let n = self.fresh()
-    self.nodes[n].labels.insert(self.labels.len())
+    self.nodes[n].labels.push(self.labels.len())
     self.labels.push(Label { owner, index, of_iter })
     n
 }
@@ -150,7 +153,7 @@ pub fn Effects.union(self, a: Int, with: Int) {
     }
     let (into, from) = (self.nodes[root], self.nodes[other])
     from.parent = root
-    into.labels = into.labels.union(from.labels)
+    into.labels.push_all(from.labels)
     if into.suspends == None {
         into.suspends = from.suspends
     }
@@ -161,7 +164,7 @@ pub fn Effects.union(self, a: Int, with: Int) {
 
 /// A copy to check functions with whose own effects are known.
 pub fn Effects.for_trial(self) -> Effects {
-    let nodes = self.nodes.iter().map(fn(n) { Node { parent: n.parent, suspends: n.suspends, labels: n.labels.copy(), never: n.never } }).to_list()
+    let nodes = self.nodes.iter().map(fn(n) { Node { parent: n.parent, suspends: n.suspends, labels: list(n.labels), never: n.never } }).to_list()
     Effects { nodes: list(nodes), labels: list(self.labels), edges: list(self.edges), known_edges: self.known_edges.copy(), pending: [], functions: Map(), solved: None }
 }
 
@@ -212,11 +215,13 @@ pub fn Effects.solve(self) -> Result<Nil, (Str, Pos)> {
         }
     }
     for (i, node) in self.nodes.iter().enumerate() {
-        if node.parent == i and let Some(never) = node.never and let Some(label) = self.labels_of(reached[i]).first() {
+        if node.parent == i and let Some(never) = node.never and let Some(label) = self.labels_of(reached[i].done()).first() {
             return Err(("{never.why}, but {label.owner} can be passed one that suspends: write sync fn(...) for the type of its parameter", never.at))
         }
     }
-    self.solved = Some(reached)
+    // They stay for as long as the program, and there can be many labels: as a list, they take
+    // the least.
+    self.solved = Some(reached.iter().map(fn(of) { of.done() }).to_list())
     Ok(nil)
 }
 
@@ -264,7 +269,7 @@ fn Effects.follow_params(self, call: Pending, params: List<Int>, reached: List<R
 fn Effects.follow_out(self, call: Pending, out: Copied, reached: List<Reach>, why: Why) -> Bool {
     let of = reached[self.find(out.node)]
     var changed = of.why != None && self.suspend_at_call(out.copy, reached, why)
-    for label in self.labels_of(of) {
+    for label in self.labels_of(of.done()) {
         if label.owner == call.callee and let Some(param) = call.params.get(label.index) and !self.known_edges.contains((param, out.copy)) {
             self.edge(from: param, to: out.copy, why)
             changed = true
@@ -287,7 +292,7 @@ fn Effects.suspend_at_call(self, copy: Int, reached: List<Reach>, why: Why) -> B
 /// the nearest first), and the labels that reach it, through its class and
 /// calls.
 fn Effects.reach(self) -> List<Reach> {
-    let reached = self.nodes.iter().map(fn(node) { Reach { why: node.suspends, labels: node.labels.copy() } }).to_list()
+    let reached = self.nodes.iter().map(fn(node) { Reach { why: node.suspends, labels: Set.from(node.labels.iter()) } }).to_list()
     let edges = self.edges.iter().map(fn(e) { Edge { from: self.find(e.from), to: self.find(e.to), why: e.why } })
         .filter(fn(e) { e.from != e.to }).to_list()
     var changed = true
@@ -330,11 +335,13 @@ fn spread_labels(reached: List<Reach>, edges: List<Edge>) {
     }
 }
 
+fn Reach.done(self) -> Reached { Reached { why: self.why, labels: self.labels.iter().to_list() } }
+
 /// The effect parameters that reach a class.
-fn Effects.labels_of(self, reached: Reach) -> List<Label> { reached.labels.iter().map(fn(label) { self.labels[label] }).to_list() }
+fn Effects.labels_of(self, reached: Reached) -> List<Label> { reached.labels.iter().map(fn(label) { self.labels[label] }).to_list() }
 
 /// Once solved, what reaches the class of `n`.
-fn Effects.reach_of(self, n: Int) -> Option<Reach> { self.solved?.get(self.find(n)) }
+fn Effects.reach_of(self, n: Int) -> Option<Reached> { self.solved?.get(self.find(n)) }
 
 /// What the effect of the top-level function `name` turned out to be, once
 /// solved.

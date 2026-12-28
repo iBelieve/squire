@@ -7,10 +7,10 @@
 //!
 //! - It waits: it calls an async host function, such as sleeping, or a
 //!   component that is busy, and that future is not ready yet.
-//! - It is preempted: the timer interrupt advances Wasmtime's epoch, and at
-//!   its next function entry or loop header the guest yields (see
-//!   `squire-engine`). A guest that loops forever without calling anything
-//!   still shares the core.
+//! - It is preempted: the timer interrupt advances Wasmtime's epoch, and the
+//!   guest yields: where it is, or for Winch's code at its next function entry
+//!   or loop header (see `squire-engine`). A guest that loops forever
+//!   without calling anything still shares the core.
 //!
 //! The tasks that are ready are in one queue. Each core that runs the
 //! [`Scheduler`] takes the first, polls it once, and puts it at the end if it

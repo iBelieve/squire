@@ -536,16 +536,20 @@ Iter.first is pure if its arguments are
 Iter.any is pure if its arguments are
 Iter.all is pure if its arguments are
 Iter.to_list is pure if its arguments are
-Map.from is pure if its arguments are
-Map.insert is not pure: it changes self
-Map.remove is not pure: it changes self
-Map.clear is not pure: it changes self
-Map.place is not pure: it changes self
-Map.rebuild is not pure: it changes self
 Set.from is pure if its arguments are
-Set.insert is not pure: it calls Map.insert, which changes self
-Set.remove is not pure: it calls Map.remove, which changes self
-Set.clear is not pure: it calls Map.clear, which changes self
+Set.insert is not pure: it calls Set.add, which changes self
+Set.add is not pure: it changes self
+Set.remove is not pure: it calls Set.leave_out, which changes self
+Set.leave_out is not pure: it changes self
+Set.pack is not pure: it changes self
+Set.clear is not pure: it changes self
+Set.place is not pure: it changes self
+Set.rebuild is not pure: it changes self
+Map.from is pure if its arguments are
+Map.insert is not pure: it calls Set.add, which changes self
+Map.remove is not pure: it calls Set.leave_out, which changes self
+Map.pack is not pure: it changes self
+Map.clear is not pure: it calls Set.clear, which changes self
 Lock.hold is not pure: it calls __finish
 finish is not pure: it calls __finish
 first_of is not pure: it calls __stop_others

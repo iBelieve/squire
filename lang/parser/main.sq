@@ -25,10 +25,11 @@ provide Syntax {
     use @/fakes/{Import, Log}
     use @/fix/{Edit, Fix}
     use @/lexer/{Pos, SyntaxError}
-    use @/module/{Code, Func, Global, HostFunc, Names, Print, Section, Segment}
+    use @/module/{Code, Func, HostFunc, Names, Print, Section, Segment}
     use @/package/{Library, Package, Problem, Source, Sources}
     use @/property/{BrokenCall, Tried, TriedResult}
-    use @/prove/{Asked, BuiltIn, Findings, Mistake, Outcome, Shown}
+    use @/prove/{Asked, BuiltIn, Findings, Mistake, Outcome, Round, Shown}
+    use @/prove_found/{Check, Followed, Never, Seen}
     use @/purity/Pure
     use @/run_data/Values
     use @/risk/Risk
@@ -100,8 +101,20 @@ provide Syntax {
     /// Forget what the last input defined.
     fn Checker.undo(self) { self.session.undo() }
 
+    /// Get ready to prove the program last checked: gives pieces of its code to follow for that,
+    /// each by itself, which several checkers can share.
+    fn Checker.to_follow(self, asked: Asked) -> Result<Round, Str> { self.session.to_follow(asked) }
+
+    /// Follow some pieces, for `followed` of this checker or another that was given the same.
+    fn Checker.follow(self, round: Round) -> List<Option<Followed>> { self.session.follow(round) }
+
+    /// Take what `follow` gave for each of the pieces that `to_follow` or this gave last, or
+    /// nothing for one that is to be followed here, and give the next ones, until there are none.
+    fn Checker.followed(self, found: List<Option<Followed>>) -> Round { self.session.followed(found) }
+
     /// Find the checks in the program last checked that cannot fail, which `module` can
-    /// leave out then, and the contracts that are never true.
+    /// leave out then, and the contracts that are never true: what was not followed yet, this
+    /// does.
     fn Checker.prove(self, asked: Asked) -> Result<Findings, Str> { self.session.prove(asked) }
 
     /// The WebAssembly module of the program last checked.

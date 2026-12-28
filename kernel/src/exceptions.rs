@@ -48,7 +48,14 @@ extern "C" fn handle_exception(kind: u64, frame: &mut TrapFrame) {
     match kind {
         // The kernel runs on SP_EL0; 5 is an IRQ taken while handling an
         // exception, which only happens if a handler unmasks IRQs.
-        1 | 5 => crate::gic::handle_irq(),
+        1 => {
+            if crate::gic::handle_irq() {
+                crate::wasm::interrupted(frame);
+            }
+        }
+        5 => {
+            crate::gic::handle_irq();
+        }
         0 | 4 => {
             let esr = read_sysreg!(esr_el1);
             let far = read_sysreg!(far_el1);

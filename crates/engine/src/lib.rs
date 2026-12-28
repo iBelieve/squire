@@ -61,7 +61,7 @@ pub const DEVICE_TARGET: &str = "aarch64-unknown-none";
 /// of [`Tier::fingerprint`]; a unit test in `tools/mkimage` keeps it in step.
 /// The tag, not the version: a patch can change what compiled code looks
 /// like (where a GC object's fields are), and Wasmtime would not notice.
-pub const WASMTIME_TAG: &str = "squire-52.0.1";
+pub const WASMTIME_TAG: &str = "squire-52.0.1-3";
 
 /// What kind of code a component is compiled to. See the crate docs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +99,21 @@ impl Tier {
         // Squire's Wasmtime fork. Winch refuses the option, as it refuses
         // the arrays themselves.
         config.wasm_multibyte_array_access(self != Tier::Baseline);
+        if self == Tier::Optimized {
+            // The instance's context has a register of its own, so calls do not
+            // pass it on, and functions do not save it. Tail calls would
+            // leave another instance's there.
+            config.pinned_vmctx(true);
+            config.wasm_tail_call(false);
+            // The kernel interrupts this tier's code when the epoch moves on,
+            // wherever it is. The code runs without that on a host, for tests
+            // and tools, and looks for itself there.
+            config.epoch_checks(target != Some(DEVICE_TARGET));
+        }
+        // Most programs run fast enough, and all of them take room: in the boot
+        // image, in the cache of compiled code, and in memory.
+        #[cfg(feature = "compiler")]
+        config.cranelift_opt_level(wasmtime::OptLevel::SpeedAndSize);
         if let Some(target) = target {
             config.target(target)?;
         }
@@ -156,10 +171,11 @@ pub const LINEAR_MEMORY_SPARE: u64 = 1 << 20;
 fn shared() -> Config {
     let mut config = Config::new();
 
-    // The timer interrupt bumps the engine's epoch, and compiled code checks
-    // it at function entries and loop headers. When it has moved on, the
+    // The timer interrupt bumps the engine's epoch. When it has moved on, the
     // running guest yields to the kernel's scheduler: that is how guests that
-    // never call the kernel still share the CPU.
+    // never call the kernel still share the CPU. Compiled code finds out at
+    // function entries and loop headers, or the timer interrupts it
+    // (`Tier::config`).
     config.epoch_interruption(true);
 
     // Components may use the component model's async ABI (async functions,
@@ -206,5 +222,17 @@ fn shared() -> Config {
     config.gc_heap_reservation(GC_HEAP_RESERVATION);
     config.gc_heap_guard_size(GC_HEAP_GUARD);
     config.gc_heap_may_move(false);
+    // Nothing is mapped at a null reference either, so reading a field of what
+    // it refers to finds that out without a check.
+    config.gc_heap_null_guard(true);
+
+    // Tables that only help to look into native code from outside: where each
+    // instruction comes from in the WebAssembly, how a debugger of the host
+    // finds a function's caller, and names for it. A trap's backtrace has the
+    // functions' names from the WebAssembly without them. They would take
+    // more than a quarter of the room.
+    config.generate_address_map(false);
+    config.native_unwind_info(false);
+    config.debug_symbols(false);
     config
 }

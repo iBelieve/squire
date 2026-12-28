@@ -1,6 +1,6 @@
 // WebAssembly instructions, as the code generator makes them: a function's are a list of
 // `Op`s, which it can look at again and change until they are written as bytes.
-use @/module/{AS_NUMBER, Code}
+use @/module/{A_FUNC, A_GLOBAL, A_HEAP_TYPE, A_TYPE, AS_NUMBER, Code}
 
 /// The type of a value on the stack, in a local, a global or a struct's field.
 pub enum Val {
@@ -73,6 +73,9 @@ pub enum Op {
     /// Null, as a reference to this type, and a reference on the stack as one to it.
     Null(Int),
     Cast(Int),
+    /// The value of an enum on the stack as the struct of the case that it is, which nothing
+    /// extends: it is never null.
+    Case(Int),
     New(Int),
     Get { ty: Int, field: Int },
     /// Get a field smaller than an i32, as a signed or an unsigned number.
@@ -142,13 +145,11 @@ pub let ANY = -18
 pub let FUNC = -16
 
 /// Code being written.
-pub class Sink { var bytes: Bytes, var funcs: List<U32>, var datas: List<U32> }
+pub class Sink { var bytes: Bytes, var numbers: List<U32>, var datas: List<U32> }
 
-pub fn Sink.new() -> Sink { Sink { bytes: bytes(0), funcs: [], datas: [] } }
+pub fn Sink.new() -> Sink { Sink { bytes: bytes(0), numbers: [], datas: [] } }
 
 pub fn Sink.byte(self, byte: Int) { self.bytes.push(u8(byte)) }
-
-pub fn Sink.add(self, more: Bytes) { self.bytes.push_bytes(more) }
 
 /// An unsigned number: seven bits in a byte, the lowest first, with the top bit set in all
 /// but the last.
@@ -174,8 +175,38 @@ pub fn Sink.integer(self, n: Int) {
 pub fn Sink.val(self, val: Val) {
     self.byte(int(val.code()))
     if let .Ref(ty) | .Exact(ty) = val {
-        self.integer(ty)
+        self.heap_type(ty)
     }
+}
+
+/// Note that a stand-in comes next, for the number of such a thing.
+fn Sink.stand_in(self, what: Int) { self.numbers.push(u32(self.bytes.len() << 2 | what)) }
+
+/// The number of a type, after an instruction's code or in a type.
+pub fn Sink.type_number(self, ty: Int) {
+    self.stand_in(A_TYPE)
+    self.number(ty)
+}
+
+/// What a reference is to: the number of a type, or one below 0 for any of a kind.
+fn Sink.heap_type(self, ty: Int) {
+    if ty >= 0 {
+        self.stand_in(A_HEAP_TYPE)
+    }
+    self.integer(ty)
+}
+
+/// An instruction's code, and a type.
+fn Sink.typed(self, code: Int, ty: Int) {
+    self.byte(code)
+    self.type_number(ty)
+}
+
+/// An instruction that reads or writes a global.
+fn Sink.global(self, code: Int, global: Int) {
+    self.byte(code)
+    self.stand_in(A_GLOBAL)
+    self.number(global)
 }
 
 /// What a block gives.
@@ -200,10 +231,30 @@ fn Sink.numbered(self, code: Int, n: Int) {
     self.number(n)
 }
 
-/// One of the instructions for structs and arrays.
-fn Sink.gc(self, code: Int, numbers: List<Int>) {
+/// One of the instructions for structs and arrays, and its type.
+fn Sink.gc(self, code: Int, ty: Int) {
     self.byte(0xfb)
-    self.with(code, numbers)
+    self.typed(code, ty)
+}
+
+/// One that takes a reference to this type.
+fn Sink.gc_reference(self, code: Int, ty: Int) {
+    self.byte(0xfb)
+    self.byte(code)
+    self.heap_type(ty)
+}
+
+/// One for a field of a struct.
+fn Sink.field(self, code: Int, ty: Int, field: Int) {
+    self.gc(code, ty)
+    self.number(field)
+}
+
+/// A load or a store of several bytes of an array of this type, with these numbers before it.
+fn Sink.items(self, code: Int, ty: Int, first: List<Int>) {
+    self.with(code, first)
+    self.type_number(ty)
+    self.byte(0)
 }
 
 fn Sink.vector(self, code: Int) { self.numbered(code: 0xfd, n: code) }
@@ -211,7 +262,7 @@ fn Sink.vector(self, code: Int) { self.numbered(code: 0xfd, n: code) }
 /// An instruction that names a function.
 fn Sink.names(self, code: Int, func: Int) {
     self.byte(code)
-    self.funcs.push(u32(self.bytes.len()))
+    self.stand_in(A_FUNC)
     self.number(func)
 }
 
@@ -230,13 +281,16 @@ fn Sink.op(self, op: Op) {
         .LocalGet(local) => self.numbered(code: 0x20, n: local),
         .LocalSet(local) => self.numbered(code: 0x21, n: local),
         .LocalTee(local) => self.numbered(code: 0x22, n: local),
-        .GlobalGet(global) => self.numbered(code: 0x23, n: global),
-        .GlobalSet(global) => self.numbered(code: 0x24, n: global),
+        .GlobalGet(global) => self.global(code: 0x23, global),
+        .GlobalSet(global) => self.global(code: 0x24, global),
         .Call(func) => self.names(code: 0x10, func),
         .RefFunc(func) => self.names(code: 0xd2, func),
-        .CallRef(ty) => self.numbered(code: 0x14, n: ty),
+        .CallRef(ty) => self.typed(code: 0x14, ty),
         .Tabled(func) => self.names(code: AS_NUMBER, func),
-        .CallTabled(ty) => self.with(0x11, [ty, 0]),
+        .CallTabled(ty) => {
+            self.typed(code: 0x11, ty)
+            self.byte(0)
+        },
         .Block(_) | .Loop | .If(_) | .Try { .. } | .Br(_) | .BrIf(_) | .BrTable { .. } => self.control(op),
         .ZeroVector | .F64(_) | .ByteOf(_) | .Select(_) | .Memory { .. } | .LoadVector(_) | .LoadItems { .. } => self.other(op),
         _ => self.object(op),
@@ -288,9 +342,9 @@ fn Sink.other(self, op: Op) {
         // Where it loads from: an array of this type, from its item on.
         .LoadVector(ty) => {
             self.vector(0)
-            self.with(1 << 5, [ty, 0])
+            self.items(code: 1 << 5, ty, first: [])
         }
-        .LoadItems { code, ty } => self.with(code, [1 << 5, ty, 0]),
+        .LoadItems { code, ty } => self.items(code, ty, first: [1 << 5]),
         _ => {}
     }
 }
@@ -300,29 +354,34 @@ fn Sink.object(self, op: Op) {
     match op {
         .Null(ty) => {
             self.byte(0xd0)
-            self.integer(ty)
+            self.heap_type(ty)
         }
-        .Cast(ty) => {
-            self.gc(0x17, [])
-            self.integer(ty)
+        .Cast(ty) => self.gc_reference(code: 0x17, ty),
+        .Case(ty) => self.gc_reference(code: 0x16, ty),
+        .New(ty) => self.gc(code: 0, ty),
+        .ArrayLen => self.numbered(code: 0xfb, n: 0x0f),
+        .Get { ty, field } => self.field(code: 2, ty, field),
+        .GetSmall { ty, field, is_signed } => self.field(code: if is_signed { 3 } else { 4 }, ty, field),
+        .Set { ty, field } => self.field(code: 5, ty, field),
+        .Array { code, ty } => self.gc(code, ty),
+        .ArrayOf { ty, count } => {
+            self.gc(code: 8, ty)
+            self.number(count)
         }
-        .New(ty) => self.gc(0, [ty]),
-        .ArrayLen => self.gc(0x0f, []),
-        .Get { ty, field } => self.gc(2, [ty, field]),
-        .GetSmall { ty, field, is_signed } => self.gc(if is_signed { 3 } else { 4 }, [ty, field]),
-        .Set { ty, field } => self.gc(5, [ty, field]),
-        .Array { code, ty } => self.gc(code, [ty]),
-        .ArrayOf { ty, count } => self.gc(8, [ty, count]),
         .ArrayData { ty, data } => {
-            self.gc(9, [ty, data])
+            self.gc(code: 9, ty)
+            self.number(data)
             self.datas.push(u32(data))
         }
-        .ArrayCopy { to, from } => self.gc(0x11, [to, from]),
+        .ArrayCopy { to, from } => {
+            self.gc(code: 0x11, ty: to)
+            self.type_number(from)
+        }
         _ => {}
     }
 }
 
-pub fn Sink.finish(self) -> Code { Code { bytes: take(self.bytes), funcs: take(self.funcs), datas: take(self.datas) } }
+pub fn Sink.finish(self) -> Code { Code { bytes: take(self.bytes), numbers: take(self.numbers), datas: take(self.datas) } }
 
 /// The instructions `ops`, which give a value, without an `end`.
 pub fn value_code(ops: List<Op>) -> Code {
@@ -377,9 +436,9 @@ test "instructions are written as WebAssembly has them" {
     assert_eq(value_code([.ZeroVector]).bytes.len(), 18)
 }
 
-test "code says where it names functions and data" {
+test "code says where it names functions, types and data" {
     let code = function_code([.I32, .I32, .F32, .F64, .V128], [.Call(300), .RefFunc(1), .ArrayData { ty: 2, data: 5 }])
     let start = [4, 2, 0x7f, 1, 0x7d, 1, 0x7c, 1, 0x7b]
     let all = start + [0x10, 0xac, 2, 0xd2, 1, 0xfb, 9, 2, 5, 0x0b]
-    assert_eq((code.bytes, code.funcs, code.datas), (bytes(all.iter().map(u8).to_list()), [u32(10), u32(13)], [u32(5)]))
+    assert_eq((code.bytes, code.numbers, code.datas), (bytes(all.iter().map(u8).to_list()), [u32(40), u32(52), u32(16 << 2 | A_TYPE)], [u32(5)]))
 }

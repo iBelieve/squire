@@ -261,7 +261,7 @@ fn Gen.hold_cases(self, base: Int, cases: List<Case>, whole: Ty) -> Result<Nil, 
 fn Gen.hold_case(self, case: Case, whole: Ty) -> Result<Nil, Str> {
     for (field, held) in case.fields() {
         if self.c.checker.known.has_lists(held) {
-            self.emit_all([.LocalGet(0), .Cast(case.ty), .Get { ty: case.ty, field }])
+            self.emit_all([.LocalGet(0), .Case(case.ty), .Get { ty: case.ty, field }])
             self.hold_part(part: held, whole)?
         }
     }
@@ -303,7 +303,7 @@ pub fn Compiler.taken_out(self, ty: Ty) -> Result<Option<Int>, Str> {
     let val = self.shapes.val(ty)
     let share = self.share(ty)?
     let func = self.helper("taken out", ty, [val], Some(val), fn(gen) {
-        // A Map notes it on its lists, and a Set on its Map's: on the first.
+        // A Set notes it on its lists, and a Map on its Set's: on the first.
         var part = ty
         var at = 0
         while let Some(.Record { ty: struct_ty, fields }) = self.shapes.shape_of(part) {

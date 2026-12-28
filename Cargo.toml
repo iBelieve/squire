@@ -58,9 +58,9 @@ squire-store = { path = "crates/store" }
 # compiled. Every crate Squire names that the fork builds comes from it, so
 # that there is one copy of each. See SQUIRE.md on the fork's branch.
 [patch.crates-io]
-wasmtime = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.1" }
-cranelift-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.1" }
-winch-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.1" }
+wasmtime = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.1-3" }
+cranelift-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.1-3" }
+winch-codegen = { git = "https://github.com/iBelieve/wasmtime", tag = "squire-52.0.1-3" }
 
 [profile.dev]
 panic = "abort"

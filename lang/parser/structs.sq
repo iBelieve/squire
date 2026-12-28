@@ -11,8 +11,8 @@ use @/ops/{Op, Sink, Val}
 use @/types/{Ty, Width}
 
 /// Where a struct's first field is, from a multiple of 8 bytes: the copying collector of
-/// Squire's Wasmtime puts 12 bytes before it. Only how well fields fit depends on it.
-let START = 4
+/// Squire's Wasmtime puts 8 bytes before it. Only how well fields fit depends on it.
+let START = 0
 
 /// How a field is kept, if not as its value is in code.
 pub enum Kept {
@@ -85,7 +85,7 @@ pub record Layout {
 /// A layout of `fields`, the first `fixed` of them (an enum's tag) staying first.
 ///
 /// References come before numbers: Wasmtime's collector finds those among an object's
-/// first 92 bytes faster. Then, each place takes the largest field that needs no gap
+/// first 76 bytes faster. Then, each place takes the largest field that needs no gap
 /// before it.
 pub fn Layout.new(fields: List<Field>, fixed: Int) -> Layout {
     var order = (0..fixed).iter().to_list()

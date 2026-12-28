@@ -424,7 +424,7 @@ fn run_less_than(_m: Machine, args: List<Value>, at: Int, _count: Int) -> Result
     }
 }
 
-// A Map's tree: the prelude's `Map.search` and `Map.place` say what it is. Compiled programs do
+// A Set's tree: the prelude's `Set.search` and `Set.place` say what it is. Compiled programs do
 // this as `$graft` in rt.wat, which says how the tree stays balanced.
 
 /// `__graft(tree, path, number)`: put entry `number` at the end of `path`.

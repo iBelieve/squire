@@ -401,8 +401,8 @@ fn Compiler.absent_imports(self, imports: List<Absent>) {
     for one in imports {
         let vals = one.params.iter().map(fn(ty) { self.shapes.val(ty) }).to_list()
         let func = self.m.add_func(self.m.func_type(params: vals, results: [self.shapes.val(one.ret)]))
-        let (number, at, text) = self.m.text(one.message)
-        self.m.define_func(func, function_code([], [.I32(1), .GlobalSet(missing), .I32(number), .I32(at), .I32(one.message.byte_len()), .Call(text), .Call(self.m.rt("fail")), UNREACHABLE]))
+        let (number, text) = self.m.text(one.message)
+        self.m.define_func(func, function_code([], [.I32(1), .GlobalSet(missing), .I32(number), .Call(text), .Call(self.m.rt("fail")), UNREACHABLE]))
         self.host_imports.push(func)
     }
 }

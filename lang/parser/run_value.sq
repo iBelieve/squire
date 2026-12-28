@@ -223,7 +223,7 @@ pub fn Value.emptied(self) -> Value {
         .List(listed) => .List(Listed { of: Items { all: [], is_shared: false }, owns: listed.owns, is_open: false, uses: 0, walkers: 0 }),
         .Bytes(_) => bytes_value(bytes(0)),
         .Secret(of) => .Secret(of.emptied()),
-        // A Map's lists and how many keys it has, or a Set's Map.
+        // A Set's lists and how many items it has, or a Map's Set of keys and its values.
         .Object(object) => .Object(Object.new(object.shape, object.values.iter().map(Value.emptied).to_list())),
         .Integer { .. } => int_value(0),
         _ => none(),
@@ -496,20 +496,20 @@ pub fn Object.get(self, name: Str) -> Option<Value> {
 /// A key of a Map with its value, and its hash, or 0 while the Map has not worked that out.
 pub record Entry { hash_code: Int, key: Value, value: Value }
 
-/// The keys of a Map with their values, or the items of a Set, which are its Map's keys, in
-/// order. The prelude's Map keeps the hash of each in `hashes`, which is less than 0 once it
-/// is removed.
+/// The keys of a Map with their values, or the items of a Set, in order. The prelude's Set keeps the hash of each in `hashes`, which is less than 0 once it is
+/// removed, and a Map has a Set of its keys.
 pub fn Object.entries(self) -> Option<List<Entry>> {
-    let map = match self.shape.name {
-        "Map" => self,
-        "Set" => match self.get("map")? { .Object(map) => map, _ => return None },
+    let set = match self.shape.name {
+        "Map" => match self.get("keys")? { .Object(keys) => keys, _ => return None },
+        "Set" => self,
         _ => return None,
     }
-    let (.List(hashes), .List(keys), .List(values)) = (map.get("hashes")?, map.get("keys")?, map.get("values")?) else { return None }
+    let (.List(hashes), .List(keys)) = (set.get("hashes")?, set.get("items")?) else { return None }
+    let values = self.get("values")
     var found: List<Entry> = []
     for (i, code) in hashes.of.all.iter().enumerate() {
         if let .Integer { n, .. } = code and n >= 0 {
-            found.push(Entry { hash_code: n, key: keys.at(i), value: values.at(i) })
+            found.push(Entry { hash_code: n, key: keys.at(i), value: match values { Some(.List(known)) => known.at(i), _ => .Nil } })
         }
     }
     Some(found)
