@@ -1,6 +1,6 @@
 // Tests of the lists of items that two statements are compared by (items.sq), of checked
 // functions.
-use @/checks_test/{EVERY, EVERY_NEEDS, begun}
+use @/checks_test/{EVERY, EVERY_NEEDS, TASKS, begun}
 use @/checking/Session
 
 /// How many code lines two functions share, the longest run of them.
@@ -10,7 +10,7 @@ fn shared(session: Session, first: Str, second: Str) -> Int {
 }
 
 test "a function is a copy of itself, whatever it has in it" {
-    let session = begun()
+    let session = begun(more: TASKS)
     let copy = EVERY.replace(from: "fn every", to: "fn again")
     let whole = EVERY.lines().len() - 2
     assert_eq(shared(session, first: EVERY, second: copy), whole)
