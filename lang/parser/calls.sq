@@ -348,6 +348,7 @@ fn Checker.call(self, note: Note, called: Called, args: List<Expr>) -> Result<Ty
     let before = self.lent_now()
     var lent: List<Int> = []
     for (i, arg) in args.iter().enumerate() {
+        self.lends_argument(call, i)
         self.expect(arg, params[i], argument(name, i, called.slots))?
         self.start_lending(self.iter_holds(arg), to: "this call")
         if self.gives_away(call, i)? {
@@ -359,6 +360,14 @@ fn Checker.call(self, note: Note, called: Called, args: List<Expr>) -> Result<Ty
     self.call_gives(note, call, ret, lent + self.items_lent(call))
 }
 
+/// Before the argument `i` is checked: a value written there that holds others lends them, if the
+/// parameter is only lent it.
+fn Checker.lends_argument(self, call: LendingCall, i: Int) {
+    if call.owns.get(i) != Some(true) {
+        self.lends_parts(call.args[i])
+    }
+}
+
 fn Checker.lending(self, called: Called, args: List<Expr>, params: List<Ty>) -> LendingCall {
     let global = if called.is_global || self.local(called.name) is None { self.known.globals.get(called.name) } else { None }
     LendingCall { f: called.name, args, params, owns: called.owns, declared: global.map(fn(f) { f.scheme.ty }) }
@@ -368,6 +377,7 @@ fn Checker.lending(self, called: Called, args: List<Expr>, params: List<Ty>) -> 
 /// to an own one, which this gives, it stays put while the other arguments are checked.
 fn Checker.gives_away(self, call: LendingCall, i: Int) -> Result<Bool, Str> {
     if call.owns.get(i) != Some(true) {
+        self.parts_differ(call.args[i])?
         self.lend(call.args[i], call.params[i])
         return Ok(false)
     }
@@ -574,6 +584,7 @@ fn Checker.apply_method(self, note: Note, called: Called, base: Expr, base_type:
     var lent: List<Int> = []
     for (i, arg) in all.iter().enumerate() {
         if i > 0 {
+            self.lends_argument(call, i)
             self.expect(arg, params[i], argument(method, i - 1, called.slots))?
         }
         self.start_lending(self.iter_holds(arg), to: "this call")
@@ -608,6 +619,11 @@ fn Checker.built_in_method(self, note: Note, found: Builtin, base: Expr, base_ty
     var types = [base_type]
     // What a list is given is likely one of its items, and what sixteen bytes are, one of those.
     let item = match self.resolve(base_type) { .List(of) => Some(of), .U8x16 => Some(Ty.Integer(.U8)), _ => None }
+    let lends_item = found.item() is Some(_) && self.lent_var(base) is Some(_)
+    let before = self.lent_now()
+    if lends_item and let Some(i) = found.item() {
+        self.mark_lends(all[i - 1])
+    }
     for (i, arg) in all.iter().enumerate() {
         let wanted = match name { "insert" if i == 0 => Some(INT), "push_all" => Some(base_type), _ => item }
         let ty = self.expr_for(arg, wanted)?
@@ -619,6 +635,9 @@ fn Checker.built_in_method(self, note: Note, found: Builtin, base: Expr, base_ty
         self.consume(base, base_type)?
     }
     self.list_changes(name, base, all, types, found.item())?
+    if lends_item {
+        self.stop_lending(before)
+    }
     Ok(ty)
 }
 

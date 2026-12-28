@@ -312,6 +312,34 @@ test "small lists held in locals have code" {
     ])
 }
 
+test "values that lend what is in them have code" {
+    all_compile([
+        [
+            r"resource File { name: Str }",
+            r#"fn File.drop(self) { print("closing {self.name}") }"#,
+            r"record Pair { left: File, right: Option<File> }",
+            r"resource Desk { top: File, drawer: List<File> }",
+            r"fn open(name: Str) -> File { File { name } }",
+            r"fn size(files: List<File>) -> Int { files.len() }",
+            r"fn name(pair: Pair) -> Str { pair.left.name }",
+            r"fn Desk.all(self) -> lent List<File> { [self.top, self.drawer[0]] }",
+            r"fn work(d: Desk) -> Int {",
+            r#"    print(name(Pair { left: d.top, right: Some(open("c")) }), size(d.all()))"#,
+            r#"    var all: lent List<File> = [d.top, open("a")]"#,
+            r"    for file in d.drawer { all.push(file) }",
+            r#"    all.push(open("b"))"#,
+            r"    let one: lent File = d.top",
+            r"    var top: lent Option<File> = None",
+            r"    top = Some(one)",
+            r#"    if let Some(file) = top { print(file.name, size([])) }"#,
+            r"    all = []",
+            r"    size(all)",
+            r"}",
+            r#"print(work(Desk { top: open("t"), drawer: [open("d")] }))"#,
+        ],
+    ])
+}
+
 test "tasks, and functions that lend, have code" {
     all_compile([
         [

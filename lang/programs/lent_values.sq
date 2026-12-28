@@ -1,0 +1,269 @@
+// A value that is written in a call lends what is put in it, and what is made in it ends after.
+resource File { name: Str, var n: Int = 0 }
+fn File.drop(self) { print("drop {self.name}") }
+resource Table { var a: File, var b: File, var files: List<File> }
+fn make(name: Str) -> File { print("make {name}"); File { name } }
+fn table() -> Table { Table { a: make("a"), b: make("b"), files: [make("c"), make("d")] } }
+fn names(files: List<File>) -> Str { files.iter().map(fn(f) { f.name }).to_list().join(",") }
+enum Shape { Rect(Int), Image { at: Int, file: File } }
+record Two { left: File, right: File }
+fn two(t: Two) -> Str { t.left.name + t.right.name }
+fn maybe(t: Option<Two>) -> Str { match t { Some(it) => two(it), None => "none" } }
+fn shows(shapes: List<Shape>) -> Int {
+    var sum = 0
+    for shape in shapes {
+        match shape { .Rect(n) => { sum += n }, .Image { at, file } => { file.n += 1; sum += at * 10 + file.n } }
+    }
+    sum
+}
+fn count<T>(xs: List<T>) -> Int { xs.len() }
+fn Table.image(self) -> lent Shape { .Image { at: 1, file: self.a } }
+fn pick(files: List<File>) -> lent File { files[0] }
+fn each_name(files: List<File>) -> Iter<Str> { for file in files { yield file.name } }
+let t = table()
+print(names([t.a, make("e"), t.b]))
+print(maybe(Some(Two { left: t.a, right: make("f") })), two(Two { left: make("g"), right: make("h") }))
+print(count([t.b]), count([1]), count([Some(t.a), None, Some(make("i"))]))
+print(shows([t.image(), .Rect(3)]))
+for i in 0..3 { print(shows([.Rect(i), if i == 1 { .Rect(100) } else { .Image { at: i, file: t.a } }])) }
+fn go(t: Table) {
+    print(pick([t.a, make("j")]).name)
+    if true {
+        let first = pick([t.b])
+        print(first.name)
+    }
+    for name in each_name([t.a, make("k"), t.b]) { print(name) }
+    print(each_name([make("l"), t.a]).to_list())
+}
+go(t)
+print("end")
+---
+// What is lent may lose its owner before the value ends.
+resource File { name: Str, var n: Int = 0 }
+fn File.drop(self) { print("drop {self.name}") }
+resource Table { var a: File, var b: File, var files: List<File> }
+fn make(name: Str) -> File { print("make {name}"); File { name } }
+fn table() -> Table { Table { a: make("a"), b: make("b"), files: [make("c"), make("d")] } }
+fn names(files: List<File>) -> Str { files.iter().map(fn(f) { f.name }).to_list().join(",") }
+fn taken(t: Table) { print(names([t.files[{ t.files = []; 0 }], make("e")])); print("after") }
+taken(table())
+fn again(t: Table) { print(names([make("f"), t.files[{ t.files = [make("g")]; 0 }], t.files[0]])) }
+again(table())
+fn swap(t: Table, files: List<File>) { t.a = make("h"); print(names(files)) }
+fn swapped() { let u = table(); swap(table(), [u.a, u.b, u.a]) }
+swapped()
+fn kept(t: Table) {
+    let all: lent List<File> = [t.files[{ t.files = []; 0 }], make("i")]
+    print("kept", names(all))
+}
+kept(table())
+fn kept_one(t: Table) { let one: lent File = t.files[{ t.files = [make("j")]; 0 }]; print("kept", one.name) }
+kept_one(table())
+fn unused(t: Table) { let all: lent List<File> = [make("k"), t.files[{ t.files = []; 0 }]]; print("here") }
+unused(table())
+---
+// A `var` of lent items gathers them.
+resource File { name: Str, var n: Int = 0 }
+fn File.drop(self) { print("drop {self.name}") }
+resource Table { var a: File, var b: File, var files: List<File> }
+fn make(name: Str) -> File { print("make {name}"); File { name } }
+fn table() -> Table { Table { a: make("a"), b: make("b"), files: [make("c"), make("d")] } }
+fn names(files: List<File>) -> Str { files.iter().map(fn(f) { f.name }).to_list().join(",") }
+fn gather(t: Table) {
+    var all: lent List<File> = []
+    for file in t.files { all.push(file) }
+    all.push(make("e"))
+    all.insert(1, t.b)
+    print(names(all))
+    all = [make("f"), t.a]
+    print(names(all))
+}
+gather(table())
+fn early(t: Table) -> Int {
+    var all: lent List<File> = [make("g")]
+    for file in t.files { all.push(file); if file.name == "c" { return all.len() } }
+    0
+}
+print(early(table()))
+fn largest(t: Table) {
+    t.files[1].n = 5
+    var best: lent File = t.a
+    for file in t.files { if file.n > best.n { best = file } }
+    best.n += 1
+    print(best.name, t.files[1].n)
+}
+largest(table())
+fn last(t: Table) {
+    var top: lent Option<File> = None
+    for i in 0..3 {
+        top = Some(if i == 0 { t.a } else { t.files[i - 1] })
+        print(top is Some(_))
+    }
+    match top { Some(file) => print(file.name), None => {} }
+    if true { top = None }
+    print(top is None)
+    let late = make("h")
+    top = Some(late)
+    print("end")
+}
+last(table())
+---
+// `let` names a value that lends.
+resource File { name: Str, var n: Int = 0 }
+fn File.drop(self) { print("drop {self.name}") }
+resource Table { var a: File, var b: File, var files: List<File> }
+fn make(name: Str) -> File { print("make {name}"); File { name } }
+fn table() -> Table { Table { a: make("a"), b: make("b"), files: [make("c"), make("d")] } }
+fn names(files: List<File>) -> Str { files.iter().map(fn(f) { f.name }).to_list().join(",") }
+fn nested(lists: List<List<File>>) -> List<Str> { lists.iter().map(fn(files) { names(files) }).to_list() }
+fn open(name: Str) -> List<File> { [make(name)] }
+fn go(t: Table) {
+    defer { print("deferred") }
+    let one: lent List<File> = [t.b]
+    let same: lent List<File> = one
+    print(nested([same, [t.a, make("e")], t.files, [make("f")]]))
+    let lists: lent List<List<File>> = [open("g"), t.files, open("h")]
+    print(lists.len(), names(lists[0]))
+    let some: lent List<File> = if t.a.n == 0 { [make("i"), t.b] } else { [t.a] }
+    for file in some { print(file.name) }
+    for i in 0..2 { let file: lent File = if i == 0 { t.a } else { t.files[1] }; print(file.name) }
+    let pair: lent (Int, File) = (1, t.a)
+    let (n, file) = pair
+    print(n, file.name)
+}
+go(table())
+---
+// Functions give lists of what they are lent.
+resource File { name: Str, var n: Int = 0 }
+fn File.drop(self) { print("drop {self.name}") }
+resource Table { var a: File, var b: File, var files: List<File> }
+fn make(name: Str) -> File { print("make {name}"); File { name } }
+fn table() -> Table { Table { a: make("a"), b: make("b"), files: [make("c"), make("d")] } }
+fn names(files: List<File>) -> Str { files.iter().map(fn(f) { f.name }).to_list().join(",") }
+fn Table.with(self, file: File) -> lent (Int, List<File>) { (3, [self.a, file]) }
+fn Table.good(self, is_good: Bool) -> lent Result<List<File>, Str> { if !is_good { return Err("no") }; Ok([self.a, make("e")]) }
+fn Table.large(self) -> lent List<File> { var large: lent List<File> = []; for file in self.files { if file.n > 1 { large.push(file) } }; large }
+fn look(t: Table, is_good: Bool) -> Result<Int, Str> {
+    print(names(t.good(is_good)?))
+    let files = t.good(true)?
+    print("got")
+    Ok(files.len())
+}
+fn go(t: Table) {
+    let file = make("f")
+    let (n, files) = t.with(file)
+    print(n, names(files))
+}
+go(table())
+print(look(table(), true), look(table(), false))
+let t = table()
+print(names(t.large()))
+t.files[1].n = 2
+print(names(t.large()))
+---
+// A resource that is written in a call owns what is in it.
+resource File { name: Str, var n: Int = 0 }
+fn File.drop(self) { print("drop {self.name}") }
+resource Table { var a: File, var b: File, var files: List<File> }
+fn make(name: Str) -> File { print("make {name}"); File { name } }
+fn table() -> Table { Table { a: make("a"), b: make("b"), files: [make("c"), make("d")] } }
+fn names(files: List<File>) -> Str { files.iter().map(fn(f) { f.name }).to_list().join(",") }
+resource Pool { var one: File, tables: List<Table> }
+fn see(pool: Pool) -> Str { pool.one.name + pool.tables.iter().map(fn(t) { names(t.files) }).to_list().join(";") }
+fn all(pools: List<Pool>) -> Str { pools.iter().map(see).to_list().join("|") }
+print(see(Pool { one: make("e"), tables: [table()] }))
+let pool = Pool { one: make("f"), tables: [] }
+print(all([Pool { one: make("g"), tables: [] }, pool]))
+fn go(pool: Pool) {
+    var pools: lent List<Pool> = [Pool { one: make("h"), tables: [] }]
+    var other: lent Pool = pool
+    pools.push(other)
+    let last = Pool { one: make("i"), tables: [] }
+    other = last
+    print(other.one.name, all(pools))
+}
+go(pool)
+---
+// Other names for what is lent.
+resource File { name: Str, var n: Int = 0 }
+fn File.drop(self) { print("drop {self.name}") }
+resource Table { var a: File, var b: File, var files: List<File> }
+fn make(name: Str) -> File { print("make {name}"); File { name } }
+fn table() -> Table { Table { a: make("a"), b: make("b"), files: [make("c"), make("d")] } }
+fn names(files: List<File>) -> Str { files.iter().map(fn(f) { f.name }).to_list().join(",") }
+resource Log { name: Str, var lines: List<Str>, var file: File }
+fn Log.drop(self) { print("log {self.name} ends") }
+fn log(name: Str) -> Log { Log { name, lines: [], file: make(name) } }
+fn count<T>(xs: List<T>) -> Int { xs.len() }
+fn all<T>(xs: List<T>) -> Int { var each: lent List<T> = []; for x in xs { each.push(x) }; count(each) }
+fn go(a: Log, b: Log) {
+    var now: lent Log = a
+    now.lines.push("one")
+    if true {
+        let first: lent Log = now
+        now = b
+        print(first.name, first.lines, now.name)
+    }
+    now.lines.push("two")
+    now.file = make("e")
+    let old = replace(now.file, make("f"))
+    print(now.name, now.lines, old.name)
+}
+fn gather(a: Log, b: Log) {
+    var logs: lent List<Log> = [a]
+    logs.push(b)
+    logs[0].lines.push("three")
+    logs[1].lines = []
+    logs[1].file = make("g")
+    print(a.lines, b.lines, b.file.name, all(logs), all([1, 2, 3]))
+}
+fn longest(t: Table) -> lent File {
+    var best: lent File = t.a
+    for file in t.files {
+        let both: lent List<File> = [best, file]
+        print(names(both))
+        if file.n >= best.n { best = file }
+    }
+    best
+}
+let (a, b) = (log("a"), log("b"))
+go(a, b)
+gather(a, b)
+let t = table()
+print(longest(t).name)
+---
+// Tasks that wait in turn are lent the same values.
+resource File { name: Str, var n: Int = 0 }
+fn File.drop(self) { print("drop {self.name}") }
+resource Table { var a: File, var b: File, var files: List<File> }
+fn make(name: Str) -> File { print("make {name}"); File { name } }
+fn table() -> Table { Table { a: make("a"), b: make("b"), files: [make("c"), make("d")] } }
+fn names(files: List<File>) -> Str { files.iter().map(fn(f) { f.name }).to_list().join(",") }
+fn slow(files: List<File>, s: Str) -> Int { print("{s} starts"); await yield_now(); print(s, names(files)); files.len() }
+fn go(t: Table) {
+    print(await at_once([fn() { await slow([t.b, make("e")], "one") }, fn() { await slow([t.b, t.a], "two") }]))
+    var all: lent List<File> = [t.b]
+    all.push(make("f"))
+    print(await at_once([fn() { await slow(all, "three") }, fn() { await slow(all, "four") }]))
+}
+await go(table())
+print("end")
+---
+// A `drop` that fails while values are lent: what was made for them stays.
+resource File { name: Str, var n: Int = 0 }
+fn File.drop(self) { print("drop {self.name}") }
+resource Table { var a: File, var b: File, var files: List<File> }
+fn make(name: Str) -> File { print("make {name}"); File { name } }
+fn table() -> Table { Table { a: make("a"), b: make("b"), files: [make("c"), make("d")] } }
+fn names(files: List<File>) -> Str { files.iter().map(fn(f) { f.name }).to_list().join(",") }
+fn risky(files: List<File>) { print(names(files)); if files.len() > 1 { assert(false, "too many") } }
+resource Guard { t: Table }
+fn Guard.drop(self) {
+    var all: lent List<File> = []
+    all.push(self.t.a)
+    risky(all)
+    all.push(make("lost"))
+    risky(all)
+}
+fn go() { let one = Guard { t: table() }; let two = Guard { t: table() }; print("x") }
+go()

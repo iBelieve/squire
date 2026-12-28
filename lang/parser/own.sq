@@ -2,6 +2,8 @@
 // lists_handed.sq.
 use @/borrowing/{borrowed_change, borrowed_move}
 use @/checker/Checker
+use @/kept_loans/LoanUse
+use @/lent_values/Touch
 use @/lexer/Pos
 use @/lists_handed/{Dest, Snapshots}
 use @/loans/{LendingCall, LentPlace}
@@ -68,6 +70,10 @@ pub class LoopMoves {
     var names_again: Snapshots,
     /// The places of the lists that it changes.
     var places_changed: List<Place>,
+    /// What it did with resources that a loan of them forbids.
+    var touched: List<Touch>,
+    /// How it used loans that a `var` had.
+    var loan_uses: List<LoanUse>,
 }
 
 // Moves.
@@ -88,6 +94,13 @@ pub fn Checker.consume(self, expr: Expr, ty: Ty) -> Result<Nil, Str> { self.cons
 pub fn Checker.consume_to(self, dest: Dest, expr: Expr, ty: Ty) -> Result<Nil, Str> {
     if let Some(lent) = self.lent_to(expr) {
         return Err("this function uses {lent}, a list lent to the function around it, so it cannot be kept: copy the list first (let copy = list({lent})) and use the copy in it")
+    }
+    if expr.note.lends && !expr.note.is_result && self.may_be_resource(ty) {
+        self.lend_part(expr, ty)?
+        if dest == .Through {
+            self.leaves_block(expr)?
+        }
+        return if self.is_affine(ty) { Ok(nil) } else { self.hand_on(dest, expr, ty) }
     }
     if self.is_affine(ty) {
         return if self.moves_loan(expr, ty, through: dest == .Through)? { Ok(nil) } else { self.consume_resource(expr, ty) }
@@ -239,7 +252,7 @@ fn Checker.lent_to_one(self, expr: Expr) -> Option<Str> {
 // Lending.
 
 /// Fail with `problem` if `ty`, which may not be known yet, is or holds a resource.
-fn Checker.if_resource(self, ty: Ty, problem: Str) -> Result<Nil, Str> {
+pub fn Checker.if_resource(self, ty: Ty, problem: Str) -> Result<Nil, Str> {
     if self.is_affine(ty) {
         return Err(problem)
     }
@@ -253,7 +266,10 @@ fn Checker.if_resource(self, ty: Ty, problem: Str) -> Result<Nil, Str> {
 /// the code being checked, like a match's arm: what that names would change under it.
 pub fn Checker.not_lent_place(self, place: Option<Place>, ty: Ty, how: Str) -> Result<Nil, Str> {
     let Some(changed) = place else { return Ok(nil) }
-    for lent in self.lent_places.iter().filter(fn(one) { one.place.overlaps(changed) }) {
+    self.touches(changed, ty, how, is_passed: false)?
+    // A `var` is given another loan: the places of the one that it had stay as they are.
+    let all = if changed.fields.len() == 0 { [changed] } else { self.unnamed(changed) }
+    for lent in self.unnamed_loans().iter().filter(fn(one) { all.iter().any(fn(at) { one.place.overlaps(at) }) }) {
         self.if_resource(if lent.is_by_call() { ty } else { lent.ty }, lent.problem(changed, how))?
     }
     let is_around = fn(object: Place) { changed.fields.len() <= object.fields.len() && changed.overlaps(object) }
@@ -313,8 +329,10 @@ pub fn Checker.lent_once(self, call: LendingCall, before: Int) -> Result<Nil, St
     }
     // Nor what holds a place lent to the match arm being checked: the call could
     // change that place under the arm.
-    for (_, place) in places {
-        for lent in self.lent_places.iter().filter(fn(one) { one.is_reached_by(place) }) {
+    for (i, place) in places {
+        self.touches(place, call.params[i], how: "passed to {f}", is_passed: true)?
+        let all = self.unnamed(place)
+        for lent in self.unnamed_loans().iter().filter(fn(one) { all.iter().any(fn(at) { one.is_reached_by(at) }) }) {
             self.if_resource(lent.ty, lent.problem(place, "passed to {f}", is_named: true))?
         }
         let holds = fn(object: Place) { place.fields.len() < object.fields.len() && place.overlaps(object) }
@@ -327,7 +345,8 @@ pub fn Checker.lent_once(self, call: LendingCall, before: Int) -> Result<Nil, St
 }
 
 /// Fail if `a` and `b`, which are both passed to `f`, are or may be one resource, or one inside the other.
-fn Checker.not_both(self, a: Place, b: Place, f: Str) -> Result<Nil, Str> {
+pub fn Checker.not_both(self, a: Place, b: Place, f: Str) -> Result<Nil, Str> {
+    self.uses_both(a, b, f)
     if a.overlaps(b) {
         let outer = if a.fields.len() <= b.fields.len() { a } else { b }
         return Err("{outer.shown()} is passed to {f} twice: a resource is lent to one parameter at a time")
@@ -433,6 +452,7 @@ pub fn Checker.item_lender(self, expr: Expr) -> Result<Option<Lender>, Str> {
 /// class's `var` field. A `let` means the list in it never changes, through that name or
 /// any other. A list that is not in a place (made just now) may change.
 pub fn Checker.list_may_change(self, expr: Expr) -> Result<Nil, Str> {
+    self.not_in_lent_var(expr)?
     if let Some(problem) = self.list_frozen(expr)? {
         return Err(problem)
     }
@@ -583,6 +603,9 @@ pub fn Checker.not_walked(self, expr: Expr) -> Result<Nil, Str> {
 pub fn Checker.list_changes(self, name: Str, target: Expr, args: List<Expr>, types: List<Ty>, item: Option<Int>) -> Result<Nil, Str> {
     let gives_item = ["pop", "pop_first"].contains(name)
     let is_changed = gives_item || ["push", "push_all", "insert"].contains(name)
+    if let Some(i) = item and self.lent_var(target) is Some(_) {
+        return self.push_lent(target, item: args[i - 1], types[i])
+    }
     if is_changed || ["push_str", "push_bytes", "set_be", "set_le", "set_bytes"].contains(name) {
         self.list_may_change(target)?
         // The item is a use of its own.

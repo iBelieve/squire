@@ -161,6 +161,9 @@ fn Checker.let_one(self, name: Str, written: Option<Type>, value: Expr, is_var: 
     if name == "_" && value.kind is .Start(_) {
         return Err(STOPS_AT_ONCE)
     }
+    if let Some(.Lent(of)) = written {
+        return self.let_with_lent_type(name, of, value, is_var)
+    }
     let ty = self.type_of_let(name, written, value)?
     if self.can_name_loan(name, value, ty, is_var)? {
         self.define(name, ty, .Let)?
@@ -176,14 +179,7 @@ fn Checker.let_one(self, name: Str, written: Option<Type>, value: Expr, is_var: 
         self.consume_to(.Let, value, ty)?
     }
     self.keeps_no_held(name, value)?
-    if (self.resolve(ty) is .Iter { .. }) {
-        if is_var {
-            return Err("{name} is an Iter, used once, so it cannot be a var: let {name} = ...")
-        }
-        if self.scopes.len() == 0 {
-            return Err("{name} would be a global Iter, but an Iter is used where it is made: use it in the same statement")
-        }
-    }
+    self.not_kept_iter(name, ty, is_var)?
     // `old(x)`: no name in the source is like it.
     if name.contains("(") {
         self.only_looks(value)?
@@ -201,6 +197,28 @@ fn Checker.let_one(self, name: Str, written: Option<Type>, value: Expr, is_var: 
     }
     if let (Some(_), Some((_, local))) = (uses_lent, self.local(name)) {
         local.uses_lent = uses_lent
+    }
+    Ok(nil)
+}
+
+/// `let name: lent of = value`, or a `var`.
+fn Checker.let_with_lent_type(self, name: Str, of: Type, value: Expr, is_var: Bool) -> Result<Nil, Str> {
+    let ty = self.written_type(of)?
+    self.can_be_lent(ty)?
+    // What a type parameter stands for is lent only if it is a resource, which is checked by itself.
+    if self.is_affine(ty) { self.let_lent(name, ty, value, is_var) } else { self.let_one(name, Some(of), value, is_var) }
+}
+
+/// Fail if `name` would keep an Iter for longer than its one use.
+fn Checker.not_kept_iter(self, name: Str, ty: Ty, is_var: Bool) -> Result<Nil, Str> {
+    if !(self.resolve(ty) is .Iter { .. }) {
+        return Ok(nil)
+    }
+    if is_var {
+        return Err("{name} is an Iter, used once, so it cannot be a var: let {name} = ...")
+    }
+    if self.scopes.len() == 0 {
+        return Err("{name} would be a global Iter, but an Iter is used where it is made: use it in the same statement")
     }
     Ok(nil)
 }
@@ -271,7 +289,7 @@ fn Checker.return_type(self, value: Option<Expr>) -> Result<Ty, Str> {
     if let Some(given) = value {
         f.returns = true
         if f.lends {
-            given.mark_result()
+            self.mark_result(given)
         }
         self.expect(given, f.ret, "the returned value")?
         self.consume(given, f.ret)?
@@ -355,6 +373,9 @@ fn Checker.assign_variable(self, target: Expr, op: Option<Op>, value: Expr) -> R
         Some(.Let) => return Err("{name} cannot change: define it with var {name} = ... to make it a variable"),
         Some(.Fn) => return Err("{name} is a function: redefine it with fn"),
         None => return Err("{name} is not defined: var {name} = ... defines it"),
+    }
+    if op is None and let Some((depth, local)) = self.lent_var(target) {
+        return self.assign_lent(target, name, depth, local, value)
     }
     // Assigning a variable that was moved fills it again, but not before the value, which may use it, is there.
     let key = (match self.local(name) { Some((at, _)) => at, None => 0 }, name)

@@ -251,6 +251,8 @@ interface tickets {
     /// Gives its number, `after` ticks later.
     number: async func(after: u32) -> u32;
   }
+  /// Gives the numbers of `all`, added, `after` ticks later.
+  numbers: async func(all: list<borrow<ticket>>, after: u32) -> u32;
 }
 
 interface tasker {

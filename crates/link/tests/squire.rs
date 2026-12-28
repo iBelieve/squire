@@ -251,6 +251,24 @@ fn Kept.push(self, own buffer: Memory.SharedBuffer) { self.buffers.push(buffer) 
 fn Kept.pop(self) -> Memory.SharedBuffer { self.buffers.pop() }
 
 provide Keeper {
+    /// Part of a picture: an image's pixels are lent.
+    enum Shape { Fill(U8), Image { at: U32, pixels: Memory.SharedBuffer } }
+
+    /// What is in `shapes`, and then an image of it in each image.
+    fn draw(shapes: List<Shape>) -> Str {
+        var said: List<Str> = []
+        for shape in shapes {
+            match shape {
+                .Fill(shade) => said.push("fill {shade}"),
+                .Image { at, pixels } => {
+                    said.push("{pixels.read(offset: u32(0), len: pixels.size()).iter().to_list()} at {at}")
+                    pixels.write(offset: u32(0), bytes([u8(shapes.len())]))
+                }
+            }
+        }
+        said.join(", ")
+    }
+
     /// Write `value` in all of `buffer`, which is lent.
     fn fill(buffer: Memory.SharedBuffer, value: U8) -> Result<Nil, Str> {
         buffer.write(offset: u32(0), bytes([value].repeat(int(buffer.size()))))
@@ -291,6 +309,15 @@ provide Reader {
         Ok(shown(buffer))
     }
 
+    /// Lend buffers in a list of shapes, one of them twice, and one that is made there.
+    fn draw() -> Result<Str, Str> {
+        let one = Memory.allocate(u32(1))?
+        let two = Memory.allocate(u32(2))?
+        let first = draw_all([one, two, one])
+        let second = Keeper.draw([.Image { at: u32(9), pixels: two }, .Image { at: u32(8), pixels: Memory.allocate(u32(1))? }])
+        Ok("{first}; {second}; {shown(one)} {shown(two)}")
+    }
+
     /// Hand over a buffer that says `text`, and get it back.
     fn hand_over(text: Str) -> Result<Str, Str> {
         let buffer = Memory.allocate(u32(text.byte_len()))?
@@ -310,6 +337,14 @@ provide Reader {
         let why = match Keeper.crash(given: Memory.allocate(u32(5))?, lent) { Ok(_) => "nothing", Err(e) => e }
         Ok("{why}; {shown(lent)}")
     }
+}
+
+fn draw_all(buffers: List<Memory.SharedBuffer>) -> Str {
+    var shapes: lent List<Keeper.Shape> = [.Fill(u8(5))]
+    for (i, pixels) in buffers.iter().enumerate() {
+        shapes.push(.Image { at: u32(i), pixels })
+    }
+    Keeper.draw(shapes)
 }
 
 fn shown(buffer: Memory.SharedBuffer) -> Str {
@@ -914,6 +949,9 @@ fn buffers_cross_links_by_handle() {
             type Number = std::result::Result<u32, String>;
             let lent: Text = sharer.call("lend", (4u32,)).await?;
             assert_eq!(lent, Ok("8,1,2,8".into()));
+            let drawn: Text = sharer.call("draw", ()).await?;
+            let first = "fill 5, [0] at 0, [0, 0] at 1, [4] at 2";
+            assert_eq!(drawn, Ok(format!("{first}; [4, 0] at 9, [0] at 8; 4 2,0")));
             let back: Text = sharer.call("hand-over", ("AB",)).await?;
             assert_eq!(back, Ok("1 65,66 0,0".into()));
             assert_eq!(alive(), 2);

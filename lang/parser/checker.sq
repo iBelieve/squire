@@ -13,6 +13,7 @@ use @/effects/{Solved, Why}
 use @/generic/Instance
 use @/literals/{Literal, UnknownResult}
 use @/lists_handed/{HandedOn, NO_SNAPSHOTS, Snapshots}
+use @/kept_loans/KeptLoan
 use @/loans/{LentPlace, LoanNote}
 use @/own/{LentMove, LoopMoves, UnsureMix, UnsureUse}
 use @/places/Place
@@ -231,6 +232,8 @@ pub class Checker {
     var borrowers: Map<Pos, Borrower>,
     /// What is lent to the arms, loops, Iters and blocks being checked.
     var lent_places: List<LentPlace>,
+    /// What the names with a `lent` type have of it, until their blocks end.
+    var kept_loans: List<KeptLoan>,
     /// The resources a field of which is being given the value being checked.
     var changing: List<Place>,
     /// The lists that the loops being checked walk, with the depth of the variable's
@@ -349,6 +352,7 @@ pub fn Checker.new() -> Checker {
         lent_functions: Map(),
         borrowers: Map(),
         lent_places: [],
+        kept_loans: [],
         changing: [],
         walked: [],
         lent_moves: [],

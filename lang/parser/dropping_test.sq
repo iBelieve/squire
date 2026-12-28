@@ -13,6 +13,17 @@ test "a resource and what holds one drop" {
     assert_eq((c.drop(.Bool), c.drop(function([], ret: .Nil))), (Err("a Bool is not a reference"), Err("a fn() holds no resource")))
 }
 
+test "all that is in a list can be in use" {
+    let gen = gen_with("resource File {{ n: Int }}\nresource Disk {{ all: List<File> }}")?
+    let c = gen.c
+    let files = Ty.List(.Named { name: "File", args: [] })
+    let all = c.use_all(.Tuple([.List(files), .Bool]))
+    assert_eq(all is Ok(_), true)
+    // For the tuple, the two kinds of list, and the file.
+    assert_eq(c.helpers.keys().filter(fn(key) { key.0 == "use all" }).count(), 4)
+    assert_eq(c.use_all(.Bool), Err("a Bool holds no resource"))
+}
+
 test "what is owed is kept in a list" {
     let c = small_gen().c
     let both = [c.owe(), c.settle()]

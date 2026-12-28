@@ -1,0 +1,337 @@
+make a
+make b
+make c
+make d
+make e
+drop e
+a,e,b
+make f
+drop f
+make g
+make h
+drop h
+drop g
+af gh
+make i
+drop i
+1 1 3
+14
+2
+101
+25
+make j
+drop j
+a
+b
+make k
+a
+k
+b
+drop k
+make l
+drop l
+["l", "a"]
+end
+drop c
+drop d
+drop b
+drop a
+---
+make a
+make b
+make c
+make d
+drop d
+make e
+drop c
+drop e
+c,e
+after
+drop b
+drop a
+make a
+make b
+make c
+make d
+make f
+make g
+drop d
+drop f
+drop c
+f,c,g
+drop g
+drop b
+drop a
+make a
+make b
+make c
+make d
+make a
+make b
+make c
+make d
+make h
+drop a
+a,b,a
+drop c
+drop d
+drop b
+drop h
+drop c
+drop d
+drop b
+drop a
+make a
+make b
+make c
+make d
+drop d
+make i
+kept c,i
+drop c
+drop i
+drop b
+drop a
+make a
+make b
+make c
+make d
+make j
+drop d
+kept c
+drop c
+drop j
+drop b
+drop a
+make a
+make b
+make c
+make d
+make k
+drop d
+here
+drop k
+drop c
+drop b
+drop a
+---
+make a
+make b
+make c
+make d
+make e
+c,b,d,e
+make f
+drop e
+f,a
+drop f
+drop c
+drop d
+drop b
+drop a
+make a
+make b
+make c
+make d
+make g
+drop g
+drop c
+drop d
+drop b
+drop a
+2
+make a
+make b
+make c
+make d
+d 6
+drop c
+drop d
+drop b
+drop a
+make a
+make b
+make c
+make d
+true
+true
+true
+d
+true
+make h
+end
+drop h
+drop c
+drop d
+drop b
+drop a
+---
+make a
+make b
+make c
+make d
+make e
+make f
+drop e
+drop f
+["b", "a,e", "c,d", "f"]
+make g
+make h
+3 g
+make i
+i
+b
+a
+d
+1 a
+drop i
+drop g
+drop h
+deferred
+drop c
+drop d
+drop b
+drop a
+---
+make a
+make b
+make c
+make d
+make f
+3 a,f
+drop f
+drop c
+drop d
+drop b
+drop a
+make a
+make b
+make c
+make d
+make e
+drop e
+a,e
+make e
+got
+drop e
+drop c
+drop d
+drop b
+drop a
+make a
+make b
+make c
+make d
+drop c
+drop d
+drop b
+drop a
+Ok(2) Err("no")
+make a
+make b
+make c
+make d
+
+d
+drop c
+drop d
+drop b
+drop a
+---
+make e
+make a
+make b
+make c
+make d
+drop c
+drop d
+drop b
+drop a
+drop e
+ec,d
+make f
+make g
+drop g
+g|f
+make h
+make i
+i h|f
+drop i
+drop h
+drop f
+---
+make a
+make b
+a ["one"] b
+make e
+drop b
+make f
+b ["two"] e
+drop e
+make g
+drop f
+["one", "three"] [] g 2 3
+make a
+make b
+make c
+make d
+a,c
+c,d
+d
+log a ends
+drop a
+log b ends
+drop g
+drop c
+drop d
+drop b
+drop a
+---
+make a
+make b
+make c
+make d
+make e
+one starts
+two starts
+one b,e
+drop e
+two b,a
+[2, 2]
+make f
+three starts
+four starts
+three b,f
+four b,f
+[2, 2]
+drop f
+drop c
+drop d
+drop b
+drop a
+end
+---
+make a
+make b
+make c
+make d
+make a
+make b
+make c
+make d
+x
+a
+make lost
+a,lost
+drop c
+drop d
+drop b
+drop a
+a
+make lost
+a,lost
+drop c
+drop d
+drop b
+drop a
+error: assert: too many

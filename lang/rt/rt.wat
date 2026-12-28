@@ -95,7 +95,10 @@
     ;; Whether it is done, and for one that `start` started, what it gave (a
     ;; number in a box).
     (field $ended (mut i32))
-    (field $given (mut anyref))))
+    (field $given (mut anyref))
+    ;; As it waits for a call of the host's: the resources in the lists that
+    ;; the call was lent, which stay until it is over ($keep_items).
+    (field $items (mut eqref))))
   (type $tasks (array (mut (ref null $task))))
   ;; How a task, and those it waits for, are to stop: the first that was
   ;; asked; how many nanoseconds their `defer`s can take; the task that ends
@@ -221,6 +224,8 @@
   ;; `OwedList`): each list and its length. What its owner is done with
   ;; while something still uses it, and what a drop has left to drop; and
   ;; the first failure of that drop.
+  (global $owed_new (mut (ref null $owed_list)) (ref.null $owed_list))
+  (global $owed_new_len (mut i32) (i32.const 0))
   (global $owed_unowned (mut (ref null $owed_list)) (ref.null $owed_list))
   (global $owed_unowned_len (mut i32) (i32.const 0))
   ;; Only the seed (`../parser/seed.wasm`) uses these two: it is from when
@@ -1827,7 +1832,7 @@
       (global.get $call) (ref.null $task) (ref.null $task) (ref.null $task)
       (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
       (ref.null eq) (i32.const 0) (ref.null eq) (i32.const 0) (i32.const 0)
-      (ref.null any)))
+      (ref.null any) (ref.null eq)))
     (if (i32.eqz (ref.is_null (local.get $parent)))
       (then
         (if (ref.is_null (struct.get $task $kids (local.get $parent)))
@@ -1875,29 +1880,100 @@
     (array.set $used (global.get $lent) (global.get $lent_len) (ref.null eq))
     (call $given_up (local.get $x)))
 
+  ;; What was lent since `$lent_len` was `n`, the running task's call of the
+  ;; host's uses: the lists that has them can change before it is over.
+  (func $keep_items (param $n i32)
+    (local $items (ref null $used))
+    (local.set $items (array.new_default $used (i32.sub (global.get $lent_len) (local.get $n))))
+    (array.copy $used $used (local.get $items) (i32.const 0)
+      (global.get $lent) (local.get $n) (array.len (local.get $items)))
+    (struct.set $task $items (global.get $current) (local.get $items)))
+
+  ;; That call is over.
+  (func $end_items
+    (local $items (ref null $used)) (local $i i32)
+    (local.set $items (ref.cast (ref null $used) (struct.get $task $items (global.get $current))))
+    (if (ref.is_null (local.get $items)) (then (return)))
+    (struct.set $task $items (global.get $current) (ref.null eq))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (array.len (local.get $items))))
+        (call $unlend (array.get $used (local.get $items) (local.get $i)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next))))
+
   ;; A failure is caught: what the code that failed lent, it uses no more.
   ;; `n` is `$lent_len` from before it, but it may have ended a loan from then.
   (func $caught (param $n i32)
     (if (i32.lt_u (local.get $n) (global.get $lent_len))
       (then (global.set $lent_len (local.get $n))))
+    (call $forget_new)
     (global.set $may_drop (i32.const 1)))
 
-  ;; Something is done with the resource, or list of them, `x`: note it if
-  ;; that waits to drop, and nothing else uses it.
-  (func $given_up (param $x eqref)
-    (local $i i32)
-    (local.set $i (global.get $owed_unowned_len))
+  ;; Code failed. What it made to lend never drops, like all that it had.
+  (func $forget_new
+    (local $i i32) (local $kept i32) (local $one (ref null $owed))
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $i) (global.get $owed_new_len)))
+        (local.set $one (array.get $owed_list (global.get $owed_new) (local.get $i)))
+        (array.set $owed_list (global.get $owed_new) (local.get $i) (ref.null $owed))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $next (i32.eqz (call $is_used (ref.cast eqref (struct.get $owed $value (local.get $one))))))
+        (array.set $owed_list (global.get $owed_new) (local.get $kept) (local.get $one))
+        (local.set $kept (i32.add (local.get $kept) (i32.const 1)))
+        (br $next)))
+    (global.set $owed_new_len (local.get $kept)))
+
+  ;; Where `x` is in the first `n` of a list of what is owed; or -1.
+  (func $owed_at (param $x eqref) (param $all (ref null $owed_list)) (param $n i32) (result i32)
     (block $none
       (loop $look
-        (br_if $none (i32.eqz (local.get $i)))
-        (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+        (br_if $none (i32.eqz (local.get $n)))
+        (local.set $n (i32.sub (local.get $n) (i32.const 1)))
         (br_if $look
           (i32.eqz (ref.eq
-            (ref.cast eqref (struct.get $owed 0
-              (array.get $owed_list (global.get $owed_unowned) (local.get $i))))
-            (local.get $x)))))
-      (if (i32.eqz (call $is_used (local.get $x)))
-        (then (global.set $may_drop (i32.const 1))))))
+            (ref.cast eqref (struct.get $owed $value
+              (array.get $owed_list (local.get $all) (local.get $n))))
+            (local.get $x))))
+        (return (local.get $n))))
+    (i32.const -1))
+
+  ;; Something is done with the resource, or list of them, `x`: note it if
+  ;; that waits to drop, or was made to be lent, and nothing else uses it.
+  (func $given_up (param $x eqref)
+    (local $new i32)
+    (local.set $new (call $owed_at (local.get $x) (global.get $owed_new) (global.get $owed_new_len)))
+    (if (i32.eq (local.get $new) (i32.const -1))
+      (then (if (i32.eq (i32.const -1)
+            (call $owed_at (local.get $x) (global.get $owed_unowned) (global.get $owed_unowned_len)))
+          (then (return)))))
+    (if (call $is_used (local.get $x))
+      (then (return)))
+    (global.set $may_drop (i32.const 1))
+    (if (i32.ne (local.get $new) (i32.const -1))
+      (then (call $new_waits (local.get $new)))))
+
+  ;; Nothing uses the one at `i` of what was made to be lent: it waits to drop.
+  (func $new_waits (param $i i32)
+    (local $one (ref null $owed)) (local $bigger (ref null $owed_list))
+    (local.set $one (array.get $owed_list (global.get $owed_new) (local.get $i)))
+    (global.set $owed_new_len (i32.sub (global.get $owed_new_len) (i32.const 1)))
+    (array.set $owed_list (global.get $owed_new) (local.get $i)
+      (array.get $owed_list (global.get $owed_new) (global.get $owed_new_len)))
+    (array.set $owed_list (global.get $owed_new) (global.get $owed_new_len) (ref.null $owed))
+    (if (if (result i32) (ref.is_null (global.get $owed_unowned))
+          (then (i32.const 1))
+          (else (i32.eq (global.get $owed_unowned_len) (array.len (global.get $owed_unowned)))))
+      (then
+        (local.set $bigger (array.new_default $owed_list
+          (i32.add (i32.mul (global.get $owed_unowned_len) (i32.const 2)) (i32.const 4))))
+        (if (global.get $owed_unowned_len)
+          (then (array.copy $owed_list $owed_list (local.get $bigger) (i32.const 0)
+            (global.get $owed_unowned) (i32.const 0) (global.get $owed_unowned_len))))
+        (global.set $owed_unowned (local.get $bigger))))
+    (array.set $owed_list (global.get $owed_unowned) (global.get $owed_unowned_len) (local.get $one))
+    (global.set $owed_unowned_len (i32.add (global.get $owed_unowned_len) (i32.const 1))))
 
   ;; Whether something uses the resource, or list of them, `x`.
   (func $is_used (param $x eqref) (result i32)
@@ -2576,6 +2652,8 @@
     (local.set $handle (struct.get $task $handle (global.get $current)))
     (local.set $t (call $task_new (ref.null $task) (i32.const 0) (local.get $f) (local.get $run)))
     (struct.set $task $memory (local.get $t) (struct.get $task $memory (global.get $current)))
+    (struct.set $task $items (local.get $t) (struct.get $task $items (global.get $current)))
+    (struct.set $task $items (global.get $current) (ref.null eq))
     (struct.set $call $spawned (global.get $call)
       (i32.add (struct.get $call $spawned (global.get $call)) (i32.const 1)))
     ;; It may be done by now.

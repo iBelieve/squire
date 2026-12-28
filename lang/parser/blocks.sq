@@ -369,7 +369,7 @@ pub fn Gen.stmt(self, kind: StmtKind) -> Result<Nil, Str> {
         .Return(value) => return self.return_value(value),
         .Break | .Continue => return self.leave_loop(kind is .Break),
         .ToElse => return self.leave_to_else(),
-        .Let { name, value, .. } => self.let_name(name, value)?,
+        .Let { name, value, mutable, .. } => self.let_name(name, value, is_var: mutable)?,
         // As a match with one arm, whose names are the block's.
         .Unpack { pattern, value } => {
             let ty = self.kept_type(value)
@@ -419,7 +419,7 @@ fn Gen.leave_loop(self, is_break: Bool) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-fn Gen.let_name(self, name: Name, value: Expr) -> Result<Nil, Str> {
+fn Gen.let_name(self, name: Name, value: Expr, is_var: Bool) -> Result<Nil, Str> {
     let ty = self.kept_type(value)
     if (ty is .Iter { .. }) {
         self.bind(name.means, .Iter(self.iter_of(value)?))
@@ -431,9 +431,14 @@ fn Gen.let_name(self, name: Name, value: Expr) -> Result<Nil, Str> {
     }
     self.take(value)?
     if !name.is_boxed || !self.fill_box(name.means, self.val(ty)) {
-        let outer = replace(self.matching.is_loan, value.note.is_lent)
+        // What a `var` has can change, and end, while code uses it.
+        let is_loan = value.note.is_lent
+        let outer = replace(self.matching.is_loan, is_loan && !is_var)
         self.bind_value(name.means, name.is_boxed, ty)
         self.matching.is_loan = outer
+        if is_loan && is_var and let Some(.Local(local)) = self.lookup(name.means) {
+            self.loans.insert(local)
+        }
     }
     Ok(nil)
 }

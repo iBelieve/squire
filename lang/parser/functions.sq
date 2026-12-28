@@ -4,7 +4,6 @@ use @/checker/Checker
 use @/define/STREAM
 use @/effects/Why
 use @/lexer/Pos
-use @/loans/mark_last
 use @/own/collection
 use @/scope/{FnContext, Local, Moves}
 use @/tree/{Claim, Expr, Function, Stmt}
@@ -132,7 +131,7 @@ fn Checker.function_body(self, def: Function, ty: Ty) -> Result<Nil, Str> {
     self.in_map_at = self.in_prelude && name == "Map.at"
     self.wanted = Some(gives)
     if lends {
-        mark_last(def.body)
+        self.mark_last(def.body)
     }
     let found = self.statements_here(def.body)?
     self.gives_no_loan(def.body, found)?
@@ -248,7 +247,7 @@ pub fn Checker.body(self, block: List<Stmt>, word: Str) -> Result<Ty, Str> {
     let outside = self.scopes.len()
     self.open_scope()
     if f.lends {
-        mark_last(block)
+        self.mark_last(block)
     }
     let found = self.statements_here(block)?
     self.gives_no_loan(block, found)?

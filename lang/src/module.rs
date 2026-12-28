@@ -132,9 +132,9 @@
 //! slot the handle's representation, until the host drops the handle
 //! (the file's destructor then drops it, if it is a resource) or gives it
 //! back. A parameter the world gives for good (`own<T>`, or a record or
-//! list holding one) is an `own` parameter in Squire; a `borrow<T>` is a
-//! plain one, lent, and an imported one's handle drops once the call
-//! returns.
+//! list holding one) is an `own` parameter in Squire; a `borrow<T>` (or a
+//! record or list holding one) is a plain one, lent, and an imported one's
+//! handle drops once the call returns.
 
 use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef, case_fields};
 use crate::ast::{Block, Constant, Expr, Maker, StmtKind, WHY_MISSING};
@@ -813,6 +813,11 @@ impl Descriptor {
         self.holds(ty, &mut |t| matches!(t, AbiType::Own(_) | AbiType::Stream(_)))
     }
 
+    /// Whether a value of `ty` is a borrowed resource, or holds one.
+    fn lends(&self, ty: &AbiType) -> bool {
+        self.holds(ty, &mut |t| matches!(t, AbiType::Borrow(_)))
+    }
+
     /// The Squire type of the error that streams of kind `k` can end with.
     fn stream_error(&self, k: u32) -> Ty {
         let error = self.streams[k as usize].as_ref();
@@ -1010,19 +1015,15 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
     }
 
     /// Fail if the world uses a resource in a way Squire cannot pass yet:
-    /// a borrow anywhere but as a parameter itself, or a resource the
-    /// file defines anywhere but in its exports' parameters and results.
+    /// a parameter with both borrows and other handles in it, or borrows both of what
+    /// it imports and of what it defines, or a resource the file defines
+    /// anywhere but in its exports' parameters and results.
     fn check_resources(&self) -> Result<(), String> {
         let exported = |t: &AbiType| match t {
             AbiType::Own(i) | AbiType::Borrow(i) => {
                 matches!(self.types[*i as usize], TypeDef::Resource { imported: false, .. })
             }
             _ => false,
-        };
-        let borrow = |t: &AbiType| matches!(t, AbiType::Borrow(_));
-        let nested_borrow = |t: &AbiType| match t {
-            AbiType::Borrow(_) => false,
-            t => self.holds(t, &mut |t| matches!(t, AbiType::Borrow(_))),
         };
         for def in &self.types {
             let mut held = Vec::new();
@@ -1035,12 +1036,6 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
                 if self.holds(t, &mut |t| exported(t)) {
                     return Err(format!(
                         "{} holds a resource the world exports: Squire passes those only as an export's parameter or result",
-                        def.name()
-                    ));
-                }
-                if self.holds(t, &mut |t| borrow(t)) {
-                    return Err(format!(
-                        "{} holds a borrow: Squire lends a resource only as a parameter",
                         def.name()
                     ));
                 }
@@ -1060,13 +1055,22 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
             }
         }
         for func in self.imports.iter().chain(&self.exports) {
-            if func.params.iter().any(nested_borrow)
-                || func.result.iter().any(|t| self.holds(t, &mut |t| borrow(t)))
-            {
-                return Err(format!(
-                    "{} has a borrow inside another type: Squire lends a resource only as a parameter itself",
-                    func.name
-                ));
+            for (name, ty) in func.names.iter().zip(&func.params) {
+                if !self.lends(ty) {
+                    continue;
+                }
+                let wrong = |why: &str| Err(format!("{}: {name} {why}", func.name));
+                if self.moves(ty) {
+                    return wrong(
+                        "lends some of what it holds and gives the rest away: Squire passes a value one way or the other",
+                    );
+                }
+                let imported = |t: &AbiType| matches!(t, AbiType::Borrow(_)) && !exported(t);
+                if self.holds(ty, &mut |t| imported(t)) && self.holds(ty, &mut |t| exported(t)) {
+                    return wrong(
+                        "lends both resources of the file's own and others: Squire cannot take those in one value yet",
+                    );
+                }
             }
         }
         Ok(())
@@ -1722,7 +1726,7 @@ fn misfit(desc: &Descriptor, checker: &Checker, func: &Func, name: &str, is_stat
     // the world passes copies.
     let gives_stream = matches!(want.ty.erased(), Ty::Fn(_, ret, _) if matches!(&*ret, Ty::Named(n, _) if &**n == crate::check::STREAM));
     for (i, param) in func.params.iter().enumerate() {
-        let is_borrow = matches!(param, AbiType::Borrow(_));
+        let is_borrow = desc.lends(param);
         let moves = !is_borrow && checker.affine(&desc.squire_type(param));
         match (moves, code.params.get(i).is_some_and(|p| p.own)) {
             (true, false) => return Some(Misfit::Lends(i + 1)),

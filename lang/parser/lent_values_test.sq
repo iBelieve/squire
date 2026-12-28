@@ -1,0 +1,217 @@
+// Tests of the checker: values that lend what is in them.
+use @/checks_test/all_follow
+
+/// What the code in the tests uses.
+let FILES = ("resource File {{ name: Str, var n: Int = 0 }}\nfn File.drop(self) {{ print(\"drop {{self.name}}\") }}\nenum Shape {{ Rect(Int), Image {{ at: Int, file: File }} }}\nrecord Two {{ a: File, b: File }}\nresource Table {{ a: File, var b: File, var files: List<File> }}\nfn draw(shapes: List<Shape>) {{ print(shapes.len()) }}\nfn names(files: List<File>) -> Int {{ files.len() }}\nfn keep(own files: List<File>) -> Int {{ files.len() }}\nfn two(t: Two) -> Str {{ t.a.name + t.b.name }}\nfn pair(t: (File, File)) -> Str {{ t.0.name + t.1.name }}\nfn make() -> File {{ File {{ name: \"x\" }} }}\nfn use_both(files: List<File>, f: File) -> Int {{ files.len() + f.n }}\nfn table(t: Table) -> Int {{ t.b.n }}\nfn reads(n: Int, files: List<File>) -> Int {{ files.len() + n }}\nfn eat(own f: File) -> Int {{ f.n }}", "resource File; File.drop: fn(File); enum Shape; record Two; resource Table; draw: fn(List<Shape>); names: fn(List<File>) -> Int; keep: fn(List<File>) -> Int; two: fn(Two) -> Str; pair: fn((File, File)) -> Str; make: fn() -> File; use_both: fn(List<File>, File) -> Int; table: fn(Table) -> Int; reads: fn(Int, List<File>) -> Int; eat: fn(File) -> Int")
+
+test "a value written in a call lends what is put in it" {
+    all_follow([
+        [FILES, ("fn a() {{ let f = make(); print(use_both([f], f)) }}", "1:32: f is passed to use_both twice: a resource is lent to one parameter at a time")],
+        [FILES, ("fn a() {{ let f = make(); print(keep([f])); print(f.name) }}", "1:50: f was moved on line 1, so it cannot be used after that")],
+        [FILES, ("fn a() {{ let f = make(); print(names([f])); print(keep([f])) }}", "a: fn()")],
+        [FILES, ("fn a(t: Table) {{ print(reads({{ t.b = make(); 1 }}, [t.b])) }}", "a: fn(Table)")],
+        [FILES, ("fn a(t: Table, c: Bool) {{ print(names(if c {{ [t.b] }} else {{ [t.a] }})) }}", "1:46: a resource cannot be moved out of its field (.b): lend it, like x.b.f()")],
+        [FILES, ("fn a(t: Table) {{ print(names({{ let f = make(); [f] }})) }}", "a: fn(Table)")],
+        [FILES, ("fn some<T>(xs: List<T>) -> Int {{ xs.len() }}; fn a(t: Table) {{ print(some([t.b]), some([1]), some([Some(t.a), None])) }}", "some: fn<T>(List<T>) -> Int; a: fn(Table)")],
+        [FILES, ("fn a(t: Table) {{ print([1, 2].iter().map(fn(i) {{ reads(i, [t.b]) }}).to_list()) }}", "1:60: a function cannot capture the resource t, as it could run later: pass it in as a parameter, or write the function right in the call that runs it, if that is first_of, at_once, finish or a Lock's hold")],
+        [FILES, ("fn a(t: Table) {{ print(names([t.files[{{ t.files = []; 0 }}]])) }}", "a: fn(Table)")],
+        [FILES, ("fn a(own f: File) {{ print(names([f])); print(names([f, make()])) }}", "a: fn(File)")],
+        [FILES, ("fn a(t: Table) {{ print([t.b].len()) }}", "1:24: a resource cannot be moved out of its field (.b): lend it, like x.b.f()")],
+        [FILES, ("fn a(t: Table) {{ print(names([t.b, t.a] + [t.b])) }}", "1:30: a resource cannot be moved out of its field (.b): lend it, like x.b.f()")],
+        [FILES, ("fn a(t: Table) {{ print([t.a, t.b].iter().map(fn(f) {{ f.name }}).to_list()) }}", "1:24: a resource cannot be moved out of its field (.a): lend it, like x.a.f()")],
+        [FILES, ("fn a(t: Table) {{ match Some(t.b) {{ Some(f) => print(f.name), None => {{}} }} }}", "1:24: a resource cannot be moved out of its field (.b): lend it, like x.b.f()")],
+    ])
+}
+
+test "a value has a resource in one field only" {
+    all_follow([
+        [FILES, ("fn a() {{ let f = make(); print(two(Two {{ a: f, b: f }})) }}", "1:32: f is in this value twice, or may be: code that is given the value takes its parts for different resources, so lend it once")],
+        [FILES, ("fn a() {{ let f = make(); print(pair((f, f))) }}", "1:32: f is in this value twice, or may be: code that is given the value takes its parts for different resources, so lend it once")],
+        [FILES, ("fn a(t: Table) {{ print(names([t.files[0], t.files[1]]), two(Two {{ a: t.files[0], b: t.files[1] }})) }}", "1:57: t.files[_] is in this value twice, or may be: code that is given the value takes its parts for different resources, so lend it once")],
+    ])
+}
+
+test "what a let is lent stays until its block ends" {
+    all_follow([
+        [FILES, ("fn a() {{ let f = make(); let l: lent List<File> = [f]; print(eat(f)); print(l.len()) }}", "1:62: l is lent from f until its block ends, so f cannot be moved before that")],
+        [FILES, ("fn a() {{ let f = make(); if true {{ let l: lent List<File> = [f]; print(l.len()) }}; print(eat(f)) }}", "a: fn()")],
+        [FILES, ("fn a() {{ let l: lent Int = 3; print(l) }}", "1:10: Int holds no resource, so there is nothing to lend: leave out lent")],
+        [FILES, ("let l: lent List<File> = []", "1:1: l is lent, so it cannot be a global, which would keep it: use it in a function")],
+        [FILES, ("fn a() {{ let l: lent File = make(); print(l.name) }}", "1:10: l has a value of its own here, which nothing lends: leave out lent")],
+        [FILES, ("fn a(t: Table) {{ let l = [t.b]; print(l.len()) }}", "1:26: a resource cannot be moved out of its field (.b): lend it, like x.b.f()")],
+        [FILES, ("fn a(t: Table, c: Bool) {{ let l: lent List<File> = if c {{ [t.b] }} else {{ [t.a, make()] }}; print(names(l)) }}", "a: fn(Table, Bool)")],
+        [FILES, ("fn all(xs: List<List<File>>) -> Int {{ xs.len() }}; fn a(t: Table) {{ let l: lent List<File> = [t.b]; print(all([l, [t.a], t.files])) }}", "all: fn(List<List<File>>) -> Int; a: fn(Table)")],
+        [FILES, ("fn a(t: Table) {{ let l: lent (Int, File) = (1, t.a); let (n, f) = l; print(n, f.name) }}", "a: fn(Table)")],
+        [FILES, ("fn a(t: Table) {{ let f: lent File = t.b; print(eat(f)) }}", "1:48: f is lent from t.b, so it cannot be kept or given away")],
+        [FILES, ("fn a(t: Table) {{ let l: lent List<File> = [t.b]; let x: lent File = l[0]; print(x.name) }}", "a: fn(Table)")],
+        [FILES, ("fn a(t: Table) {{ let l: lent List<File> = [t.a].iter().to_list(); print(l.len()) }}", "1:43: a resource cannot be moved out of its field (.a): lend it, like x.a.f()")],
+        [FILES, ("fn a(t: Table) {{ let l: lent Map<Str, File> = Map(); print(l.len()) }}", "1:18: l has a value of its own here, which nothing lends: leave out lent")],
+        [FILES, ("fn a(t: Table) -> lent File {{ make() }}", "1:31: this function lends what it gives, but this value is made here, so it would have no owner: lend a part of what the function is lent, or leave lent out of its result")],
+    ])
+}
+
+test "what a var is lent stays until its block ends" {
+    all_follow([
+        [FILES, ("fn a() {{ var l: lent List<File> = []; if true {{ let f = make(); l.push(f) }}; print(l.len()) }}", "1:67: f ends with its block, and l would still lend it then: define f outside the block")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = []; l.push(t.b); t.b = make(); print(l.len()) }}", "1:60: l is lent from t.b until its block ends, so t.b cannot be changed before that")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = [t.b]; print(table(t)); print(l.len()) }}", "1:56: l is lent from t.b until its block ends, so t cannot be passed to table before that")],
+        [FILES, ("fn a() {{ var l: lent Option<File> = None; let f = make(); l = Some(f); print(l is Some(_)) }}", "a: fn()")],
+        [FILES, ("fn a() {{ let f = make(); var l: lent Option<File> = None; l = Some(f); print(l is Some(_)) }}", "a: fn()")],
+        [FILES, ("fn a(t: Table) {{ for f in t.files {{ var l: lent List<File> = []; l.push(f); print(names(l)) }} }}", "a: fn(Table)")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = []; for f in t.files {{ l.push(f) }}; print(names(l)) }}", "a: fn(Table)")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = []; for f in t.files {{ l.push(f) }}; t.files.push(make()); print(names(l)) }}", "1:87: l is lent from t.files[_] until its block ends, so t.files cannot be changed before that")],
+        [FILES, ("fn a() {{ var l: lent List<File> = []; l.push(make()); let f: lent File = l[0]; l = []; print(f.name) }}", "1:80: f is lent from l[_] until its block ends, so l cannot be changed before that")],
+        [FILES, ("fn a() {{ var l: lent List<File> = [make()]; for f in l {{ l.push(f) }}; print(l.len()) }}", "1:60: l[_] is lent to this loop, so it cannot be changed in it")],
+        [FILES, ("fn Table.f(self) -> lent File {{ self.b }}; fn a(t: Table) {{ var l: lent List<File> = []; l.push(t.f()); print(names(l), names([t.f(), t.a])) }}", "1:129: l is lent from t until its block ends, so t cannot be passed to Table.f before that")],
+        [FILES, ("fn Table.f(self) -> lent File {{ self.b }}; fn a(t: Table) {{ var l: lent List<File> = []; l.push(t.f()); t.b = make(); print(names(l)) }}", "1:104: l is lent from t until its block ends, so t.b cannot be changed before that")],
+        [FILES, ("fn a(t: Table, l: List<File>) {{ var m: lent List<List<File>> = []; m.push(l); m.push([t.a]); print(m.len()) }}", "a: fn(Table, List<File>)")],
+        [FILES, ("fn a(t: Table) {{ var x: lent File = t.b; x = t.a; x.n = 4; print(x.name) }}", "a: fn(Table)")],
+        [FILES, ("fn a(t: Table) {{ var best: lent File = t.a; for f in t.files {{ if f.n > best.n {{ best = f }} }}; print(best.name) }}", "a: fn(Table)")],
+        [FILES, ("fn a(t: Table) {{ var best: lent Option<File> = None; for f in t.files {{ match best {{ Some(b) if b.n > f.n => {{}}, _ => {{ best = Some(f) }} }} }}; print(best is Some(_)) }}", "1:121: best is lent to this match's arm, so it cannot be changed in it")],
+    ])
+}
+
+test "a loop does not change what a var from outside it is lent" {
+    all_follow([
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = []; for i in 0..2 {{ t.b = make(); l.push(t.b) }}; print(l.len()) }}", "1:79: t.b is lent to l here, and t.b is changed earlier in this loop, which the next time round would do while l still has it")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = []; for i in 0..2 {{ l.push(t.b); t.b = make() }}; print(l.len()) }}", "1:76: l is lent from t.b until its block ends, so t.b cannot be changed before that")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = []; for i in 0..2 {{ print(table(t)); l.push(t.b) }}; print(l.len()) }}", "1:82: t.b is lent to l here, and t is passed to table earlier in this loop, which the next time round would do while l still has it")],
+    ])
+}
+
+test "a var of lent items only gets more of them" {
+    all_follow([
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = t.files; l.push(t.b); print(l.len()) }}", "1:18: l is a var of lent items, and this list could be another's, which it would change: start it with l = [], then push each item")],
+        [FILES, ("fn a(t: Table) {{ let l: lent List<File> = t.files; l.push(make()); print(l.len()) }}", "1:54: l is not a var, so the list in it cannot change: define it with var l = ..., take it with own, or change a copy: var copy = list(l)")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = [t.b]; let x = l.pop(); print(x is Some(_)) }}", "1:60: l is only lent what is in it, so nothing can be taken out of it or replaced in it: push to it, or give it a new value")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = [t.b]; l[0] = make(); print(l.len()) }}", "1:50: l is only lent what is in it, so nothing can be taken out of it or replaced in it: push to it, or give it a new value")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = [t.b]; let x = replace(l[0], make()); print(l.len(), x.name) }}", "1:58: l is only lent what is in it, so nothing can be taken out of it or replaced in it: push to it, or give it a new value")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = [t.b]; print(keep(l)) }}", "1:56: l is lent from t.b, so it cannot be kept or given away")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = [t.b]; let m = l; print(m.len()) }}", "1:50: l is lent from t.b, so it cannot be kept or given away")],
+        [FILES, ("fn a() {{ var l: lent List<File> = []; l.push_all([make()]); print(l.len()) }}", "1:41: push_all cannot take a resource (List<File>)")],
+        [FILES, ("fn a(t: Table) {{ var l: lent Two = Two {{ a: t.a, b: t.b }}; l.a = t.b; print(l.a.name) }}", "1:60: a record's fields do not change: make a new one, like Two {{ a: ..., ..l }}")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = [t.b]; let x = take(l); print(x.len(), l.len()) }}", "1:58: l is only lent what is in it, so nothing can be taken out of it or replaced in it: push to it, or give it a new value")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = [t.b]; let x = replace(l, []); print(x.len(), l.len()) }}", "1:58: l is only lent what is in it, so nothing can be taken out of it or replaced in it: push to it, or give it a new value")],
+        [FILES, ("fn a(t: Table) {{ let l: lent List<File> = [t.a]; for f in l {{ print(eat(f)) }} }}", "1:69: f is lent from l[_], so it cannot be kept or given away")],
+        [FILES, ("fn a(t: Table) {{ var l: lent Map<Str, File> = Map(); l[\"a\"] = t.a; print(l.len()) }}", "1:54: l is only lent what is in it, so nothing can be taken out of it or replaced in it: push to it, or give it a new value")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = [t.a]; l += [t.b]; print(l.len()) }}", "1:55: a resource cannot be moved out of its field (.b): lend it, like x.b.f()")],
+    ])
+}
+
+test "a function gives a list of what it is lent" {
+    all_follow([
+        [FILES, ("fn a(t: Table) -> List<File> {{ var l: lent List<File> = [t.b]; l }}", "1:64: l is lent from t.b, so it cannot be kept or given away")],
+        [FILES, ("fn a(t: Table) -> lent List<File> {{ var l: lent List<File> = [t.b]; l }}", "1:37: l never changes: define it with let l = ...")],
+        [FILES, ("fn a(t: Table) -> lent List<File> {{ let f = make(); [t.b, f] }}", "1:53: what this gives is lent from f, which ends with this function, so this function cannot lend it on")],
+        [FILES, ("fn a(t: Table) -> lent List<File> {{ let f = make(); var l: lent List<File> = []; l.push(f); l }}", "1:93: l is this function's own and ends with it, so the function cannot lend it: give it away, with a result that is not lent, or lend a part of what the function is lent")],
+        [FILES, ("fn a(t: Table) -> lent List<File> {{ [] }}", "a: fn(Table) -> lent List<File>")],
+        [FILES, ("fn a(t: Table) -> lent Two {{ Two {{ a: t.a, b: t.b }} }}", "a: fn(Table) -> lent Two")],
+        [FILES, ("fn a(t: Table) -> lent Two {{ Two {{ a: make(), b: t.b }} }}", "1:30: this function lends what it gives, but this value is made here, so it would have no owner: lend a part of what the function is lent, or leave lent out of its result")],
+        [FILES, ("fn a(t: Table, f: File) -> lent List<File> {{ var l: lent List<File> = [t.b]; if t.a.n == 1 {{ return l }}; l.push(f); return l }}", "a: fn(Table, File) -> lent List<File>")],
+        [FILES, ("fn a(t: Table) -> lent Shape {{ .Image {{ at: 2, file: t.a }} }}", "a: fn(Table) -> lent Shape")],
+        [FILES, ("fn a(t: Table) -> lent Option<List<File>> {{ Some([t.a, make()]) }}", "a: fn(Table) -> lent Option<List<File>>")],
+        [FILES, ("fn a(t: Table) -> lent Result<List<File>, Str> {{ if t.a.n == 0 {{ return Err(\"no\") }}; Ok([t.a, t.b]) }}; fn b(t: Table) -> Result<Int, Str> {{ let l = a(t)?; Ok(names(l) + names(a(t)?)) }}", "1:176: l is lent from t until its block ends, so t cannot be passed to a before that")],
+    ])
+}
+
+test "no function that could run later has what is lent" {
+    all_follow([
+        [FILES, ("fn a(t: Table) {{ let g = fn() {{ names([t.b]) }}; print(g()) }}", "1:40: a function cannot capture the resource t, as it could run later: pass it in as a parameter, or write the function right in the call that runs it, if that is first_of, at_once, finish or a Lock's hold")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = []; let g = fn() {{ l.push(t.b) }}; g(); print(l.len()) }}", "1:62: a function cannot capture the resource l, as it could run later: pass it in as a parameter, or write the function right in the call that runs it, if that is first_of, at_once, finish or a Lock's hold")],
+        [FILES, ("fn a(t: Table) {{ let l: lent List<File> = [t.b]; let g = fn() {{ l.len() }}; print(g()) }}", "1:65: a function cannot capture the resource l, as it could run later: pass it in as a parameter, or write the function right in the call that runs it, if that is first_of, at_once, finish or a Lock's hold")],
+        [FILES, ("fn a(t: Table) {{ let t2 = start names([t.b]); print(t2.wait()) }}", "1:39: a resource cannot be moved out of its field (.b): lend it, like x.b.f()")],
+    ])
+}
+
+test "a resource that is written in a call owns what is put in it" {
+    all_follow([
+        [FILES, ("fn a() {{ let f = make(); print(table(Table {{ a: f, b: make(), files: [] }})); print(f.name) }}", "1:84: f was moved on line 1, so it cannot be used after that")],
+        [FILES, ("fn a(t: Table) {{ print(table(Table {{ a: t.a, b: make(), files: [] }})) }}", "1:30: a resource cannot be moved out of its field (.a): lend it, like x.a.f()")],
+        [FILES, ("fn a() {{ print(table(Table {{ a: make(), b: make(), files: [make()] }})) }}", "a: fn()")],
+        [FILES, ("fn a() {{ let k: lent Table = Table {{ a: make(), b: make(), files: [] }}; print(table(k)) }}", "1:10: k has a value of its own here, which nothing lends: leave out lent")],
+        [FILES, ("fn a() {{ let f = make(); var l: lent List<Table> = []; l.push(Table {{ a: f, b: make(), files: [] }}); print(l.len(), f.name) }}", "1:117: f was moved on line 1, so it cannot be used after that")],
+        [FILES, ("fn a(t: Table) -> lent Table {{ Table {{ a: t.a, b: make(), files: [] }} }}", "1:32: a resource cannot be moved out of its field (.a): lend it, like x.a.f()")],
+    ])
+}
+
+test "a loop checks what a var had before it was lent something else in it" {
+    all_follow([
+        [FILES, ("fn pick(t: Table) -> lent File {{ let x = make(); var best: lent File = t.a; for i in 0..2 {{ if i == 1 {{ return best }}; best = x }}; t.b }}", "1:120: best is lent something else here, x, which ends with this function, and earlier in this loop the function gives what best has: it cannot lend this on the next time round")],
+        [FILES, ("fn pick(t: Table) -> lent File {{ var best: lent File = t.a; for i in 0..2 {{ if i == 1 {{ return best }}; best = t.b }}; t.b }}", "pick: fn(Table) -> lent File")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = []; if true {{ var f: lent File = t.a; for _i in 0..2 {{ l.push(f); f = t.b }}; print(1) }}; t.b = make(); print(names(l)) }}", "1:109: f is lent something else here, and earlier in this loop l is lent what f has, which would be this the next time round: use another name here")],
+        [FILES, ("fn score(f: File) -> Int {{ f.n }}; fn a(t: Table) {{ var best: lent File = t.a; for f in t.files {{ if score(f) > score(best) {{ best = f }} }}; print(best.name) }}", "score: fn(File) -> Int; a: fn(Table)")],
+        [FILES, ("fn better(a: File, b: File) -> Bool {{ a.n > b.n }}; fn a(t: Table) {{ var best: lent File = t.a; for f in t.files {{ if better(a: f, b: best) {{ best = f }} }}; print(best.name) }}", "better: fn(File, File) -> Bool; a: fn(Table)")],
+        [FILES, ("fn show(xs: List<File>, f: File) -> Int {{ xs.len() + f.n }}; fn a(t: Table) {{ var l: lent List<File> = []; for f in t.files {{ print(show(l, t.a)); l.push(f) }} }}", "show: fn(List<File>, File) -> Int; a: fn(Table)")],
+        [FILES, ("fn show(xs: List<File>, f: File) -> Int {{ xs.len() + f.n }}; fn a(t: Table) {{ var l: lent List<File> = []; for f in t.files {{ print(show(l, t.a)); l.push(t.a) }} }}", "1:149: l is lent something else here, which may be t.a, and earlier in this loop both go to show: a resource is lent to one parameter at a time")],
+        [FILES, ("fn cut(t: Table) {{ t.b = make() }}; fn a(ts: List<Table>, one: Table, two: Table) {{ var l: lent List<File> = [two.b]; var u: lent Table = one; for _i in 0..2 {{ cut(u); u = two }}; print(names(l)) }}", "1:168: u is lent something else here, and u is passed to cut earlier in this loop, which the next time round would do while l is still lent two.b")],
+        [FILES, ("fn cut(t: Table) {{ t.b = make() }}; fn a(one: Table, two: Table) {{ var l: lent List<File> = []; var u: lent Table = one; for _i in 0..2 {{ cut(u); u = two; l.push(two.b) }}; print(names(l)) }}", "1:157: two.b is lent to l here, and u is passed to cut earlier in this loop, which the next time round would do while l still has it")],
+        [FILES, ("fn better(a: File, b: File) -> Bool {{ a.n > b.n }}; fn a(t: Table) {{ var best: lent File = t.a; for f in t.files {{ if better(a: f, b: best) {{ best = t.files[0] }} }}; print(best.name) }}", "1:142: best is lent something else here, which may be f, and earlier in this loop both go to better: a resource is lent to one parameter at a time")],
+        [FILES, ("fn better(a: File, b: File) -> Bool {{ a.n > b.n }}; fn a(t: Table) {{ var best: lent File = t.a; for f in t.files {{ for g in t.files {{ if better(a: g, b: best) {{ best = g }} }}; print(f.n) }}; print(best.name) }}", "1:161: best is lent something else here, which may be g, and earlier in this loop both go to better: a resource is lent to one parameter at a time")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = []; l.push(make()); if true {{ let f: lent File = l[0]; l = [t.a]; print(f.name) }} }}", "1:98: f is lent from l[_] until its block ends, so l cannot be changed before that")],
+    ])
+}
+
+test "a loop checks the condition of a while with its body" {
+    all_follow([
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = []; var i = 0; while {{ t.b = make(); i < 2 }} {{ l.push(t.b); i += 1 }}; print(names(l)) }}", "1:92: t.b is lent to l here, and t.b is changed earlier in this loop, which the next time round would do while l still has it")],
+        [FILES, ("fn cond(t: Table) -> Int {{ t.b = make(); 3 }}; fn a(t: Table) {{ var l: lent List<File> = []; while l.len() < cond(t) {{ l.push(t.b) }}; print(names(l)) }}", "1:121: t.b is lent to l here, and t is passed to cond earlier in this loop, which the next time round would do while l still has it")],
+    ])
+}
+
+test "what is lent is followed through every name that has it" {
+    all_follow([
+        [FILES, ("fn a(t: Table) {{ let u: lent Table = t; var l: lent List<File> = []; l.push(t.b); u.b = make(); print(names(l)) }}", "1:83: l is lent from t.b until its block ends, so u.b cannot be changed before that")],
+        [FILES, ("fn a(t: Table) {{ let u: lent Table = t; var l: lent List<File> = []; l.push(t.a); u.b = make(); print(names(l)) }}", "a: fn(Table)")],
+        [FILES, ("fn cut(t: Table) {{ t.b = make() }}; fn a(t: Table) {{ var l: lent List<File> = [t.a]; let u: lent Table = t; cut(u); print(names(l)) }}", "1:108: l is lent from t.a until its block ends, so u cannot be passed to cut before that")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = [t.b]; print(eat2(t.b), names(l), names([t.b])); for f in t.files {{ l.push(f); print(eat2(f)) }}; for g in t.files {{ print(eat2(g)) }}; print(names(l)) }}; fn eat2(f: File) -> Int {{ f.n }}", "a: fn(Table); eat2: fn(File) -> Int")],
+        [FILES, ("fn cut(t: Table) {{ t.b = make() }}; fn a(ts: List<Table>) {{ var l: lent List<File> = []; for t in ts {{ l.push(t.a); cut(t) }}; print(names(l)) }}", "1:116: l is lent from ts[_] until its block ends, so t cannot be passed to cut before that")],
+        [FILES, ("fn cut(t: Table) {{ t.b = make() }}; fn a(ts: List<Table>) {{ var l: lent List<Table> = []; for t in ts {{ l.push(t); cut(t) }}; for u in ts {{ cut(u) }}; print(l.len()) }}", "cut: fn(Table); a: fn(List<Table>)")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = []; for f in t.files {{ l.push(f); if l.len() > 1 {{ l = [] }} }}; print(names(l)) }}", "a: fn(Table)")],
+        [FILES, ("fn a(s: Shape) {{ var l: lent List<File> = []; match s {{ .Image {{ file, .. }} => {{ l.push(file); print(names([file])) }}, _ => {{}} }}; print(names(l)) }}", "a: fn(Shape)")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = []; if true {{ var f: lent File = t.a; l.push(f); f = t.files[0]; print(f.name) }}; print(names(l)) }}", "a: fn(Table)")],
+    ])
+}
+
+test "what a var has is lent under each name that it goes by" {
+    all_follow([
+        [FILES, ("fn a(t: Table) {{ var ts: lent List<Table> = []; ts.push(t); var l: lent List<File> = []; l.push(t.b); ts[0].b = make(); print(names(l)) }}", "1:103: l is lent from t.b until its block ends, so ts[_].b cannot be changed before that")],
+        [FILES, ("fn cut(t: Table) {{ t.b = make() }}; fn a(t: Table) {{ var ts: lent List<Table> = []; ts.push(t); var l: lent List<File> = []; l.push(t.b); cut(ts[0]); print(names(l)) }}", "1:138: l is lent from t.b until its block ends, so ts[_] cannot be passed to cut before that")],
+        [FILES, ("fn a(t: Table) {{ var l: lent List<File> = []; l.push(t.b); let all: lent List<File> = l; l.push(t.a); print(names(all)) }}", "1:92: all is lent from l until its block ends, so l cannot be changed before that")],
+        [FILES, ("fn a(t: Table) {{ let m: lent Table = t; for f in t.files {{ m.files.push(make()); print(f.name) }} }}", "1:68: t.files[_] is lent to this loop, so it cannot be changed in it")],
+        [FILES, ("fn a(t: Table) {{ let m: lent Table = t; for f in t.files {{ m.files = []; print(f.name) }} }}", "1:60: t.files[_] is lent to this loop, so it cannot be changed in it")],
+        [FILES, ("fn cut(t: Table) {{ t.files = [] }}; fn a(t: Table) {{ let m: lent Table = t; for f in t.files {{ cut(m); print(f.name) }} }}", "1:95: t.files[_] is lent to this loop, so m cannot be passed to cut in it")],
+        [FILES, ("fn cut(t: Table) {{ t.files = [] }}; fn a(t: Table) {{ let m: lent Table = t; for f in m.files {{ cut(t); print(f.name) }} }}", "1:95: t.files[_] is lent to this loop, so t cannot be passed to cut in it")],
+        [FILES, ("fn a(t: Table) {{ let m: lent Table = t; for f in m.files {{ m.b = make(); f.n = 2; print(eat2(f), names(m.files)) }} }}; fn eat2(f: File) -> Int {{ f.n }}", "1:98: t.files[_] is lent to this loop, so m.files cannot be passed to names in it")],
+        [FILES, ("fn a(ts: List<Table>) {{ for t in ts {{ let m: lent Table = t; m.b = make(); t.files.push(make()) }} }}", "1:84: m is lent from t until its block ends, so t.files cannot be changed before that")],
+        [FILES, ("fn a(t: Table) {{ var f: lent File = t.b; f = t.a; let g: lent File = f; f = t.b; print(g.name, f.name) }}", "a: fn(Table)")],
+    ])
+}
+
+test "a name inside a loop is new each time round" {
+    all_follow([
+        [FILES, ("fn a(t: Table) {{ var cur: lent File = t.a; for f in t.files {{ let l: lent List<File> = [cur, f]; print(names(l)); cur = f }} }}", "a: fn(Table)")],
+        [FILES, ("fn a(t: Table) {{ var best: lent File = t.a; for f in t.files {{ if f.n > 0 {{ let b: lent File = best; print(b.name) }}; best = f }} }}", "a: fn(Table)")],
+    ])
+}
+
+test "what is pushed is lent to the list only" {
+    all_follow([
+        [FILES, ("fn a(t: Table) {{ let l: lent List<File> = [make(), t.a]; var s: lent List<Shape> = []; s.push(.Image {{ at: 1, file: l[0] }}); print(s.len()); print(names(l)) }}", "a: fn(Table)")],
+    ])
+}
+
+test "a generic function lends what its type parameter stands for if that is a resource" {
+    all_follow([
+        [FILES, ("fn count<T>(xs: List<T>) -> Int {{ xs.len() }}; fn deep<T>(ys: List<T>) -> Int {{ var l: lent List<T> = []; for y in ys {{ l.push(y) }}; count(l) }}; fn a(t: Table) {{ print(deep(t.files), deep([1, 2])) }}", "count: fn<T>(List<T>) -> Int; deep: fn<T>(List<T>) -> Int; a: fn(Table)")],
+        [FILES, ("fn f<T>(own xs: List<T>, own v: T) -> Int {{ var ys = xs; let l: lent List<T> = ys; ys.push(v); l.len() }}; fn a() {{ print(f([1, 2], 3)) }}", "1:96: ys changed on line 1 after l was named for it on line 1, so l has the old one: use ys for the new one")],
+        [FILES, ("fn f<T>(own xs: List<T>, own v: T) -> Int {{ var ys = xs; let l: lent List<T> = ys; let n = l.len(); ys.push(v); n }}; fn a() {{ print(f([make()], make())) }}", "1:133: f cannot take a resource (File): on line 1, l is lent from ys until its block ends, so ys cannot be changed before that")],
+    ])
+}
+
+test "what is in a resource that a var is lent can change" {
+    all_follow([
+        [FILES, ("resource Log {{ var lines: List<Str>, var b: File }}; fn a(t: Log, u: Log) {{ var r: lent Log = t; if u.lines.len() == 1 {{ r = u }}; r.lines.push(\"x\"); r.b = make(); let old = replace(r.b, make()); print(old.name) }}", "resource Log; a: fn(Log, Log)")],
+        [FILES, ("resource Log {{ var lines: List<Str>, var b: File }}; fn a(t: Log, u: Log) {{ var l: lent List<Log> = [t]; l.push(u); l[0].lines.push(\"x\"); l[1].lines = [\"x\"]; let old = replace(l[0].b, make()); print(old.name) }}", "resource Log; a: fn(Log, Log)")],
+        [FILES, ("resource Log {{ var lines: List<Str>, var b: File }}; fn a(t: Log) {{ var l: lent Option<Log> = Some(t); let x = take(l); print(x is Some(_)) }}", "1:111: l is only lent what is in it, so nothing can be taken out of it or replaced in it: push to it, or give it a new value")],
+    ])
+}

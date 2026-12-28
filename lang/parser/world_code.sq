@@ -1,7 +1,7 @@
 // The module of a file that names a world (or an app with `use` lines): the file, importing
 // and exporting what the world does under the core names that `wit-component` expects, which
 // makes it a component.
-use @/abi/{Abis, WorldDef, WorldType, abi}
+use @/abi/{Abi, Abis, WorldDef, WorldType, abi}
 use @/compiler/Compiler
 use @/crossing/Crosses
 use @/crossing_streams/{Model, StreamCall, StreamNames}
@@ -82,7 +82,10 @@ fn WorldTypes.crosses(self, func: WorldFunc) -> Crosses {
     Crosses { name: func.name, params: func.params.iter().map(known).to_list(), result: func.result.map(known), is_async: func.is_async, can_cancel: false }
 }
 
-fn Crosses.passes_stream(self, abis: Abis) -> Bool { self.params.iter().any(fn(ty) { abis.has_stream(ty) }) || match self.result { Some(ty) => abis.has_stream(ty), None => false } }
+fn Crosses.passes_stream(self, abis: Abis) -> Bool {
+    let has_stream = fn(ty: Abi) { abis.holds(ty, fn(part) { part is .Stream(_) }) }
+    self.params.iter().any(has_stream) || match self.result { Some(ty) => has_stream(ty), None => false }
+}
 
 /// The code of the file `stmts` as a component of its world.
 pub fn Compiler.world(self, stmts: List<Stmt>, of: Boundary) -> Result<Nil, Str> {
