@@ -477,7 +477,12 @@ fn Uses.expr(self, expr: Expr) {
         Some(_) => {}
         // It may be of any type, if nothing checked it.
         None if expr.note.ty is None => match expr.kind {
-            .Method { name, .. } | .Field { name, .. } => self.names.insert(".{name}"),
+            .Method { name, .. } | .Field { name, .. } => {
+                self.names.insert(".{name}")
+                if let .Named(f) = expr.note.for_all {
+                    self.names.insert(f)
+                }
+            }
             .Call { callee: Expr { kind: .Var(name), .. }, .. } => self.names.insert("{name.means}.new"),
             _ => {}
         },
@@ -489,6 +494,7 @@ fn Uses.expr(self, expr: Expr) {
     }
     match expr.runs() {
         .Var(name) | .Argument(name) if !name.is_local => self.names.insert(name.means),
+        .TypeOf(ty) => self.ty(ty),
         .Case(case) => self.case(case),
         .Record { maker, .. } => self.maker(maker),
         .Fn(def) => self.signature(def),

@@ -1391,6 +1391,44 @@ mod tests {
         assert!(found[0].contains("T is in p/main.sq, the root"), "{found:?}");
     }
 
+    /// A file calls a function of every type only if a `use` line gives it, and a line for one
+    /// that it calls is used.
+    #[test]
+    fn functions_of_every_type_need_a_use_line() {
+        let a = "pub fn T.about<comptime T>(self) -> Str { T.name }\n\
+                 pub fn T.made<comptime T>(n: Int) -> Str { \"{T.name}{n}\" }\n";
+        let b = "pub fn b() -> Str { 1.about() }\n";
+        let main = "use @/a/{about, made as make}\n\
+                    print(1.about(), List<Int>.make(2))\n";
+        let found = errors(&[("p/main.sq", &format!("{main}{RUN}")), ("p/a.sq", a)]);
+        assert_eq!(found, Vec::<String>::new());
+        let main = format!("use @/b/b\n{main}print(b())\n{RUN}");
+        let found = errors(&[("p/main.sq", &main), ("p/a.sq", a), ("p/b.sq", b)]);
+        assert!(found[0].contains("Int has no method about"), "{found:?}");
+        // Nor does one in the root reach the modules.
+        let main = format!(
+            "use @/b/b\nfn T.about<comptime T>(self) -> Str {{ T.name }}\nprint(b(), 1.about())\n{RUN}"
+        );
+        let found = errors(&[("p/main.sq", &main), ("p/b.sq", b)]);
+        assert!(found[0].contains("Int has no method about"), "{found:?}");
+        // In a module: from an arm for a kind, from code with no copy, and with a type that only
+        // the call names.
+        let a = "pub fn T.about<comptime T>(self) -> Str { T.name }\n\
+                 pub fn T.schema<comptime T>() -> Str { T.name }\n\
+                 fn T.helper<comptime T>(self) -> Str { \"map\" }\n\
+                 pub fn T.deep<comptime T>(self) -> Str { match T.kind { .Str => \"text\", .Map(_, _) => self.helper(), _ => self.about() } }\n";
+        let main = "use @/a/{deep, schema}\nrecord Point { x: Int }\nprint(5.deep(), List<Point>.schema())\n";
+        let found = errors(&[("p/main.sq", &format!("{main}{RUN}")), ("p/a.sq", a)]);
+        assert_eq!(found, Vec::<String>::new());
+        // One that only another name is called of is not used.
+        let main = format!("use @/a/{{about, schema}}\nprint(1.about())\n{RUN}");
+        let found = errors(&[("p/main.sq", &main), ("p/a.sq", a)]);
+        assert!(
+            found[0].contains("takes schema from @/a but never uses it"),
+            "{found:?}"
+        );
+    }
+
     /// A type's rules go with it to the files that use it.
     #[test]
     fn types_with_rules_are_used_from_other_files() {

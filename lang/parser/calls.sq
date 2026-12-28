@@ -5,10 +5,11 @@ use @/builtins/{Builtin, builtin, is_place_form}
 use @/checker/{Checker, HOLD}
 use @/known/{Slot, TraitMethod}
 use @/loans/LendingCall
-use @/notes/{Filled, Note}
+use @/lexer/Pos
+use @/notes/{Callee, Filled, Note}
 use @/places/Place
-use @/scope/BUILT_IN_TYPES
-use @/tree/{Arg, Expr, Name}
+use @/scope/{BUILT_IN_TYPES, own_name}
+use @/tree/{Arg, Expr, Name, Type}
 use @/types/{INT, Ty, option}
 use @/own/collection
 
@@ -30,6 +31,8 @@ record Called {
     owns: List<Bool>,
     /// Where the type arguments chosen for it start, among `Checker.instances`.
     first: Int,
+    /// Whether it is a global, even if a local has its name.
+    is_global: Bool = false,
 }
 
 /// Note, in `note`, the type arguments chosen since `first` for the generic function called.
@@ -68,6 +71,9 @@ pub fn Checker.call_type(self, note: Note, callee: Expr, args: List<Arg>) -> Res
         }
         return Err("{of}(...) calls {of}.new, which is not defined: fn {of}.new(...) defines it, {other}")
     }
+    if self.local(of) is None {
+        self.not_for_all(of)?
+    }
     self.note_read(of)
     self.note_local(name)
     let at = self.at
@@ -105,6 +111,9 @@ pub fn Checker.type_function(self, expr: Expr, of: Str, name: Str) -> Result<Ty,
 
 /// Why the type `of` has no function `name` that can be a value, which no code defines.
 fn Checker.no_type_function(self, of: Str, name: Str) -> Str {
+    if self.is_for_all(name) {
+        return "{name} has a copy for each type that it is called with, so code can only call it: write a function that does"
+    }
     let is_enum = self.known.is_enum(.Named { name: of, args: [] })
     let is_method = match builtin(name) { Some(found) => found.is_method && BUILT_IN_TYPES.contains(of), None => is_enum && name == "index" }
     if is_method {
@@ -165,15 +174,15 @@ fn Checker.index_call(self, note: Note, of: Ty, args: List<Arg>) -> Result<Ty, S
 fn Checker.called_global(self, note: Note, f: Str, args: List<Arg>) -> Result<(Called, List<Expr>), Str> {
     self.visible(f)?
     self.can_be_called(f)?
-    let Some(scheme) = self.scheme_of(f) else { return Err("{f} is not defined") }
+    // Not a local that has the name of a function of every type.
+    let (Some(scheme), Some(global)) = (self.global_scheme(f), self.known.globals.get(f)) else { return Err("{f} is not defined") }
     let first = self.instances.len()
     let ty = self.instantiate(scheme, f)
     self.note_callee_type(note, ty)
-    let slots = self.slots_of(f)
-    let owns = self.owns_of(f)
+    let slots = global.slots
     let all = self.arranged(note, f, slots, args)?
     self.note_type_args(note, first)
-    Ok((Called { name: f, ty, slots, owns, first }, all))
+    Ok((Called { name: f, ty, slots, owns: list(global.owns), first, is_global: true }, all))
 }
 
 fn Checker.note_callee_type(self, note: Note, ty: Ty) {
@@ -350,7 +359,7 @@ fn Checker.call(self, note: Note, called: Called, args: List<Expr>) -> Result<Ty
 }
 
 fn Checker.lending(self, called: Called, args: List<Expr>, params: List<Ty>) -> LendingCall {
-    let global = if self.local(called.name) is None { self.known.globals.get(called.name) } else { None }
+    let global = if called.is_global || self.local(called.name) is None { self.known.globals.get(called.name) } else { None }
     LendingCall { f: called.name, args, params, owns: called.owns, declared: global.map(fn(f) { f.scheme.ty }) }
 }
 
@@ -375,8 +384,26 @@ fn Checker.gives_away(self, call: LendingCall, i: Int) -> Result<Bool, Str> {
 /// whose type is a type parameter, the method of a trait it must have.
 pub fn Checker.method_call(self, note: Note, base: Expr, name: Str, args: List<Arg>) -> Result<Ty, Str> {
     // `Counter.new(...)`: a type's name, not a value's.
-    if let .Var(of) = base.kind and self.is_type(of.means) {
-        return self.static_call(note, of: of.means, name, args)
+    match base.kind {
+        .Var(of) if self.is_type(of.means) => {
+            if let Some(f) = self.for_all(note, name) and !self.known.globals.contains_key("{of.means}.{name}") {
+                return self.call_for_type(note, f, .Named { name: of, args: [] }, args)
+            }
+            return self.static_call(note, of: of.means, name, args)
+        }
+        .TypeOf(ty) => {
+            if let .Named { name: of, args: given } = ty and self.known.globals.contains_key("{of.means}.{name}") {
+                if given.len() > 0 {
+                    return Err("{of.text} has a function of its own named {name}, for whatever it holds: write {of.text}.{name}(...)")
+                }
+                return self.static_call(note, of: of.means, name, args)
+            }
+            let Some(f) = self.for_all(note, name) else {
+                return Err("no function of every type is named {name} here: a type with <...> before a dot is for those, so leave <...> out for the type's own")
+            }
+            return self.call_for_type(note, f, ty, args)
+        }
+        _ => {}
     }
     var base_type = self.expr(base)?
     var ty = self.unknowns.concrete(base_type)
@@ -410,6 +437,9 @@ pub fn Checker.method_call(self, note: Note, base: Expr, name: Str, args: List<A
         note.callee = Some(.Trait(name))
         return Ok(ret)
     }
+    if !(ty is .Var(_)) and let Some(f) = self.for_all(note, name) {
+        return self.call_for_all(note, f, base, base_type, args)
+    }
     if name == "index" && self.known.is_enum(ty) {
         return self.index_call(note, ty, args)
     }
@@ -417,6 +447,44 @@ pub fn Checker.method_call(self, note: Note, base: Expr, name: Str, args: List<A
         return self.built_in_method(note, found, base, base_type, args)
     }
     Err(self.no_method(ty, name))
+}
+
+/// `base.f(args)`, where `f` is a function of every type: a call of its copy for that of `base`.
+fn Checker.call_for_all(self, note: Note, f: Str, base: Expr, base_type: Ty, args: List<Arg>) -> Result<Ty, Str> {
+    if self.for_all_is_static(f) {
+        return Err("{own_name(f)} is a function of a type, not of a value: write {self.shown(base_type)}.{own_name(f)}(...)")
+    }
+    let at = self.at
+    let (called, all) = self.called_global(note, f, args)?
+    let ret = self.apply_method(note, called, base, base_type, all)?
+    self.call_copy(note, f, .Method(f), args, at)
+    Ok(ret)
+}
+
+/// `ty.f(args)`, where `f` is a function of every type.
+fn Checker.call_for_type(self, note: Note, f: Str, ty: Type, args: List<Arg>) -> Result<Ty, Str> {
+    let of = self.written_type(ty)?
+    if !self.for_all_is_static(f) {
+        return Err("{own_name(f)} is a method: call it on a value, like x.{own_name(f)}(), not on the type {self.shown(of)}")
+    }
+    let at = self.at
+    let (called, all) = self.called_global(note, f, args)?
+    // Its type parameters start with the one that it is a function of.
+    if let Some(first) = self.instances.get(called.first) {
+        let _ = self.unify(first.ty, of)
+    }
+    let ret = self.call(note, called, all)?
+    self.call_copy(note, f, .Static(f), args, at)
+    Ok(ret)
+}
+
+/// Note that the call calls `f`, a function of every type, as `callee` says. A trial leaves the
+/// copy that it calls by then.
+fn Checker.call_copy(self, note: Note, f: Str, callee: Callee, args: List<Arg>, at: Pos) {
+    if !self.is_trial {
+        note.callee = Some(callee)
+        self.note_copy_call(Name.of(f), note, args, at)
+    }
 }
 
 /// A call of `Lock.hold`: note what the function it is given uses, which runs with the lock.

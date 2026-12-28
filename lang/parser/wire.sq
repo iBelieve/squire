@@ -11,6 +11,7 @@
 // Changing how a thing is written takes a new seed (tools/seed.sh), as the
 // parser in it writes the old way. Adding a kind of thing does not.
 // wire_checked.sq has what a tree that is checked says besides.
+use @/as_code/type_code
 use @/checker/Checker
 use @/lexer/{Token, Piece, Pos}
 use @/notes/Note
@@ -721,6 +722,11 @@ pub fn Writer.expr(self, expr: Expr) {
         .Var(name) => {
             self.put(7)
             self.name(name)
+        }
+        // Only the checker needs to know what it is of.
+        .TypeOf(ty) => {
+            self.put(7)
+            self.name(Name.of(type_code(Some(ty)).strip_prefix(": ").unwrap_or("")))
         }
         .Argument(name) => {
             self.put(8)
