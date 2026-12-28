@@ -194,7 +194,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - See that a function is pure when a closure of its changes only what the function made and passes to it, as in `xs.iter().reduce(StrBuilder(), fn(b, x) { b.push(x); b })`. It counts as not pure now.
 - See what a function in a global `let` does. A call of one counts as not pure now, whatever it does.
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
-- Make the tests of the checker in `lang/parser` quicker. Each one checks a small prelude first, which the interpreter takes most of a second for. Tests could share what a `lazy let` makes.
 - Name the functions of components, so that profiles and backtraces show more than numbers. Programs have a name section, but a world's component leaves it out: it would make its WebAssembly 10 to 20% larger. It could be an option of `squire-mkimage`.
 - Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.

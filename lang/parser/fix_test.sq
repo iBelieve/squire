@@ -1,6 +1,6 @@
 // Tests of the fixes of errors (fix.sq): those that the checker finds in a program are fixed
 // until none is left that has a fix.
-use @/checks_test/{begun, sources}
+use @/checks_test/{begun, parts_for, sources}
 use @/checking/Session
 use @/codes/classify
 
@@ -33,7 +33,7 @@ fn fixed(session: Session, files: List<(Str, Str)>, called: Option<List<Str>> = 
 
 /// Checks that each code becomes what goes with it, which has no errors.
 fn all_fixed(cases: List<(Str, Str)>) {
-    let session = begun()
+    let session = begun(more: parts_for(cases.iter().map(fn(one) { one.0 }).to_list()))
     for (before, after) in cases {
         assert_eq((before, fixed(session, [("", "{TYPES}{before}")])), (before, ("{TYPES}{after}", [])))
     }
@@ -41,7 +41,7 @@ fn all_fixed(cases: List<(Str, Str)>) {
 
 /// Checks that each has the error that goes with it, which has no fix, and stays as it is.
 fn all_left(cases: List<(Str, Str)>) {
-    let session = begun()
+    let session = begun(more: parts_for(cases.iter().map(fn(one) { one.0 }).to_list()))
     for (code, error) in cases {
         assert_eq(fixed(session, [("", "{TYPES}{code}")]), ("{TYPES}{code}", [error]))
     }

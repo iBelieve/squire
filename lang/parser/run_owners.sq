@@ -42,7 +42,7 @@ pub fn Machine.keep(self, frame: Frame, owner: Owner) -> Result<Nil, Str> {
         .Lend(at) => { frame.places[at] = frame.places[at].seen().lent() }
         .Drop(places) => {
             var first: Result<Nil, Str> = Ok(nil)
-            for at in places.rev() {
+            for at in places.all.rev() {
                 let value = replace(frame.places[at], .Nil)
                 first = earlier(first, then: self.drop_value(value))
             }

@@ -617,7 +617,7 @@ fn api_of(file: &str, source: &Source, checked: &Checked) -> (Result<Api, Vec<Di
     };
     let module = source.own_files().skip(1).find(|path| same(path, file));
     let (checker, errors) = match checked {
-        Ok(checked) => (Some(&checked.checker), 0),
+        Ok(checked) => (Some(&*checked.checker), 0),
         Err(errors) => (None, errors.len()),
     };
     let found = source.api(module, checker).map_err(|wrong| wrong.diagnostics());
