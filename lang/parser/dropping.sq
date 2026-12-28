@@ -11,7 +11,8 @@ use @/ops/DROP
 
 /// The runtime's globals for a list of what is to drop: an array and a length. What waits
 /// (`owed_unowned`) are resources whose owner is done with them, but which something still
-/// uses: they drop once nothing does.
+/// uses: they drop once nothing does. So does what was made to be lent (`owed_new`), and goes to
+/// the end of what waits then.
 record OwedList { items: Int, size: Int }
 
 fn Builder.owed_list(self, name: Str) -> OwedList { OwedList { items: self.rt_global(name), size: self.rt_global("{name}_len") } }
@@ -208,28 +209,70 @@ fn Gen.wait_if_used(self, ty: Ty, value: Int) -> Result<Nil, Str> {
 /// more if it `ends` that. Not those in a resource's fields or a list's items: what uses one
 /// of those lends it itself.
 pub fn Compiler.in_use(self, of: Ty, ends: Bool) -> Result<Int, Str> {
-    let ty = of.given()
     let note = if ends { "unlend" } else { "lend" }
-    self.helper(if ends { "end use" } else { "use" }, ty, [self.shapes.val(ty)], None, fn(gen) {
+    self.each_resource(if ends { "end use" } else { "use" }, of.given(), fn(gen, _) {
+        gen.emit(.LocalGet(0))
+        gen.run(note)
+        Ok(nil)
+    })
+}
+
+/// The function that notes that a value of the type is in use, and so is each resource in the
+/// lists in it, which could change meanwhile.
+pub fn Compiler.use_all(self, of: Ty) -> Result<Int, Str> {
+    self.each_resource("use all", of.given(), fn(gen, ty) {
+        gen.emit(.LocalGet(0))
+        gen.run("lend")
+        if let .List(item) = ty {
+            let (struct_ty, array, _) = self.list_parts(ty)?
+            let one = self.use_all(item)?
+            let i = gen.local(.I32)
+            gen.count_to(i, fn() { gen.length(ty: struct_ty, at: 0) }, fn() {
+                gen.items(ty: struct_ty, at: 0)
+                gen.emit(.LocalGet(i))
+                gen.array_get(array, item)
+                gen.emit(.Call(one))
+                Ok(nil)
+            })?
+        }
+        Ok(nil)
+    })
+}
+
+/// The function that notes that a value of the type, which was made to be lent, is: its
+/// resources are in use, and drop once nothing uses them. What is lent in the type stays.
+pub fn Compiler.lend_new(self, ty: Ty) -> Result<Int, Str> {
+    let owe = self.owe_new()
+    self.each_resource("lend new", ty, fn(gen, of) {
+        let later = self.drop_any(of)?
+        gen.emit(.LocalGet(0))
+        gen.run("lend")
+        gen.emit_all([.LocalGet(0), .RefFunc(later), .Call(owe)])
+        Ok(nil)
+    })
+}
+
+/// The function of the `kind` that does what `each` writes with the value of the type that is its
+/// parameter, if that is a resource or a list, or else with each part of it that is.
+fn Compiler.each_resource(self, kind: Str, ty: Ty, each: sync fn(Gen, Ty) -> Result<Nil, Str>) -> Result<Int, Str> {
+    self.helper(kind, ty, [self.shapes.val(ty)], None, fn(gen) {
         gen.stop_if([.LocalGet(0), REF_IS_NULL])
         let shape = self.shapes.shape_of(ty)
         if shape is Some(.List { .. }) || self.checker.is_resource(ty) {
-            gen.emit(.LocalGet(0))
-            gen.run(note)
-            return Ok(nil)
+            return each(gen, ty)
         }
         match shape {
             Some(.Record { ty: made, fields }) => {
                 for (i, (_, field)) in fields.iter().enumerate() {
                     if self.checker.is_affine(field) {
-                        let part = self.in_use(field, ends)?
+                        let part = self.each_resource(kind, field, each)?
                         gen.get_field(local: 0, ty: made, field: i)
                         gen.emit(.Call(part))
                     }
                 }
                 Ok(nil)
             }
-            Some(.Enum { base, cases }) => gen.each_owned(value: 0, base, cases, fn(held) { Ok([.Call(self.in_use(held, ends)?)]) }),
+            Some(.Enum { base, cases }) => gen.each_owned(value: 0, base, cases, fn(held) { Ok([.Call(self.each_resource(kind, held, each)?)]) }),
             _ => Err("a {ty.shown()} holds no resource"),
         }
     })
@@ -291,6 +334,9 @@ pub fn Compiler.drop_any(self, ty: Ty) -> Result<Int, Str> {
 
 /// The function that adds a value and the function that drops it to the list of what waits.
 pub fn Compiler.owe(self) -> Int { self.push_owed("owe", self.m.owed_list("owed_unowned")) }
+
+/// The same for the list of what was made to be lent, and is: nothing else owns it.
+fn Compiler.owe_new(self) -> Int { self.push_owed("owe new", self.m.owed_list("owed_new")) }
 
 fn Compiler.push_owed(self, kind: Str, to: OwedList) -> Int {
     let OwedList { items, size } = to

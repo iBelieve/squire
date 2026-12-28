@@ -1,0 +1,289 @@
+// What the names with a `lent` type keep until their blocks end: `var shapes: lent List<Shape> = []`.
+//
+// Nothing changes or moves what one of them was lent before that, through whatever name: each
+// place is followed through the names that it goes by (`let u: lent Table = t` makes `u.b` the
+// place `t.b`). A loop does all that is in it again, so what it did before a loan in it counts
+// too, and so does what it did with a `var` that is lent something else later in it.
+use @/checker/Checker
+use @/lent_values/Touch
+use @/loans/LentPlace
+use @/own/LoopMoves
+use @/places/Place
+use @/scope/own_name
+use @/types/Ty
+
+/// What a name keeps lent until the block at `depth` ends.
+pub record KeptLoan {
+    depth: Int,
+    to: Str,
+    /// The place as the code that lent it wrote it, and as errors call it.
+    place: Place,
+    shown: Str,
+    /// Whether what is lent is what is there, and not something in it.
+    is_exact: Bool,
+    from: List<Origin>,
+}
+
+/// A place that another one is, or is in, once the names for loans are followed.
+pub record Origin {
+    place: Place,
+    is_exact: Bool,
+    /// The names that were followed.
+    via: List<Str>,
+}
+
+/// What a loop does with a loan that the `var` `name` has, which counts for one that it gets later in the loop too.
+pub record LoanUse { name: Str, way: UseWay }
+
+pub enum UseWay {
+    /// Another name keeps it.
+    Kept(Str),
+    /// The function gives it.
+    Given,
+    /// It goes `to` a call, or a value, with `other`, which is from these places.
+    Beside { to: Str, other: Place, from: List<Origin> },
+}
+
+// Where a loan comes from.
+
+/// The places that `place` is, or is in, as far as is known here.
+pub fn Checker.origins(self, place: Place, is_exact: Bool) -> List<Origin> {
+    self.followed(Origin { place, is_exact, via: [] }, self.scopes.len())
+}
+
+fn Checker.all_origins(self, places: List<Place>, is_exact: Bool) -> List<Origin> {
+    var all: List<Origin> = []
+    for place in places {
+        all.push_all(self.origins(place, is_exact))
+    }
+    all
+}
+
+/// `origins` of one that the outer `depth` scopes know.
+fn Checker.followed(self, one: Origin, depth: Int) -> List<Origin> {
+    let Some((at, local)) = self.local_in(one.place.root, depth) else { return [one] }
+    let from = local.lent_from.unwrap_or([])
+    let via = one.via + [one.place.root]
+    // The caller's, the function's own, or a `var` that is lent nothing yet.
+    if from.len() == 0 {
+        return if local.is_lent && local.kind == .Var { [Origin { via, ..one }] } else { [one] }
+    }
+    var all: List<Origin> = []
+    for place in from {
+        // A part of what is known to be all that is there is that part of it.
+        let is_exact = one.is_exact && local.is_whole
+        let next = if local.is_whole { Place { root: place.root, fields: place.fields + one.place.fields } } else { place }
+        all.push_all(self.followed(Origin { place: next, is_exact, via }, at + 1))
+    }
+    all
+}
+
+/// The names that these were found through.
+fn names_of(origins: List<Origin>) -> List<Str> {
+    var all: List<Str> = []
+    for one in origins {
+        all.push_all(one.via)
+    }
+    all
+}
+
+/// Whether code that is given a value of the type `ty`, for a call, could change a resource in one that it has.
+fn Checker.can_change_in(self, ty: Ty, seen: List<Str> = []) -> Bool {
+    match self.resolve(ty) {
+        .List(item) | .Lent(item) => self.can_change_in(item, seen),
+        .Tuple(parts) => parts.iter().any(fn(part) { self.can_change_in(part, seen) }),
+        // It could stand for any.
+        .Param(_) | .Var(_) => true,
+        .Named { name, args } => {
+            if seen.contains(name) {
+                return false
+            }
+            let Some(info) = self.known.types.get(name) else { return false }
+            let held = info.body.types().iter().map(fn(one) { one.with_params(args) })
+            if info.is_resource { held.any(fn(one) { self.may_be_resource(one) }) } else { held.any(fn(one) { self.can_change_in(one, seen: seen + [name]) }) }
+        }
+        _ => false,
+    }
+}
+
+// What code does with places.
+
+/// Whether a call that is passed what is at this origin could change what is at `kept`.
+fn Origin.is_reached_by(self, passed: Origin) -> Bool {
+    let (inside, around) = (self.place.fields.len(), passed.place.fields.len())
+    self.place.overlaps(passed.place) && (around < inside || !self.is_exact || (around == inside && !passed.is_exact))
+}
+
+/// Whether this forbids what the code did, whose way of writing the place counts if both write it the same.
+fn KeptLoan.forbids(self, touch: Touch, is_same_time: Bool) -> Bool {
+    let clash = fn(kept: Origin, other: Origin) { if touch.is_passed { kept.is_reached_by(other) } else { kept.place.overlaps(other.place) } }
+    if is_same_time && self.place.root == touch.place.root {
+        return clash(Origin { place: self.place, is_exact: self.is_exact, via: [] }, Origin { place: touch.place, is_exact: true, via: [] })
+    }
+    touch.origins.iter().any(fn(other) { !other.via.contains(self.to) && self.from.iter().any(fn(kept) { clash(kept, other) }) })
+}
+
+/// The code being checked does something with the resources of the type `ty` at `place`: what `how` says. Fail if a
+/// name keeps a loan that forbids that, and note it for the loops around the code.
+pub fn Checker.touches(self, place: Place, ty: Ty, how: Str, is_passed: Bool) -> Result<Nil, Str> {
+    if self.kept_loans.len() == 0 && self.around().len() == 0 {
+        return Ok(nil)
+    }
+    if !self.may_be_resource(ty) || (is_passed && !self.can_change_in(ty)) {
+        return Ok(nil)
+    }
+    // A `var` that is given another loan changes nothing at the places of the one that it had.
+    if !is_passed && self.names_whole(place) {
+        return Ok(nil)
+    }
+    let origins = if !is_passed && place.fields.len() == 0 { [Origin { place, is_exact: true, via: [] }] } else { self.origins(place, is_exact: true) }
+    let touch = Touch { place, how, is_passed, origins }
+    for kept in self.kept_loans {
+        if kept.forbids(touch, is_same_time: true) {
+            self.if_resource(ty, "{own_name(kept.to)} is lent from {kept.shown} until its block ends, so {place.shown()} cannot be {how} before that")?
+        }
+    }
+    for around in self.around() {
+        around.touched.push(touch)
+    }
+    Ok(nil)
+}
+
+/// The places that `place` is, if a name with a `lent` type has it: what is lent to code is not known by that name.
+pub fn Checker.unnamed(self, place: Place) -> List<Place> {
+    if self.kept_loans.len() == 0 {
+        return [place]
+    }
+    self.unnamed_in(place, self.scopes.len())
+}
+
+fn Checker.unnamed_in(self, place: Place, depth: Int) -> List<Place> {
+    let Some((at, local)) = self.local_in(place.root, depth) else { return [place] }
+    // A loop's item is not such a name.
+    let Some(from) = local.lent_from else { return [place] }
+    if !local.is_whole || !local.by_call || from.len() == 0 {
+        return [place]
+    }
+    var all: List<Place> = []
+    for one in from {
+        all.push_all(self.unnamed_in(Place { root: one.root, fields: one.fields + place.fields }, at + 1))
+    }
+    all
+}
+
+/// What is lent to code, each place as `unnamed` gives it.
+pub fn Checker.unnamed_loans(self) -> List<LentPlace> {
+    if self.kept_loans.len() == 0 {
+        return self.lent_places
+    }
+    var all: List<LentPlace> = []
+    for lent in self.lent_places {
+        for place in self.unnamed(lent.place) {
+            all.push(LentPlace { place, ..lent })
+        }
+    }
+    all
+}
+
+/// Whether it is a `var` which is only lent something that is all in another place.
+fn Checker.names_whole(self, place: Place) -> Bool {
+    match self.local(place.root) { Some((_, local)) => place.fields.len() == 0 && local.kind == .Var && local.is_lent && local.is_whole, None => false }
+}
+
+/// The loops around the code being checked, which does what it does each time round.
+fn Checker.around(self) -> List<LoopMoves> { self.loops + self.heads }
+
+/// The code uses the loans that `origins` were found through, in this way. It counts for the loops past `depth` scopes.
+fn Checker.uses_loans(self, origins: List<Origin>, way: UseWay, depth: Int = -1) {
+    let around = self.around().iter().filter(fn(one) { one.outside > depth }).to_list()
+    if around.len() == 0 {
+        return nil
+    }
+    for name in names_of(origins) {
+        for this in around {
+            this.loan_uses.push(LoanUse { name, way })
+        }
+    }
+}
+
+/// The function being checked gives what is at `place`.
+pub fn Checker.gives_loan(self, place: Place) { self.uses_loans(self.origins(place, is_exact: true), .Given) }
+
+/// What is at `a` and at `b` goes to the call `f`, or in a value, which takes them for different resources.
+pub fn Checker.uses_both(self, a: Place, b: Place, f: Str) {
+    let to = if f == "" { "one value" } else { own_name(f) }
+    if self.around().len() > 0 {
+        let (from_a, from_b) = (self.origins(a, is_exact: true), self.origins(b, is_exact: true))
+        self.uses_loans(from_a, .Beside { to, other: b, from: from_b })
+        self.uses_loans(from_b, .Beside { to, other: a, from: from_a })
+    }
+}
+
+// Loans that names keep.
+
+/// `name`, in the scope at `depth`, gets a loan of `raw`, which errors call `shown`.
+pub fn Checker.keep_loan(self, name: Str, depth: Int, raw: Place, shown: Str, is_exact: Bool) -> Result<Nil, Str> {
+    let from = self.origins(raw, is_exact)
+    let kept = KeptLoan { depth, to: name, place: raw, shown, is_exact, from }
+    for this in self.around().iter().filter(fn(one) { one.outside > depth }) {
+        if let Some(one) = this.touched.iter().find(fn(touch) { kept.forbids(touch, is_same_time: false) }) {
+            return Err("{shown} is lent to {own_name(name)} here, and {one.place.shown()} is {one.how} earlier in this loop, which the next time round would do while {own_name(name)} still has it")
+        }
+    }
+    self.uses_loans(from, .Kept(name), depth)
+    self.kept_loans.push(kept)
+    Ok(nil)
+}
+
+/// The `var` `name`, in the scope at `depth`, had the loans `before`, and gets those of `raw` too, which are `added` as
+/// that scope knows it: fail if a loop around this used what it had, in a way that is wrong with what it gets.
+pub fn Checker.gets_more(self, name: Str, depth: Int, before: List<Place>, raw: List<Place>, added: List<Place>, is_exact: Bool) -> Result<Nil, Str> {
+    let new = added.iter().filter(fn(place) { !before.contains(place) }).to_list()
+    let origins = self.all_origins(raw, is_exact)
+    for this in self.around().iter().filter(fn(one) { one.outside > depth }) {
+        for used in this.loan_uses.iter().filter(fn(one) { one.name == name }) {
+            self.fits_use(used, this, new, origins)?
+        }
+        for touch in this.touched.iter().filter(fn(one) { names_of(one.origins).contains(name) }).to_list() {
+            let via = names_of(touch.origins)
+            let again = Touch { origins: origins.iter().map(fn(one) { Origin { via, ..one } }).to_list(), ..touch }
+            if let Some(kept) = self.kept_loans.iter().find(fn(kept) { kept.forbids(again, is_same_time: false) }) {
+                return Err("{own_name(name)} is lent something else here, and {touch.place.shown()} is {touch.how} earlier in this loop, which the next time round would do while {own_name(kept.to)} is still lent {kept.shown}")
+            }
+            this.touched.push(again)
+        }
+    }
+    Ok(nil)
+}
+
+/// Fail if the loop could not use its `var` as `used` says once that has one of the loans `new`, which are of `origins`.
+fn Checker.fits_use(self, used: LoanUse, this: LoopMoves, new: List<Place>, origins: List<Origin>) -> Result<Nil, Str> {
+    let name = own_name(used.name)
+    match used.way {
+        .Kept(to) => if new.len() > 0 { Err("{name} is lent something else here, and earlier in this loop {own_name(to)} is lent what {name} has, which would be this the next time round: use another name here") } else { Ok(nil) },
+        .Given => match new.iter().find(fn(place) { !self.outlasts(place) }) {
+            Some(place) => Err("{name} is lent something else here, {place.shown()}, which ends with this function, and earlier in this loop the function gives what {name} has: it cannot lend this on the next time round"),
+            None => Ok(nil),
+        },
+        .Beside { to, other, from } => {
+            // A loop has each item once.
+            let is_next = fn(a: Origin, b: Origin) { a.via == b.via && a.via.len() == 1 && self.is_item_of(this, a.via[0]) }
+            if origins.iter().any(fn(one) { from.iter().any(fn(beside) { one.place.overlaps(beside.place) && !is_next(one, beside) }) }) {
+                return Err("{name} is lent something else here, which may be {other.shown()}, and earlier in this loop both go to {to}: a resource is lent to one parameter at a time")
+            }
+            Ok(nil)
+        }
+    }
+}
+
+/// Whether `name` is the item that the loop has.
+fn Checker.is_item_of(self, this: LoopMoves, name: Str) -> Bool {
+    match self.local(name) { Some((depth, local)) => depth == this.outside && local.is_whole, None => false }
+}
+
+/// The scope at `depth` ends, and what its names were lent.
+pub fn Checker.end_kept_loans(self, depth: Int) {
+    if self.kept_loans.iter().any(fn(one) { one.depth >= depth }) {
+        self.kept_loans = self.kept_loans.iter().filter(fn(one) { one.depth < depth }).to_list()
+    }
+}

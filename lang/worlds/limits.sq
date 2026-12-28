@@ -196,6 +196,18 @@ fn first() {
     ]))
 }
 
+resource Hand { var held: List<Tickets.Ticket> }
+
+fn Hand.adds_up(self) -> U32 { await Tickets.numbers(self.held, after: u32(4)) }
+
+// Gives away a card that the host is counting.
+fn Hand.plays(self) -> U32 {
+    await Waiter.rest(u32(1))
+    drop(self.held.pop())
+    print("played")
+    u32(1)
+}
+
 // The host uses the ticket until its call is over, which nobody waits for.
 fn left() {
     print(await limited(5, fn() {
@@ -212,6 +224,15 @@ fn left() {
     print("number {await ticket.number(after: u32(1))}")
     drop(ticket)
     print("nobody has it")
+    await Waiter.rest(u32(10))
+    // And if it was in a list, which changes meanwhile.
+    var all = [Tickets.Ticket(u32(10)), Tickets.Ticket(u32(20))]
+    print("numbers {within 5 { await Tickets.numbers(all, after: u32(9)) } else { u32(0) }}")
+    drop(all.pop())
+    print("one is left, which goes on: {await Tickets.numbers(all, after: u32(1))}")
+    await Waiter.rest(u32(10))
+    let hand = Hand { held: all }
+    print(await at_once([fn() { await hand.adds_up() }, fn() { await hand.plays() }]))
     await Waiter.rest(u32(10))
     print("left ends")
 }

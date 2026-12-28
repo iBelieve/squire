@@ -1,0 +1,263 @@
+// Values that are made to lend what is in them: `draw([.Image { pixels: canvas.pixels }])`.
+//
+// A list, a record, a tuple or a case that is written where a call is only lent a value lends the
+// resources that are put in it from a place: they stay with their owners. So does one that goes to
+// a `let` or a `var` with a `lent` type, which can so gather loans: `var shapes: lent List<Shape> = []`,
+// then `shapes.push(...)`. It is a loan like that of a function (loans.sq), of each place that it was
+// given something from. What is made in it, and so has no other owner, ends once nothing uses it.
+use @/checker/Checker
+use @/kept_loans/Origin
+use @/loans/LentPlace
+use @/places/{ITEM, Place, last_value}
+use @/scope/Local
+use @/tree/{Expr, Maker, Stmt}
+use @/types/Ty
+
+/// A place whose resources code changed, moved or passed on, and what for, as errors call it.
+pub record Touch {
+    place: Place,
+    how: Str,
+    /// Whether it was only passed on: then what is in it may have changed, but not itself.
+    is_passed: Bool,
+    /// The places that it is, or is in.
+    origins: List<Origin>,
+}
+
+/// The expressions that make this one, if it is one that others make: its items, fields or
+/// parts, or what each of its branches gives.
+pub fn Checker.made_of(self, expr: Expr) -> List<Expr> {
+    match expr.kind {
+        // A resource owns what is in it.
+        .Record { maker, .. } if self.makes_resource(maker) => [],
+        .List(parts) | .Tuple(parts) => parts,
+        .Record { fields, .. } => fields.iter().map(fn(field) { field.value }).to_list(),
+        .Call { callee: Expr { kind: .Case(_), .. }, args } => args.iter().map(fn(arg) { arg.value }).to_list(),
+        .Block(body) | .Body(body) | .Defer { body, .. } | .Timed { body, .. } => last_made(body),
+        .If { then, otherwise, .. } => last_made(then) + match otherwise { Some(other) => [other], None => [] },
+        .IfAll { all, otherwise } => [all, otherwise],
+        .Match { arms, .. } => arms.iter().map(fn(arm) { arm.body }).to_list(),
+        _ => [],
+    }
+}
+
+fn last_made(body: List<Stmt>) -> List<Expr> { match last_value(body) { Some(value) => [value], None => [] } }
+
+/// Whether it is written out as a value that holds others.
+fn Checker.holds_others(self, expr: Expr) -> Bool {
+    let is_resource = match expr.kind { .Record { maker, .. } => self.makes_resource(maker), _ => false }
+    !is_resource && expr.kind is .List(_) | .Tuple(_) | .Record { .. } | .Call { callee: Expr { kind: .Case(_), .. }, .. }
+}
+
+pub fn Checker.makes_resource(self, maker: Maker) -> Bool {
+    let .Record(name) = maker else { return false }
+    match self.known.types.get(name.means) { Some(info) => info.is_resource, None => false }
+}
+
+/// Before it is checked: it is lent where it goes, and so is all that makes it.
+pub fn Checker.mark_lends(self, expr: Expr) {
+    expr.note.lends = true
+    for part in self.made_of(expr) {
+        self.mark_lends(part)
+    }
+}
+
+/// Before the argument is checked: if it is a value that holds others, it lends them.
+pub fn Checker.lends_parts(self, expr: Expr) {
+    if self.holds_others(expr) {
+        self.mark_lends(expr)
+    }
+}
+
+/// The places that the value, which holds others, has what is lent in it from, if anything is.
+pub fn Checker.lent_parts(self, expr: Expr) -> Option<List<Place>> {
+    if !expr.note.lends || !self.holds_others(expr) {
+        return None
+    }
+    var all: Option<List<Place>> = None
+    for part in self.made_of(expr) {
+        if let Some(places) = part.note.lent_from {
+            all = Some(all.unwrap_or([]) + places)
+        }
+    }
+    all
+}
+
+/// `expr`, of the type `ty`, was checked, and goes where it is only lent: note that it is a loan.
+pub fn Checker.lend_part(self, expr: Expr, ty: Ty) -> Result<Nil, Str> {
+    let note = expr.note
+    if note.lent_from is None {
+        if expr.is_place() {
+            let Some(place) = expr.place() else { return Err("what this is a part of ends here, so it cannot be lent: name that first (let x = ...)") }
+            note.borrows = true
+            note.lent_from = Some([place])
+            self.lent_places.push(LentPlace { place, ty, to: "this value", hold: .Stay })
+        } else {
+            // A case that holds nothing needs no owner.
+            note.is_new = !(expr.kind is .Case(_))
+            note.lent_from = Some([])
+        }
+    }
+    note.is_lent = true
+    self.parts_differ(expr)
+}
+
+/// Fail if two fields of the value are lent one resource: code that has them takes them for two. A
+/// list can hold one twice, as no code counts on its items to differ.
+pub fn Checker.parts_differ(self, expr: Expr) -> Result<Nil, Str> {
+    if !expr.note.lends || !(expr.kind is .Tuple(_) | .Record { .. }) {
+        return Ok(nil)
+    }
+    let parts = self.made_of(expr).iter().map(fn(part) { part.note.lent_from.unwrap_or([]) }).to_list()
+    var before: List<Place> = []
+    for part in parts {
+        for one in part {
+            if before.iter().any(fn(other) { self.not_both(a: other, b: one, f: "") is Err(_) }) {
+                return Err("{one.shown()} is in this value twice, or may be: code that is given the value takes its parts for different resources, so lend it once")
+            }
+        }
+        before = before + part
+    }
+    Ok(nil)
+}
+
+// Names for loans: `let file: lent File = desk.file`.
+
+/// `let name: lent ty = value`, or a `var`.
+pub fn Checker.let_lent(self, name: Str, ty: Ty, value: Expr, is_var: Bool) -> Result<Nil, Str> {
+    if self.scopes.len() == 0 {
+        return Err("{name} is lent, so it cannot be a global, which would keep it: use it in a function")
+    }
+    if is_var {
+        self.not_anothers_list(name, value, ty)?
+    }
+    self.mark_lends(value)
+    let before = self.lent_now()
+    self.expect(value, ty, name)?
+    if !is_var && value.note.lent_from is None && !self.holds_others(value) && !value.is_place() && self.made_of(value).len() == 0 {
+        return Err("{name} has a value of its own here, which nothing lends: leave out lent")
+    }
+    self.lend_part(value, ty)?
+    self.stop_lending(before)
+    self.define(name, ty, if is_var { .Var } else { .Let })?
+    self.names_lent([name], [], ty)
+    let Some((depth, local)) = self.local(name) else { return Ok(nil) }
+    local.is_whole = value.is_place()
+    self.lends_to(name, depth, local, value)
+}
+
+/// Fail unless the `var` `name` gets a list of its own, as code can push to it: one written out.
+fn Checker.not_anothers_list(self, name: Str, value: Expr, ty: Ty) -> Result<Nil, Str> {
+    if !(self.resolve(ty) is .List(_)) || value.kind is .List(_) {
+        return Ok(nil)
+    }
+    Err("{name} is a var of lent items, and this list could be another's, which it would change: start it with {name} = [], then push each item")
+}
+
+/// The local `var` that `expr` is, if what is in it is lent.
+pub fn Checker.lent_var(self, expr: Expr) -> Option<(Int, Local)> {
+    let (depth, local) = self.local(expr.variable()?)?
+    if local.kind == .Var && local.is_lent { Some((depth, local)) } else { None }
+}
+
+/// Fail if the list or place `expr` is in a `var` that is only lent what is in it. What is in a resource that it
+/// was lent can change, as that resource does.
+pub fn Checker.not_in_lent_var(self, expr: Expr) -> Result<Nil, Str> {
+    let Some(place) = expr.place() else { return Ok(nil) }
+    match self.local(place.root) {
+        Some((_, local)) if local.kind == .Var && local.is_lent && !self.is_in_resource(place, local.ty) => Err("{place.root} is only lent what is in it, so nothing can be taken out of it or replaced in it: push to it, or give it a new value"),
+        _ => Ok(nil),
+    }
+}
+
+/// Whether the place, whose variable is of the type `root`, is in a resource.
+fn Checker.is_in_resource(self, place: Place, root: Ty) -> Bool {
+    var ty = self.resolve(root)
+    for field in place.fields {
+        if self.is_resource(ty) {
+            return true
+        }
+        let part = if field == ITEM { Ok(ty.item()) } else { self.field_of(ty, field) }
+        let Ok(held) = part else { return false }
+        ty = self.resolve(held)
+    }
+    false
+}
+
+/// `target = value`, where the target is the `var` `local`, which is lent what is in it.
+pub fn Checker.assign_lent(self, target: Expr, name: Str, depth: Int, local: Local, value: Expr) -> Result<Nil, Str> {
+    let ty = self.variable_place(name)?
+    self.changes_own(name)?
+    self.not_anothers_list(name, value, ty)?
+    self.note_change(name)
+    if let .Var(of) = target.kind {
+        self.note_local(of)
+    }
+    self.not_walked(target)?
+    self.not_lent_place(target.place(), ty, "changed")?
+    self.note_type(target, ty)
+    target.note.is_lent = true
+    self.mark_lends(value)
+    let before = self.lent_now()
+    self.expect(value, ty, name)?
+    self.lend_part(value, ty)?
+    self.stop_lending(before)
+    local.is_whole = local.is_whole && value.is_place()
+    self.lends_to(name, depth, local, value)
+}
+
+/// `item`, of the type `ty`, which was marked before it was checked, goes in the list of the `var` `target`.
+pub fn Checker.push_lent(self, target: Expr, item: Expr, ty: Ty) -> Result<Nil, Str> {
+    let (Some((depth, local)), Some(name)) = (self.lent_var(target), target.variable()) else { return Ok(nil) }
+    self.changes_own(name)?
+    self.note_change(name)
+    self.not_lent_place(target.place(), local.ty, "changed")?
+    self.not_walked(target)?
+    self.lend_part(item, ty)?
+    self.lends_to(name, depth, local, item)
+}
+
+/// The variable `name`, which is `local` in the scope at `depth`, has the loan `value` until its block ends.
+fn Checker.lends_to(self, name: Str, depth: Int, local: Local, value: Expr) -> Result<Nil, Str> {
+    let from = value.note.lent_from.unwrap_or([])
+    if from.iter().any(fn(place) { place.root == name }) {
+        return Err("{name} cannot be lent a part of itself")
+    }
+    var places: List<Place> = []
+    for raw in from {
+        let around = self.out_to([raw], depth, scopes: self.scopes.len()).map_err(fn(of) { "{of} ends with its block, and {name} would still lend it then: define {of} outside the block" })?
+        for place in around {
+            self.keep_loan(name, depth, raw, place.shown(), is_exact: self.lends_whole(value))?
+            places.push(place)
+        }
+    }
+    let before = local.lent_from.unwrap_or([])
+    self.gets_more(name, depth, before, raw: from, added: places, is_exact: self.lends_whole(value))?
+    local.lent_from = Some(before + places)
+    Ok(nil)
+}
+
+/// Whether each place that `expr` is lent from is that of a resource in it: none is of what a
+/// function lent, which could be anything there.
+fn Checker.lends_whole(self, expr: Expr) -> Bool {
+    if expr.is_place() {
+        return true
+    }
+    let parts = self.made_of(expr)
+    if parts.len() > 0 { parts.iter().all(fn(part) { self.lends_whole(part) }) } else { expr.note.lent_from.unwrap_or([]).len() == 0 }
+}
+
+/// The places outside the scopes past the one at `depth` that `places`, which the outer `scopes` know,
+/// are or are lent from; or the name of one that ends before.
+pub fn Checker.out_to(self, places: List<Place>, depth: Int, scopes: Int) -> Result<List<Place>, Str> {
+    var around: List<Place> = []
+    for place in places {
+        match self.local_in(place.root, scopes) {
+            Some((at, local)) if at > depth => {
+                let Some(from) = local.lent_from else { return Err(place.root) }
+                around = around + self.out_to(from, depth, scopes: at + 1)?
+            }
+            _ => around.push(place),
+        }
+    }
+    Ok(around)
+}

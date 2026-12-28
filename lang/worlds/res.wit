@@ -19,6 +19,12 @@ interface host {
     tally: tally,
   }
 
+  /// A tally that is lent, with a name.
+  record lent-pair {
+    name: string,
+    tally: borrow<tally>,
+  }
+
   /// `n` new tallies, at 0.
   tallies: func(n: u32) -> list<tally>;
   /// A new tally at 7, with a name.
@@ -27,6 +33,8 @@ interface host {
   maybe: func(yes: bool) -> option<tally>;
   /// Take `ts` for good: their totals, added.
   sum: func(ts: list<tally>) -> u32;
+  /// The names and totals of `ps`, whose tallies are lent.
+  totals: func(ps: list<lent-pair>) -> string;
   /// Take `t` and its name, and give them back the other way around.
   flip: func(t: tuple<tally, string>) -> tuple<string, tally>;
 }
@@ -37,7 +45,7 @@ interface console {
 }
 
 interface api {
-  use host.{tally};
+  use host.{tally, lent-pair};
 
   /// A class in the file.
   resource counter {
@@ -72,6 +80,14 @@ interface api {
   close: func(f: file) -> string;
   /// Drop what `keep` kept.
   forget: func();
+  /// Lend the host tallies in a list of records.
+  lend-all: func();
+  /// The totals of the host's `ts`, lent, added.
+  peek-all: func(ts: list<borrow<tally>>) -> u32;
+  /// The same of those in `ps`, once other tasks had a turn.
+  peek-pairs: async func(ps: list<lent-pair>) -> u32;
+  /// The names of the files `fs`, lent.
+  names: func(fs: list<borrow<file>>) -> string;
 }
 
 world tester {

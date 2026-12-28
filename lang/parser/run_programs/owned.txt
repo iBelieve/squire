@@ -167,3 +167,22 @@ print(desks[next("i")].rows[0][0][0].name)
 > closing h
 > h
 > closing i
+---
+resource File { name: Str }
+fn File.drop(self) { print("closing {self.name}") }
+fn size(files: List<File>) -> Int { files.len() }
+fn work(top: File) {
+    var all: lent List<File> = [top, File { name: "a" }]
+    all.push(File { name: "b" })
+    let one: lent File = top
+    print(size([one, File { name: "c" }]), size(all))
+    all = []
+    print(size(all))
+}
+work(File { name: "t" })
+> closing c
+> 2 3
+> closing a
+> closing b
+> 0
+> closing t

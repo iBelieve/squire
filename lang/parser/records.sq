@@ -250,6 +250,7 @@ pub fn Checker.changeable_place(self, f: Str, place: Expr) -> Result<Ty, Str> {
     if let Some(root) = self.global_resource(place) {
         return Err("{root} is a global, which the session keeps: define it again to change what it holds")
     }
+    self.not_in_lent_var(place)?
     let ty = match (place.variable(), place.kind) {
         (Some(name), _) => match self.kind_of(name) {
             // take and replace give back what was there: a read too.

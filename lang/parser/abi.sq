@@ -282,14 +282,14 @@ pub fn Abis.squire(self, ty: Abi) -> Ty {
 /// What a stream of this kind ends with.
 pub fn Abis.ending(self, stream: Int) -> Abi { .Result { ok: None, err: self.streams[stream] } }
 
-/// Whether a value of the type can hold a stream.
-pub fn Abis.has_stream(self, ty: Abi) -> Bool {
+/// Whether a value of the type can be or hold one that `is` says.
+pub fn Abis.holds(self, ty: Abi, is: sync fn(Abi) -> Bool) -> Bool {
     match ty {
-        .Stream(_) => true,
-        .List(held) | .Option(held) => self.has_stream(held),
+        _ if is(ty) => true,
+        .List(held) | .Option(held) => self.holds(held, is),
         _ => match self.parts(ty) {
-            Some(parts) => parts.iter().any(fn(part) { self.has_stream(part) }),
-            None => self.cases(ty).iter().any(fn(case) { match case.1 { Some(held) => self.has_stream(held), None => false } }),
+            Some(parts) => parts.iter().any(fn(part) { self.holds(part, is) }),
+            None => self.cases(ty).iter().any(fn(case) { match case.1 { Some(held) => self.holds(held, is), None => false } }),
         },
     }
 }

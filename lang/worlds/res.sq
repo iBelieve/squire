@@ -96,3 +96,34 @@ fn close(own f: File) -> Str {
 fn forget() {
     kept = None
 }
+
+fn lend_all() {
+    let one = Host.Tally(u32(1))
+    let two = Host.Tally(u32(2))
+    print(Host.totals([Host.LentPair { name: "one", tally: one }, Host.LentPair { name: "two", tally: two }, Host.LentPair { name: "one again", tally: one }]))
+    print(Host.totals([Host.LentPair { name: "made", tally: Host.Tally(u32(3)) }]))
+    let both: lent List<Host.Tally> = [one, two]
+    var pairs: lent List<Host.LentPair> = []
+    for tally in both {
+        pairs.push(Host.LentPair { name: "pushed", tally })
+    }
+    print(Host.totals(pairs))
+}
+
+fn peek_all(ts: List<Host.Tally>) -> U32 {
+    var all = u32(0)
+    for t in ts {
+        all += t.add(u32(0))
+    }
+    all
+}
+
+fn peek_pairs(ps: List<Host.LentPair>) -> U32 {
+    await yield_now()
+    let tallies: lent List<Host.Tally> = [ps[0].tally, ps[1].tally]
+    tallies[0].add(u32(0)) + tallies[1].add(u32(0))
+}
+
+fn names(fs: List<File>) -> Str {
+    fs.iter().map(fn(f) { f.name }).to_list().join(", ")
+}
