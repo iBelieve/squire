@@ -131,7 +131,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Make up functions, Streams and resources as arguments. A function that takes one is not tried with made-up arguments, nor is one that calls another component or changes a global.
 - Tell when a made-up argument makes a number overflow. It counts as no failure now, since most functions with a sum in them would have to say how large their numbers can be.
 - Let a function change Bytes that are lent to it. Today it has to take them with `own` and give them back.
-- Allow `return` and `break` as a match arm without braces.
 - Let a `const` hold a Map or a Set, which cannot change once made, so that `lib/sqlite`'s keywords, read as the program is built, can be a Set again rather than a sorted list. A const holds no class's object now, since its fields could change.
 - Let a range in a pattern start or end with a const, as in `LOW..=HIGH`. The parser checks a range's ends now, before it knows what a const is.
 - Let a const that a function or a shift works out be a pattern. The checker works out a pattern's const by itself (`lang/parser/const_patterns.sq`), before the consts are run, and a shift drops bits by its type.
