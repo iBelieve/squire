@@ -76,8 +76,14 @@ fn blank() -> Bytes {
 fn Sketch.stamp(self, at: Spot) {
     let top = max(at.y - BRUSH / 2, 0)
     let bottom = min(at.y + BRUSH / 2, HEIGHT)
+    let left = max(at.x - BRUSH / 2, 0)
+    let right = min(at.x + BRUSH / 2, WIDTH)
+    // A stroke dragged off the page touches none of it there.
+    if top >= bottom || left >= right {
+        return
+    }
     for y in top..bottom {
-        for x in max(at.x - BRUSH / 2, 0)..min(at.x + BRUSH / 2, WIDTH) {
+        for x in left..right {
             let i = (y * WIDTH + x) * 4
             self.page[i] = self.ink.red
             self.page[i + 1] = self.ink.green

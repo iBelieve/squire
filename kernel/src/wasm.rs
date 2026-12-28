@@ -122,10 +122,11 @@ impl CustomCodeMemory for CodeMemory {
 
     fn publish_executable(&self, ptr: *const u8, len: usize) -> Result<()> {
         let range = ptr.addr()..ptr.addr() + len;
-        if let Err(e) = mmu::make_executable(range.clone()) {
-            // Part of the range may be code already: undo that, since the
-            // memory goes back to the heap.
-            if let Err(again) = mmu::make_data(range) {
+        if let Err((stopped, e)) = mmu::make_executable(range.clone()) {
+            // The range before where it stopped is code already: undo that,
+            // since the memory goes back to the heap. Its blocks were split
+            // to fit the range already, so this needs no new tables.
+            if let Err(again) = mmu::make_data(range.start..stopped) {
                 panic!("cannot make code data again after making it executable failed ({e}): {again}");
             }
             return Err(format_err!("making code executable: {e}"));

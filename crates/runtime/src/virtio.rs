@@ -235,6 +235,7 @@ impl gpu::Host for Guest {
             Err(e @ (AttachError::Busy | AttachError::NoMemory)) => return Ok(Err(e.to_string())),
             Err(AttachError::NotGpu) => bail!("{name} started its GPU without a control queue"),
         }
+        let listening = Listening::start(device, self.devices[slot.0 as usize].heard.clone());
         loop {
             let session = self.session(slot)?;
             session.acknowledge_interrupt();
@@ -248,9 +249,7 @@ impl gpu::Host for Guest {
                 Ok(None) => {}
                 Err(e) => bail!("{e}"),
             }
-            let wait = self.scheduler.wait(device.irq);
-            device.interrupt.unmask();
-            wait.await;
+            listening.interrupt(self.scheduler.wait(device.irq)).await;
         }
     }
 }

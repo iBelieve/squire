@@ -305,16 +305,29 @@ impl<A: TableAllocator> AddressSpace<A> {
         perms: Permissions,
         tlb: &mut impl Tlb,
     ) -> Result<(), MapError> {
+        self.protect_as_far_as_it_can(va, len, perms, tlb)
+            .map_err(|(_, e)| e)
+    }
+
+    /// [`Space::protect`], but an error says where it stopped as well: the
+    /// part of the range before that address changed, and nothing after.
+    pub fn protect_as_far_as_it_can(
+        &mut self,
+        va: usize,
+        len: usize,
+        perms: Permissions,
+        tlb: &mut impl Tlb,
+    ) -> Result<(), (usize, MapError)> {
         if !(va | len).is_multiple_of(PAGE_SIZE) {
-            return Err(MapError::Unaligned);
+            return Err((va, MapError::Unaligned));
         }
-        let end = va.checked_add(len).ok_or(MapError::OutOfRange)?;
+        let end = va.checked_add(len).ok_or((va, MapError::OutOfRange))?;
         if end > 1 << VA_BITS {
-            return Err(MapError::OutOfRange);
+            return Err((va, MapError::OutOfRange));
         }
-        let mut va = va;
-        while va < end {
-            va += self.protect_one(va, end, perms, tlb)?;
+        let mut at = va;
+        while at < end {
+            at += self.protect_one(at, end, perms, tlb).map_err(|e| (at, e))?;
         }
         Ok(())
     }
@@ -719,6 +732,15 @@ mod tests {
         assert_eq!(
             s.protect(GIB, 3 * PAGE_SIZE, Permissions::CODE, &mut tlb),
             Err(MapError::NotMapped(GIB + 2 * PAGE_SIZE))
+        );
+        // The first two pages changed before it stopped.
+        assert_eq!(
+            s.protect_as_far_as_it_can(GIB, 3 * PAGE_SIZE, Permissions::CODE, &mut tlb),
+            Err((GIB + 2 * PAGE_SIZE, MapError::NotMapped(GIB + 2 * PAGE_SIZE)))
+        );
+        assert_eq!(
+            s.translate(GIB + PAGE_SIZE),
+            Some((GIB + PAGE_SIZE, Permissions::CODE))
         );
         assert_eq!(
             s.protect(GIB, PAGE_SIZE, Permissions::DEVICE, &mut tlb),

@@ -264,7 +264,8 @@ pub record Drawn {
     marks: List<Mark>,
 }
 
-// Draw what changed, with `windows` from the bottom to the top.
+// Draw what changed, with `windows` from the bottom to the top. If paint or
+// the display fails, all of the screen is drawn the next time.
 pub fn Screen.flush(self, windows: List<Drawn>) -> Result<Nil, Str> {
     let damage = replace(self.damage, [])
     for d in damage {
@@ -272,7 +273,12 @@ pub fn Screen.flush(self, windows: List<Drawn>) -> Result<Nil, Str> {
         var y = d.y
         while y < d.y + d.h {
             let band = Box { x: d.x, y: y, w: d.w, h: min(rows, d.y + d.h - y) }
-            self.draw(band, windows)?
+            if let Err(why) = self.draw(band, windows) {
+                // Draw it all next time: what was not drawn, and all of a
+                // display whose driver restarted, which shows black.
+                self.damage = [Box { x: 0, y: 0, w: self.width, h: self.height }]
+                return Err(why)
+            }
             y += rows
         }
     }

@@ -88,6 +88,15 @@ test "a brush at the page's corner stays on the page" {
     assert_eq(red_at(sketch.page, Spot { x: WIDTH - 2, y: HEIGHT - 2 }), 0x20)
 }
 
+test "a stroke dragged off the page changes none of it there" {
+    let sketch = new_sketch()
+    sketch.changed = None
+    for at in [Spot { x: 10, y: HEIGHT + 10 }, Spot { x: 10, y: -97 }, Spot { x: WIDTH + 10, y: 10 }, Spot { x: -20, y: 10 }] {
+        sketch.stamp(at)
+    }
+    assert_eq(sketch.changed, None)
+}
+
 test "moving with no button down draws nothing" {
     let sketch = new_sketch()
     sketch.pointer(Spot { x: 5, y: 5 }, down: false)

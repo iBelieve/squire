@@ -74,7 +74,12 @@ const READ_NS = u64(50_000_000)
 // restarts.
 const RETRY_NS = u64(1_000_000_000)
 // Why the last read of a device failed, until one works again.
-var failure: Option<Str> = None
+var device_failure: Option<Str> = None
+// Why the screen was last not drawn, until it is.
+var screen_failure: Option<Str> = None
+// The longest an app's `next_events` waits, so that no call holds the
+// compositor long (system/ui.sq).
+const MAX_WAIT_NS = u64(50_000_000)
 
 print("showing windows on a {size.width}x{size.height} screen")
 screen.flush([])?
@@ -82,43 +87,52 @@ screen.flush([])?
 provide squire:ui/Windows {
     resource Window { id: Int }
 
+    // What a call changed is drawn before it returns, but a failure to draw
+    // is the compositor's own: it says so on the console, and draws it all
+    // again the next time.
     fn Window.show(self, nodes: List<Windows.Node>) -> Result<Nil, Str> {
         let shown = show(self.id, nodes)
-        flush()?
+        flush()
         shown
     }
 
     fn Window.paint(self, id: U32, pixels: Memory.SharedBuffer) -> Result<Nil, Str> {
         let painted = paint(id: self.id, canvas_id: int(id), pixels)
-        flush()?
+        flush()
         painted
     }
 
+    // A device that fails is not the app's error: its window gets no events
+    // until the device works again.
     fn Window.next_events(self, timeout_ns: U64) -> Result<List<Windows.Event>, Str> {
         let _ = index(self.id)?
-        within int(timeout_ns) { await until !waits_for_events(self.id) || failure is Some(_) }
+        within int(min(timeout_ns, MAX_WAIT_NS)) { await until !waits_for_events(self.id) }
         // The window may have moved in the list, or closed.
         let win = windows[index(self.id)?]
-        if let Some(why) = failure and win.events.len() == 0 {
-            return Err(why)
-        }
         Ok(replace(win.events, []))
     }
 
     fn Window.drop(self) {
         close(self.id)
-        let _ = flush()
+        flush()
     }
 
     fn open(title: Str) -> Result<Windows.Window, Str> {
         let opened = open(title)
-        flush()?
+        flush()
         Ok(Windows.Window { id: opened? })
     }
 }
 
-fn flush() -> Result<Nil, Str> {
-    screen.flush(windows.iter().map(fn(w) { w.drawn }).to_list())
+// Draw what changed. If that fails, say why, once until it works again.
+fn flush() {
+    match screen.flush(windows.iter().map(fn(w) { w.drawn }).to_list()) {
+        Ok(_) => { screen_failure = None }
+        Err(why) => {
+            if screen_failure != Some(why) { print(why) }
+            screen_failure = Some(why)
+        }
+    }
 }
 
 // Whether the window is open and has no events for its app yet.
@@ -334,13 +348,18 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
     Ok(nil)
 }
 
+// Each reads its device for as long as the compositor runs: an error, of the
+// device or of drawing what it did, is said on the console, and the next
+// read goes on.
 fn read_pointer() -> Result<Nil, Str> {
     while true {
         match await spots(READ_NS, size) {
             Ok(spots) => {
-                failure = None
-                for spot in spots { pointer(spot)? }
-                flush()?
+                device_failure = None
+                for spot in spots {
+                    if let Err(why) = pointer(spot) { print(why) }
+                }
+                flush()
             }
             Err(why) => await failed(why),
         }
@@ -351,19 +370,22 @@ fn read_keys() -> Result<Nil, Str> {
     while true {
         match await keys(READ_NS) {
             Ok(keys) => {
-                failure = None
-                for key in keys { key_event(code: key.code, value: key.value)? }
-                flush()?
+                device_failure = None
+                for key in keys {
+                    if let Err(why) = key_event(code: key.code, value: key.value) { print(why) }
+                }
+                flush()
             }
             Err(why) => await failed(why),
         }
     }
 }
 
-// A device failed: say so to the apps waiting, and to the console once.
+// A device failed: say so on the console, once until one works again, and
+// wait for its driver to restart.
 fn failed(why: Str) {
-    if failure != Some(why) { print(why) }
-    failure = Some(why)
+    if device_failure != Some(why) { print(why) }
+    device_failure = Some(why)
     await Timer.wait_for(RETRY_NS)
 }
 

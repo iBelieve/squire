@@ -427,12 +427,17 @@ impl Tlb for CpuTlb {
 /// RAM, then run `then`. Meanwhile the other cores stand still, and this one
 /// takes no interrupts: splitting a block unmaps it for a moment, and nobody
 /// must find their data gone.
-fn protect(range: Range<usize>, perms: Permissions, then: impl FnOnce()) -> Result<(), paging::MapError> {
+/// On an error, the part of `range` before the address it gives changed.
+fn protect(
+    range: Range<usize>,
+    perms: Permissions,
+    then: impl FnOnce(),
+) -> Result<(), (usize, paging::MapError)> {
     // Waiting for this lock, a core takes interrupts, so it can be stopped.
     let mut space = SPACE.lock();
     let space = space.as_mut().expect("mmu::init not called");
     cores::with_others_stopped(|| {
-        let result = space.protect(range.start, range.len(), perms, &mut CpuTlb { base: 0 });
+        let result = space.protect_as_far_as_it_can(range.start, range.len(), perms, &mut CpuTlb { base: 0 });
         then();
         result
     })
@@ -441,10 +446,11 @@ fn protect(range: Range<usize>, perms: Permissions, then: impl FnOnce()) -> Resu
 /// Make `range` executable code: read-only and executable, with the
 /// instruction caches seeing what was written there. `range` must be page
 /// aligned, in the heap, and owned by the caller, who must not write to it
-/// until [`make_data`].
-pub fn make_executable(range: Range<usize>) -> Result<(), paging::MapError> {
+/// until [`make_data`]. On an error, the part of `range` before the address
+/// it gives is code already.
+pub fn make_executable(range: Range<usize>) -> Result<(), (usize, paging::MapError)> {
     if !(range.start | range.end).is_multiple_of(PAGE_SIZE) {
-        return Err(paging::MapError::Unaligned);
+        return Err((range.start, paging::MapError::Unaligned));
     }
     // The code was written through the data cache: clean it to the point
     // of unification, where instruction fetches see it.
@@ -466,5 +472,5 @@ pub fn make_executable(range: Range<usize>) -> Result<(), paging::MapError> {
 /// Make code from [`make_executable`] plain data again: read/write, never
 /// executable. Nothing may run from it any more.
 pub fn make_data(range: Range<usize>) -> Result<(), paging::MapError> {
-    protect(range, Permissions::DATA, || {})
+    protect(range, Permissions::DATA, || {}).map_err(|(_, e)| e)
 }
