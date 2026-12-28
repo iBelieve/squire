@@ -16,7 +16,7 @@ package squire:ui@0.1.0;
 /// keyboard and the pointer while an app waits, for every window.
 interface windows {
   /// A canvas's size, in pixels.
-  record canvas-size {
+  record size {
     width: u32,
     height: u32,
   }
@@ -41,7 +41,7 @@ interface windows {
     text-field(string),
     /// A rectangle of pixels the app paints with `paint`. It is white
     /// until then. The pointer over it sends `Pointer` events.
-    canvas(canvas-size),
+    canvas(size),
   }
 
   /// One node of a tree. A tree is a list of nodes: the root first, and

@@ -14,9 +14,9 @@ fake Display {
     // Each rectangle drawn.
     var drawn: List<Box> = []
 
-    fn size() -> Result<Dimensions, Str> { Ok(Dimensions { width: u32(WIDE), height: u32(HIGH) }) }
+    fn size() -> Result<Display.Dimensions, Str> { Ok(Display.Dimensions { width: u32(WIDE), height: u32(HIGH) }) }
 
-    fn draw(area: Area, pixels: Bytes) -> Result<Nil, Str> {
+    fn draw(area: Display.Area, pixels: Bytes) -> Result<Nil, Str> {
         if !display_works { return Err("it went") }
         let b = Box { x: int(area.x), y: int(area.y), w: int(area.width), h: int(area.height) }
         assert_eq(pixels.len(), b.w * b.h * 4)
@@ -28,13 +28,13 @@ fake Display {
 // Text is 8 pixels a character, and 4 more than its size high.
 fake Paint {
     var paint_works = true
-    var last: List<Shape> = []
+    var last: List<Paint.Shape> = []
 
-    fn measure(text: Str, font: Font) -> Result<TextSize, Str> {
-        Ok(TextSize { width: s32(8 * text.char_len()), height: s32(int(font.size) + 4) })
+    fn measure(text: Str, font: Paint.Font) -> Result<Paint.TextSize, Str> {
+        Ok(Paint.TextSize { width: s32(8 * text.char_len()), height: s32(int(font.size) + 4) })
     }
 
-    fn draw(area: Rect, shapes: List<Shape>) -> Result<Bytes, Str> {
+    fn draw(area: Paint.Rect, shapes: List<Paint.Shape>) -> Result<Bytes, Str> {
         if !paint_works { return Err("it trapped") }
         last = list(shapes)
         Ok(bytes(int(area.width) * int(area.height) * 4))
@@ -43,9 +43,9 @@ fake Paint {
 
 // Devices that hand out what is `coming`, a batch a read.
 fake Keyboard {
-    var keys_coming: List<List<KeyEvent>> = []
+    var keys_coming: List<List<Keyboard.KeyEvent>> = []
 
-    fn read(_timeout_ns: U64) -> Result<List<KeyEvent>, Str> {
+    fn read(_timeout_ns: U64) -> Result<List<Keyboard.KeyEvent>, Str> {
         await yield_now()
         if keys_coming.len() == 0 { Ok([]) } else { Ok(keys_coming.pop_first()) }
     }
@@ -53,9 +53,9 @@ fake Keyboard {
 
 fake Pointer {
     var pointer_works = true
-    var moves: List<List<PointerEvent>> = []
+    var moves: List<List<Pointer.PointerEvent>> = []
 
-    fn read(_timeout_ns: U64) -> Result<List<PointerEvent>, Str> {
+    fn read(_timeout_ns: U64) -> Result<List<Pointer.PointerEvent>, Str> {
         if !pointer_works { return Err("it went") }
         await yield_now()
         if moves.len() == 0 { Ok([]) } else { Ok(moves.pop_first()) }
@@ -71,8 +71,8 @@ fake Timer {
 }
 
 /// The pointer at `spot`, as the tablet says it.
-fn pointer_at(spot: Spot) -> PointerEvent {
-    PointerEvent { x: u16(spot.at.x * 51), y: u16(spot.at.y * 85), buttons: u8(spot.buttons) }
+fn pointer_at(spot: Spot) -> Pointer.PointerEvent {
+    Pointer.PointerEvent { x: u16(spot.at.x * 51), y: u16(spot.at.y * 85), buttons: u8(spot.buttons) }
 }
 
 /// The middle of the node at `place` in the bottom window, on the screen.
@@ -86,13 +86,13 @@ fn pressed(s: Spot) -> Spot { Spot { buttons: 1, ..s } }
 
 fn moved_by(s: Spot, dx: Int) -> Spot { Spot { at: Point { x: s.at.x + dx, y: s.at.y }, ..s } }
 
-fn node(id: Int, parent: Option<Int>, kind: Kind) -> Node {
-    Node { id: u32(id), parent: parent.map(fn(p) { u32(p) }), kind }
+fn node(id: Int, parent: Option<Int>, kind: Windows.Kind) -> Windows.Node {
+    Windows.Node { id: u32(id), parent: parent.map(fn(p) { u32(p) }), kind }
 }
 
 /// A window with a button (7), a text field (5) and a canvas (3) of
 /// 100x50, in a column.
-fn controls() -> Result<Window, Str> {
+fn controls() -> Result<Windows.Window, Str> {
     let window = Windows.open("Controls")?
     window.show([
         node(0, None, .Column),
@@ -100,15 +100,15 @@ fn controls() -> Result<Window, Str> {
         node(7, Some(1), .Button("Go")),
         node(8, Some(1), .Text("a label")),
         node(5, Some(0), .TextField("hi")),
-        node(3, Some(0), .Canvas(CanvasSize { width: u32(100), height: u32(50) })),
+        node(3, Some(0), .Canvas(Windows.Size { width: u32(100), height: u32(50) })),
         node(9, Some(0), .TextField("")),
     ])?
     Ok(window)
 }
 
 /// A key `code` going down then up.
-fn tap(code: Int) -> List<KeyEvent> {
-    [KeyEvent { code: u16(code), value: u8(1) }, KeyEvent { code: u16(code), value: u8(0) }]
+fn tap(code: Int) -> List<Keyboard.KeyEvent> {
+    [Keyboard.KeyEvent { code: u16(code), value: u8(1) }, Keyboard.KeyEvent { code: u16(code), value: u8(0) }]
 }
 
 test "the whole screen is drawn first, in bands" {
@@ -163,7 +163,7 @@ test "the pointer over a canvas, and held after a press on it" {
         pointer_at(moved_by(canvas, dx: 400)),
         pointer_at(moved_by(canvas, dx: 500)),
     ]]
-    let at = fn(x: Int, buttons: Int) -> Event { .Pointer { id: u32(3), x: s32(x), y: s32(25), buttons: u32(buttons) } }
+    let at = fn(x: Int, buttons: Int) -> Windows.Event { .Pointer { id: u32(3), x: s32(x), y: s32(25), buttons: u32(buttons) } }
     // A move with the same buttons as the two before it takes the last one's place.
     assert_eq(await window.next_events(u64(1000))?, [at(50, 0), at(50, 1), at(450, 1), at(450, 0)])
 }
@@ -175,7 +175,7 @@ test "a painted canvas must be the canvas's size" {
     assert_eq(window.paint(u32(7), bytes(10)), Err("node 7 is not a canvas in the window"))
     assert_eq(window.paint(u32(70), bytes(10)), Err("node 70 is not a canvas in the window"))
     // The pixels stay while the app shows a tree with the same canvas.
-    window.show([node(0, None, .Column), node(3, Some(0), .Canvas(CanvasSize { width: u32(100), height: u32(50) }))])?
+    window.show([node(0, None, .Column), node(3, Some(0), .Canvas(Windows.Size { width: u32(100), height: u32(50) }))])?
     match windows[0].tree.nodes[1].look {
         .Canvas(canvas) => assert_eq(canvas.pixels, Some(bytes(100 * 50 * 4))),
         _ => assert(false, "a canvas"),
@@ -188,7 +188,7 @@ test "typing goes into the field clicked, and tab goes to the next" {
     let field = middle(4)
     moves = [[pointer_at(pressed(field)), pointer_at(field)]]
     // Shift and a, backspace twice, then tab and b.
-    keys_coming = [[KeyEvent { code: u16(42), value: u8(1) }] + tap(30) + [KeyEvent { code: u16(42), value: u8(0) }] + tap(14) + tap(14) + tap(15) + tap(48)]
+    keys_coming = [[Keyboard.KeyEvent { code: u16(42), value: u8(1) }] + tap(30) + [Keyboard.KeyEvent { code: u16(42), value: u8(0) }] + tap(14) + tap(14) + tap(15) + tap(48)]
     assert_eq(await window.next_events(u64(1000))?, [
         .Changed { id: u32(5), text: "hiA" },
         .Changed { id: u32(5), text: "hi" },

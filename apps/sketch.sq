@@ -32,16 +32,16 @@ const BRUSH = 6
 record Spot { x: Int, y: Int }
 
 // The window's tree.
-fn tree() -> List<Node> {
+fn tree() -> List<Windows.Node> {
     var nodes = [
-        Node { id: u32(0), parent: None, kind: .Column },
-        Node { id: u32(CANVAS), parent: Some(u32(0)), kind: .Canvas(CanvasSize { width: u32(WIDTH), height: u32(HEIGHT) }) },
-        Node { id: u32(6), parent: Some(u32(0)), kind: .Row },
+        Windows.Node { id: u32(0), parent: None, kind: .Column },
+        Windows.Node { id: u32(CANVAS), parent: Some(u32(0)), kind: .Canvas(Windows.Size { width: u32(WIDTH), height: u32(HEIGHT) }) },
+        Windows.Node { id: u32(6), parent: Some(u32(0)), kind: .Row },
     ]
     for ink in INKS {
-        nodes.push(Node { id: u32(ink.id), parent: Some(u32(2)), kind: .Button(ink.label) })
+        nodes.push(Windows.Node { id: u32(ink.id), parent: Some(u32(2)), kind: .Button(ink.label) })
     }
-    nodes.push(Node { id: u32(CLEAR), parent: Some(u32(2)), kind: .Button("Clear") })
+    nodes.push(Windows.Node { id: u32(CLEAR), parent: Some(u32(2)), kind: .Button("Clear") })
     nodes
 }
 
@@ -133,7 +133,7 @@ fn Sketch.pointer(self, at: Spot, down: Bool) {
     }
 }
 
-fn Sketch.handle(self, event: Event) {
+fn Sketch.handle(self, event: Windows.Event) {
     match event {
         .Pointer { id, x, y, buttons } => {
             if int(id) == CANVAS {

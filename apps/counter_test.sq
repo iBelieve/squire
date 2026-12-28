@@ -3,19 +3,19 @@
 // A compositor that hands the window the events in `coming`, a batch a call,
 // and then fails, which ends `run`.
 fake Windows {
-    var shown: List<List<Node>> = []
-    var coming: List<List<Event>> = []
+    var shown: List<List<Windows.Node>> = []
+    var coming: List<List<Windows.Event>> = []
 
     resource Window { title: Str }
 
-    fn open(title: Str) -> Result<Window, Str> { Ok(Window { title }) }
+    fn open(title: Str) -> Result<Windows.Window, Str> { Ok(Windows.Window { title }) }
 
-    fn Window.show(self, nodes: List<Node>) -> Result<Nil, Str> {
+    fn Window.show(self, nodes: List<Windows.Node>) -> Result<Nil, Str> {
         shown.push(list(nodes))
         Ok(nil)
     }
 
-    fn Window.next_events(self, _timeout_ns: U64) -> Result<List<Event>, Str> {
+    fn Window.next_events(self, _timeout_ns: U64) -> Result<List<Windows.Event>, Str> {
         if coming.len() == 0 { return Err("the compositor went") }
         Ok(coming.pop_first())
     }

@@ -25,8 +25,8 @@ let CANVAS = rgb(0xffffff)
 let ARROW_EDGE = rgb(0x101010)
 let ARROW_INSIDE = rgb(0xffffff)
 
-const BODY = Font { size: u32(TEXT_SIZE), bold: false }
-const TITLE_FONT = Font { size: u32(TITLE_SIZE), bold: true }
+const BODY = Paint.Font { size: u32(TEXT_SIZE), bold: false }
+const TITLE_FONT = Paint.Font { size: u32(TITLE_SIZE), bold: true }
 
 // The pointer: an arrow, `#` its outline, `.` inside.
 const ARROW = [
@@ -57,19 +57,19 @@ const MAX_DAMAGE = 16
 // bands of rows.
 const MAX_DRAW = 1024 * 1024
 
-fn rgb(hex: Int) -> Colour {
-    Colour { red: u8(hex >> 16 & 0xff), green: u8(hex >> 8 & 0xff), blue: u8(hex & 0xff) }
+fn rgb(hex: Int) -> Paint.Colour {
+    Paint.Colour { red: u8(hex >> 16 & 0xff), green: u8(hex >> 8 & 0xff), blue: u8(hex & 0xff) }
 }
 
-fn rect(b: Box) -> Rect {
-    Rect { x: s32(b.x), y: s32(b.y), width: s32(b.w), height: s32(b.h) }
+fn rect(b: Box) -> Paint.Rect {
+    Paint.Rect { x: s32(b.x), y: s32(b.y), width: s32(b.w), height: s32(b.h) }
 }
 
-fn fill(b: Box, radius: Int, colour: Colour) -> Shape {
+fn fill(b: Box, radius: Int, colour: Paint.Colour) -> Paint.Shape {
     .Fill { place: rect(b), radius: u32(radius), colour: colour }
 }
 
-fn text(s: Str, at: Point, font: Font, colour: Colour) -> Shape {
+fn text(s: Str, at: Point, font: Paint.Font, colour: Paint.Colour) -> Paint.Shape {
     .Text { text: s, x: s32(at.x), y: s32(at.y), font: font, colour: colour }
 }
 
@@ -156,7 +156,7 @@ pub record Drawn {
     // Its place on the screen.
     place: Box,
     // Its shapes, where it is on the screen.
-    shapes: List<Shape>,
+    shapes: List<Paint.Shape>,
 }
 
 // Draw what changed, with `windows` from the bottom to the top.
@@ -189,14 +189,14 @@ fn Screen.draw(self, band: Box, windows: List<Drawn>) -> Result<Nil, Str> {
         Ok(p) => p,
         Err(e) => { return Err("paint: {e}") }
     }
-    match Display.draw(Area { x: u32(band.x), y: u32(band.y), width: u32(band.w), height: u32(band.h) }, pixels) {
+    match Display.draw(Display.Area { x: u32(band.x), y: u32(band.y), width: u32(band.w), height: u32(band.h) }, pixels) {
         Ok(_) => Ok(nil),
         Err(e) => Err("the display: {e}"),
     }
 }
 
 // The arrow with its tip at `tip`: a fill for each run of a row.
-fn arrow_shapes(tip: Point) -> List<Shape> {
+fn arrow_shapes(tip: Point) -> List<Paint.Shape> {
     var shapes = []
     for row in 0..ARROW.len() {
         let line = list(ARROW[row])
@@ -220,7 +220,7 @@ fn arrow_shapes(tip: Point) -> List<Shape> {
 // The shapes of a window with its corner at `corner`, titled `title`,
 // showing `tree`: whether it has the keyboard, and its focused and pressed
 // nodes by place.
-pub fn window_shapes(corner: Point, title: Str, tree: Tree, focused: Bool, focus: Option<Int>, pressed: Option<Int>) -> Result<List<Shape>, Str> {
+pub fn window_shapes(corner: Point, title: Str, tree: Tree, focused: Bool, focus: Option<Int>, pressed: Option<Int>) -> Result<List<Paint.Shape>, Str> {
     let Point { x, y } = corner
     let w = tree.width
     let h = tree.height
@@ -245,7 +245,7 @@ pub fn window_shapes(corner: Point, title: Str, tree: Tree, focused: Bool, focus
     Ok(shapes)
 }
 
-fn node_shapes(node: Item, corner: Point, focused: Bool, pressed: Bool) -> Result<List<Shape>, Str> {
+fn node_shapes(node: Item, corner: Point, focused: Bool, pressed: Bool) -> Result<List<Paint.Shape>, Str> {
     let r = node.place.moved(corner)
     match node.look {
         .Column => Ok([]),

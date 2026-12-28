@@ -3,15 +3,15 @@
 // A compositor that hands the window the events in `coming`, a batch a call,
 // and then fails, which ends `run`. It keeps each page painted.
 fake Windows {
-    var trees: List<List<Node>> = []
+    var trees: List<List<Windows.Node>> = []
     var pages: List<Bytes> = []
-    var coming: List<List<Event>> = []
+    var coming: List<List<Windows.Event>> = []
 
     resource Window { title: Str }
 
-    fn open(title: Str) -> Result<Window, Str> { Ok(Window { title }) }
+    fn open(title: Str) -> Result<Windows.Window, Str> { Ok(Windows.Window { title }) }
 
-    fn Window.show(self, nodes: List<Node>) -> Result<Nil, Str> {
+    fn Window.show(self, nodes: List<Windows.Node>) -> Result<Nil, Str> {
         trees.push(list(nodes))
         Ok(nil)
     }
@@ -22,7 +22,7 @@ fake Windows {
         Ok(nil)
     }
 
-    fn Window.next_events(self, _timeout_ns: U64) -> Result<List<Event>, Str> {
+    fn Window.next_events(self, _timeout_ns: U64) -> Result<List<Windows.Event>, Str> {
         if coming.len() == 0 { return Err("the compositor went") }
         Ok(coming.pop_first())
     }
@@ -35,7 +35,7 @@ fn new_sketch() -> Sketch {
 /// The red of the pixel at (`x`, `y`) of `page`.
 fn red_at(page: Bytes, at: Spot) -> Int { int(page[(at.y * WIDTH + at.x) * 4]) }
 
-fn on_canvas(at: Spot, buttons: Int) -> Event {
+fn on_canvas(at: Spot, buttons: Int) -> Windows.Event {
     .Pointer { id: u32(CANVAS), x: s32(at.x), y: s32(at.y), buttons: u32(buttons) }
 }
 

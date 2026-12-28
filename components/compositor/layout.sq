@@ -198,9 +198,9 @@ pub fn Tree.place_of(self, id: Int) -> Option<Int> {
 }
 
 // How much room `text` takes on one line, in body text.
-pub fn measure(text: Str, bold: Bool) -> Result<TextSize, Str> {
+pub fn measure(text: Str, bold: Bool) -> Result<Paint.TextSize, Str> {
     let size = if bold { TITLE_SIZE } else { TEXT_SIZE }
-    Paint.measure(text, Font { size: u32(size), bold: bold })
+    Paint.measure(text, Paint.Font { size: u32(size), bold: bold })
 }
 
 // Check `specs` and lay them out. What the person typed into a text field

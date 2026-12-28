@@ -16,6 +16,7 @@
 package squire:virtio-gpu@0.1.0
 use squire:virtio/Device for "virtio:gpu"
 use squire:virtio/Dma
+use squire:virtio/Virtqueue
 use squire:virtio/Gpu
 
 // The size of the control queue: a request and its reply at a time.
@@ -79,15 +80,15 @@ const DISPLAY_INFO = HEADER + 16 * 24
 
 // The control queue, with a request and a reply buffer.
 resource Control {
-    queue: Queue,
+    queue: Virtqueue.Queue,
     // The request and reply buffers. Empty while the queue has them.
-    var buffers: List<Buffer>,
+    var buffers: List<Dma.Buffer>,
 }
 
 resource Screen {
     control: Control,
     // The resource's pixels.
-    backing: Backing,
+    backing: Gpu.Backing,
     width: Int,
     height: Int,
 }
@@ -95,11 +96,11 @@ resource Screen {
 let screen = open()?
 
 provide squire:gfx/Display {
-    fn size() -> Result<Dimensions, Str> {
-        Ok(Dimensions { width: u32(screen.width), height: u32(screen.height) })
+    fn size() -> Result<Display.Dimensions, Str> {
+        Ok(Display.Dimensions { width: u32(screen.width), height: u32(screen.height) })
     }
 
-    fn draw(area: Area, pixels: Bytes) -> Result<Nil, Str> { screen.draw(area, pixels) }
+    fn draw(area: Display.Area, pixels: Bytes) -> Result<Nil, Str> { screen.draw(area, pixels) }
 }
 
 // Start the GPU with its control queue, find the first screen, and show a
@@ -125,7 +126,7 @@ fn open() -> Result<Screen, Str> {
     Gpu.attach_backing(u32(RESOURCE), backing)?
     control.ok(ScanoutRequest { x: 0, y: 0, width: info.width, height: info.height, scanout: 0, resource: RESOURCE }.to_bytes())?
     let screen = Screen { control: control, backing: backing, width: width, height: height }
-    screen.show(Area { x: 0, y: 0, width: info.width, height: info.height })?
+    screen.show(Display.Area { x: 0, y: 0, width: info.width, height: info.height })?
     print("virtio-gpu driver ready: {width}x{height}")
     Ok(screen)
 }
@@ -138,8 +139,8 @@ fn Control.send(self, sent: Bytes, reply_len: Int, expected: Int) -> Result<Byte
     let request = buffers.pop()
     request.write(u32(0), sent)
     let _ = self.queue.submit([
-        Part { buffer: request, len: u32(sent.len()), device_writes: false },
-        Part { buffer: reply, len: u32(reply_len), device_writes: true },
+        Virtqueue.Part { buffer: request, len: u32(sent.len()), device_writes: false },
+        Virtqueue.Part { buffer: reply, len: u32(reply_len), device_writes: true },
     ])
     // The buffers come back in the chain's order.
     let used = self.queue.wait()
@@ -161,14 +162,14 @@ fn Control.ok(self, sent: Bytes) -> Result<Nil, Str> {
 }
 
 // Copy `area` from the backing to the resource, and to the screen.
-fn Screen.show(self, area: Area) -> Result<Nil, Str> {
-    let Area { x, y, width, height } = area
+fn Screen.show(self, area: Display.Area) -> Result<Nil, Str> {
+    let Display.Area { x, y, width, height } = area
     let offset = u64((int(y) * self.width + int(x)) * BPP)
     self.control.ok(TransferRequest { x, y, width, height, offset, resource: RESOURCE, padding: 0 }.to_bytes())?
     self.control.ok(FlushRequest { x, y, width, height, resource: RESOURCE, padding: 0 }.to_bytes())
 }
 
-fn Screen.draw(self, area: Area, pixels: Bytes) -> Result<Nil, Str> {
+fn Screen.draw(self, area: Display.Area, pixels: Bytes) -> Result<Nil, Str> {
     let (x, y, width, height) = (int(area.x), int(area.y), int(area.width), int(area.height))
     if width < 1 || height < 1 || x + width > self.width || y + height > self.height {
         return Err("a {width}x{height} rectangle at ({x}, {y}) is not on a {self.width}x{self.height} screen")

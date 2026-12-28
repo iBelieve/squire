@@ -11,12 +11,12 @@ const ADD = 3
 const RESET = 4
 const NAME = 6
 
-fn node(id: Int, parent: Option<Int>, kind: Kind) -> Node {
-    Node { id: u32(id), parent: match parent { Some(p) => Some(u32(p)), None => None }, kind: kind }
+fn node(id: Int, parent: Option<Int>, kind: Windows.Kind) -> Windows.Node {
+    Windows.Node { id: u32(id), parent: match parent { Some(p) => Some(u32(p)), None => None }, kind: kind }
 }
 
 // The window's tree.
-fn tree(count: Int, name: Str) -> List<Node> {
+fn tree(count: Int, name: Str) -> List<Windows.Node> {
     let greeting = if name.byte_len() == 0 { "Type your name above." } else { "Hello, {name}!" }
     [
         node(0, None, .Column),
@@ -30,7 +30,7 @@ fn tree(count: Int, name: Str) -> List<Node> {
 }
 
 // What a click or a change in the window does to the count and the name.
-fn apply(count: Int, name: Str, event: Event) -> (Int, Str) {
+fn apply(count: Int, name: Str, event: Windows.Event) -> (Int, Str) {
     match event {
         .Clicked(id) if int(id) == ADD => {
             print("clicked {count + 1} times")

@@ -41,7 +41,7 @@ class Win {
     // The tree it shows, laid out.
     var tree: Tree,
     // What the person did, for its app.
-    var events: List<Event>,
+    var events: List<Windows.Event>,
     // The text field the keyboard types into, by place in the tree.
     var focus: Option<Int>,
     // The button or canvas the left button went down on, by place.
@@ -81,7 +81,7 @@ screen.flush([])?
 provide squire:ui/Windows {
     resource Window { id: Int }
 
-    fn Window.show(self, nodes: List<Node>) -> Result<Nil, Str> {
+    fn Window.show(self, nodes: List<Windows.Node>) -> Result<Nil, Str> {
         let shown = show(self.id, nodes)
         flush()?
         shown
@@ -94,7 +94,7 @@ provide squire:ui/Windows {
         painted
     }
 
-    fn Window.next_events(self, timeout_ns: U64) -> Result<List<Event>, Str> {
+    fn Window.next_events(self, timeout_ns: U64) -> Result<List<Windows.Event>, Str> {
         let _ = index(self.id)?
         within int(timeout_ns) { await until !waits_for_events(self.id) || failure is Some(_) }
         // The window may have moved in the list, or closed.
@@ -110,10 +110,10 @@ provide squire:ui/Windows {
         let _ = flush()
     }
 
-    fn open(title: Str) -> Result<Window, Str> {
+    fn open(title: Str) -> Result<Windows.Window, Str> {
         let opened = open(title)
         flush()?
-        Ok(Window { id: opened? })
+        Ok(Windows.Window { id: opened? })
     }
 }
 
@@ -232,7 +232,7 @@ fn raise(i: Int) -> Result<Int, Str> {
     Ok(top)
 }
 
-fn show(id: Int, nodes: List<Node>) -> Result<Nil, Str> {
+fn show(id: Int, nodes: List<Windows.Node>) -> Result<Nil, Str> {
     let i = index(id)?
     let win = windows[i]
     let specs = nodes.iter().map(fn(n) { Spec { id: int(n.id), parent: parent_of(n.parent), given: given_of(n.kind) } }).to_list()
@@ -253,7 +253,7 @@ fn parent_of(parent: Option<U32>) -> Option<Int> {
     }
 }
 
-fn given_of(kind: Kind) -> Given {
+fn given_of(kind: Windows.Kind) -> Given {
     match kind {
         .Column => .Column,
         .Row => .Row,
@@ -302,7 +302,7 @@ fn paint(id: Int, canvas_id: Int, own pixels: Bytes) -> Result<Nil, Str> {
 // before it if the two before it were the same canvas with the same
 // buttons: the app needs only where the pointer got to, but the first
 // event with those buttons says where they went down or up.
-fn send(win: Win, event: Event) {
+fn send(win: Win, event: Windows.Event) {
     let n = win.events.len()
     if n >= 2 && same_pointer(a: win.events[n - 1], b: event) && same_pointer(a: win.events[n - 2], b: event) {
         win.events[n - 1] = event
@@ -314,7 +314,7 @@ fn send(win: Win, event: Event) {
     win.events.push(event)
 }
 
-fn same_pointer(a: Event, b: Event) -> Bool {
+fn same_pointer(a: Windows.Event, b: Windows.Event) -> Bool {
     match a {
         .Pointer { id, buttons, .. } => match b {
             .Pointer { id: other, buttons: held, .. } => id == other && buttons == held,

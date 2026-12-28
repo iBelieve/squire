@@ -35,9 +35,9 @@ fn events(all: List<(Int, Int, Int)>) -> List<Bytes> {
     all.iter().map(fn(e) { Event { kind: u16(e.0), code: u16(e.1), value: s32(e.2) }.to_bytes() }).to_list()
 }
 
-fn queue_of(device: Int, queue_sizes: List<U16>) -> Result<List<Queue>, Str> {
+fn queue_of(device: Int, queue_sizes: List<U16>) -> Result<List<Virtqueue.Queue>, Str> {
     assert_eq(queue_sizes, [u16(EVENTS)])
-    Ok([Queue { device, buffers: [] }])
+    Ok([Virtqueue.Queue { device, buffers: [] }])
 }
 
 // The tablet. Its queue hands the driver the events of `coming`, one
@@ -49,13 +49,15 @@ fake TabletDevice {
     var later: List<List<Bytes>> = [[], []]
     var waits: List<U64> = []
 
-    resource Queue { device: Int, var buffers: List<Buffer> }
-
-    fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Queue>, Str> { queue_of(0, queue_sizes) }
+    fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Virtqueue.Queue>, Str> { queue_of(0, queue_sizes) }
 
     fn read_config(offset: U32, _width: U8) -> U32 { u32(answer(tablet_config, int(offset))) }
 
     fn write_config(offset: U32, _width: U8, value: U32) { set(tablet_config, offset: int(offset), value: int(value)) }
+}
+
+fake Virtqueue {
+    resource Queue { device: Int, var buffers: List<Dma.Buffer> }
 
     fn Queue.submit(self, own chain: List<Part>) -> U32 {
         assert_eq(chain.len(), 1)
@@ -80,7 +82,7 @@ fake TabletDevice {
 }
 
 fake KeyboardDevice {
-    fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Queue>, Str> { queue_of(1, queue_sizes) }
+    fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Virtqueue.Queue>, Str> { queue_of(1, queue_sizes) }
 
     fn read_config(offset: U32, _width: U8) -> U32 { u32(answer(keyboard_config, int(offset))) }
 
@@ -90,7 +92,7 @@ fake KeyboardDevice {
 fake Dma {
     resource Buffer { var bytes: Bytes }
 
-    fn allocate(size: U32) -> Result<Buffer, Str> { Ok(Buffer { bytes: bytes(int(size)) }) }
+    fn allocate(size: U32) -> Result<Dma.Buffer, Str> { Ok(Dma.Buffer { bytes: bytes(int(size)) }) }
 
     fn Buffer.read(self, offset: U32, len: U32) -> Bytes { self.bytes[int(offset)..int(offset + len)] }
 
@@ -101,9 +103,9 @@ test "keys come with their codes and values" {
     coming[1] = events([(EV_KEY, 30, 1), (EV_SYN, 0, 0), (EV_KEY, 30, 0), (EV_KEY, 30, 7)])
     let keys = await Keyboard.read(u64(0))?
     assert_eq(keys, [
-        KeyEvent { code: u16(30), value: u8(1) },
-        KeyEvent { code: u16(30), value: u8(0) },
-        KeyEvent { code: u16(30), value: u8(2) },
+        Keyboard.KeyEvent { code: u16(30), value: u8(1) },
+        Keyboard.KeyEvent { code: u16(30), value: u8(0) },
+        Keyboard.KeyEvent { code: u16(30), value: u8(2) },
     ])
     // It did not wait, and its buffers are all back.
     assert_eq(waits, [])
@@ -112,7 +114,7 @@ test "keys come with their codes and values" {
 
 test "a read with nothing there waits, at most a while" {
     later[1] = events([(EV_KEY, 2, 1)])
-    assert_eq(await Keyboard.read(u64(1_000_000_000_000))?, [KeyEvent { code: u16(2), value: u8(1) }])
+    assert_eq(await Keyboard.read(u64(1_000_000_000_000))?, [Keyboard.KeyEvent { code: u16(2), value: u8(1) }])
     assert_eq(waits, [MAX_WAIT_NS])
     assert_eq(await Keyboard.read(u64(10))?, [])
     assert_eq(waits, [MAX_WAIT_NS, u64(10)])
@@ -121,9 +123,9 @@ test "a read with nothing there waits, at most a while" {
 test "the pointer gives its state at each group's end, scaled" {
     coming[0] = events([(EV_ABS, ABS_X, -100), (EV_ABS, ABS_Y, 100), (EV_SYN, 0, 0), (EV_ABS, ABS_X, 0), (EV_KEY, BTN_LEFT, 1), (EV_KEY, BTN_MIDDLE, 1), (EV_SYN, 0, 0), (EV_ABS, ABS_Y, 500), (EV_KEY, BTN_LEFT, 0), (EV_KEY, BTN_RIGHT, 1), (EV_KEY, 30, 1), (EV_SYN, 1, 0), (EV_SYN, 0, 0)])
     assert_eq(await Pointer.read(u64(0))?, [
-        PointerEvent { x: u16(0), y: u16(SCALE), buttons: u8(0) },
-        PointerEvent { x: u16(SCALE / 2), y: u16(SCALE), buttons: u8(5) },
-        PointerEvent { x: u16(SCALE / 2), y: u16(SCALE), buttons: u8(6) },
+        Pointer.PointerEvent { x: u16(0), y: u16(SCALE), buttons: u8(0) },
+        Pointer.PointerEvent { x: u16(SCALE / 2), y: u16(SCALE), buttons: u8(5) },
+        Pointer.PointerEvent { x: u16(SCALE / 2), y: u16(SCALE), buttons: u8(6) },
     ])
 }
 
@@ -134,7 +136,7 @@ test "names are read up to their end" {
 
 test "an event too short is dropped, and its buffer given back" {
     coming[1] = [bytes(4)] + events([(EV_KEY, 5, 1)])
-    assert_eq(await Keyboard.read(u64(0))?, [KeyEvent { code: u16(5), value: u8(1) }])
+    assert_eq(await Keyboard.read(u64(0))?, [Keyboard.KeyEvent { code: u16(5), value: u8(1) }])
 }
 
 test "numbers as signed 32 bits" {

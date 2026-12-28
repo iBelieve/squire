@@ -16,12 +16,14 @@ fake Device {
     var fails = 0
     var requests: List<Bytes> = []
 
-    resource Queue { var chain: List<Part> }
-
-    fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Queue>, Str> {
+    fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Virtqueue.Queue>, Str> {
         assert_eq(queue_sizes, [QUEUE_SIZE])
-        Ok([Queue { chain: [] }])
+        Ok([Virtqueue.Queue { chain: [] }])
     }
+}
+
+fake Virtqueue {
+    resource Queue { var chain: List<Part> }
 
     fn Queue.submit(self, own chain: List<Part>) -> U32 {
         self.chain = chain
@@ -52,7 +54,7 @@ fake Device {
 fake Dma {
     resource Buffer { var bytes: Bytes }
 
-    fn allocate(size: U32) -> Result<Buffer, Str> { Ok(Buffer { bytes: bytes(int(size)) }) }
+    fn allocate(size: U32) -> Result<Dma.Buffer, Str> { Ok(Dma.Buffer { bytes: bytes(int(size)) }) }
 
     fn Buffer.read(self, offset: U32, len: U32) -> Bytes { self.bytes[int(offset)..int(offset + len)] }
 
@@ -67,12 +69,12 @@ fake Gpu {
 
     resource Backing { var pixels: Bytes }
 
-    fn allocate_backing(size: U32) -> Result<Backing, Str> {
+    fn allocate_backing(size: U32) -> Result<Gpu.Backing, Str> {
         if int(size) > budget { return Err("too big") }
-        Ok(Backing { pixels: bytes(int(size)) })
+        Ok(Gpu.Backing { pixels: bytes(int(size)) })
     }
 
-    fn attach_backing(resource_id: U32, _backing: Backing) -> Result<Nil, Str> {
+    fn attach_backing(resource_id: U32, _backing: Gpu.Backing) -> Result<Nil, Str> {
         attached.push(int(resource_id))
         Ok(nil)
     }
@@ -94,7 +96,7 @@ fn kinds(skip: Int) -> List<Int> {
 }
 
 test "it shows a resource the size of the first screen" {
-    assert_eq(Display.size()?, Dimensions { width: u32(64), height: u32(48) })
+    assert_eq(Display.size()?, Display.Dimensions { width: u32(64), height: u32(48) })
     assert_eq(kinds(0), [GET_DISPLAY_INFO, RESOURCE_CREATE_2D, SET_SCANOUT, TRANSFER_TO_HOST_2D, RESOURCE_FLUSH])
     assert_eq(attached, [int(RESOURCE)])
     assert_eq(CreateRequest.from_bytes(requests[1], 0)?, CreateRequest { resource: RESOURCE, format: FORMAT_R8G8B8X8, width: 64, height: 48 })
@@ -107,7 +109,7 @@ test "a drawn rectangle lands in its rows and is copied and shown" {
     let before = requests.len()
     var pixels = bytes(2 * 3 * BPP)
     for i in 0..pixels.len() { pixels[i] = u8(i + 1) }
-    Display.draw(Area { x: 5, y: 7, width: 2, height: 3 }, pixels)?
+    Display.draw(Display.Area { x: 5, y: 7, width: 2, height: 3 }, pixels)?
     assert_eq(kinds(before), [TRANSFER_TO_HOST_2D, RESOURCE_FLUSH])
     let offset = u64((7 * 64 + 5) * BPP)
     assert_eq(TransferRequest.from_bytes(requests[before], 0)?, TransferRequest { x: 5, y: 7, width: 2, height: 3, offset, resource: RESOURCE, padding: 0 })
@@ -123,12 +125,12 @@ test "a rectangle off the screen, empty or of the wrong size never reaches the G
     let _ = Display.size()?
     let before = requests.len()
     for (x, y, w, h) in [(60, 0, 8, 1), (0, 47, 1, 2), (0, 0, 0, 1), (0, 0, 1, 0)] {
-        match Display.draw(Area { x: u32(x), y: u32(y), width: u32(w), height: u32(h) }, bytes(w * h * BPP)) {
+        match Display.draw(Display.Area { x: u32(x), y: u32(y), width: u32(w), height: u32(h) }, bytes(w * h * BPP)) {
             Ok(_) => assert(false, "{w}x{h} at ({x}, {y})"),
             Err(e) => assert(e.contains("is not on a 64x48 screen"), e),
         }
     }
-    assert_eq(Display.draw(Area { x: 0, y: 0, width: 2, height: 2 }, bytes(15)), Err("15 bytes for a 2x2 rectangle (4 bytes a pixel)"))
+    assert_eq(Display.draw(Display.Area { x: 0, y: 0, width: 2, height: 2 }, bytes(15)), Err("15 bytes for a 2x2 rectangle (4 bytes a pixel)"))
     assert_eq(requests.len(), before)
 }
 
