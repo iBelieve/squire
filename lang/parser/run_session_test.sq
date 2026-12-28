@@ -164,3 +164,16 @@ test "copies of functions with a comptime parameter hold resources that a later 
         ["both cannot take a resource (File): on line 2, it passes one to two for 4, which cannot"],
     ])
 }
+
+test "a function that is given a resource can be defined again with a comptime parameter" {
+    let shown = shown_at_prompt([
+        "resource File {{ n: Int }}\nfn File.drop(self) {{ print(\"drop {{self.n}}\") }}",
+        "fn told<T>(own x: T, n: Int) -> Int {{ let _x = x; n }}",
+        "fn go() -> Int {{ told(File {{ n: 1 }}, n: 2) }}",
+        "fn told<T>(own x: T, comptime n: Int) -> Int {{ let _x = x; n + 1 }}",
+        "told(File {{ n: 2 }}, n: 2)",
+        "go()",
+    ])
+    // What was defined before it still calls the old one.
+    assert_eq(shown.iter().skip(4).to_list(), [["drop 2", "3 : Int"], ["drop 1", "2 : Int"]])
+}

@@ -327,6 +327,11 @@ pub fn Checker.scheme_of(self, name: Str) -> Option<Scheme> {
     if let Some((_, local)) = self.local(name) {
         return Some(mono(local.ty))
     }
+    self.global_scheme(name)
+}
+
+/// The type of the global `name`, whatever locals there are, for a use of it.
+pub fn Checker.global_scheme(self, name: Str) -> Option<Scheme> {
     let global = self.known.globals.get(name)?
     // Code outside functions runs once, now: only functions read the global again
     // later.

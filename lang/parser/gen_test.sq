@@ -2,7 +2,7 @@
 use @/builder/Builder
 use @/builder_test/small_runtime
 use @/checker/Checker
-use @/checks_test/with_prelude
+use @/checks_test/{MAPS, with_prelude}
 use @/compiler/Places
 use @/defs/Defs
 use @/types/INT
@@ -17,7 +17,7 @@ pub fn small_gen() -> Gen {
 
 /// The same, with the prelude and what `source` defines.
 pub fn gen_with(source: Str) -> Result<Gen, Str> {
-    let checker = with_prelude()
+    let checker = with_prelude(more: MAPS)
     let block = checker.settled(source)?
     let c = Compiler.new(checker, Builder.new(small_runtime()), Defs.new(checker, [[], block]), covered: None, Places { count: 0 })
     Ok(Gen.new(c, "f", For { types: [INT], effs: [] }, [.I64], ret: INT))

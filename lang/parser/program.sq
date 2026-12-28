@@ -194,8 +194,8 @@ fn Checker.copies_of_comptime(self, input: Input, found: Option<Wrong>) -> Resul
         self.unknowns.settle()
         for call in replace(self.comptime.calls, []) {
             // A call checked twice is in the list twice.
-            if call.name.means == call.of {
-                self.call_copy(input, call, found)?
+            if call.calls() == call.of {
+                self.make_copy(input, call, found)?
             }
             self.note_copy_given(call)
         }
@@ -204,10 +204,16 @@ fn Checker.copies_of_comptime(self, input: Input, found: Option<Wrong>) -> Resul
 }
 
 /// Have `call` call its copy, which is made and checked if it is new.
-fn Checker.call_copy(self, input: Input, call: ComptimeCall, found: Option<Wrong>) -> Result<Nil, Str> {
+fn Checker.make_copy(self, input: Input, call: ComptimeCall, found: Option<Wrong>) -> Result<Nil, Str> {
     self.at = call.at
     let (name, made) = self.copy_for(call)?
     call.name.means = name
+    // `x.f()`, of a function of every type.
+    match call.note.callee {
+        Some(.Method(_)) => { call.note.callee = Some(.Method(name)) }
+        Some(.Static(_)) => { call.note.callee = Some(.Static(name)) }
+        _ => {}
+    }
     let Some(copy) = made else { return Ok(nil) }
     self.in_fieldless_copy = copy.fieldless
     let result = self.check_copy(input, of: call.of, stmt: copy.stmt, found)

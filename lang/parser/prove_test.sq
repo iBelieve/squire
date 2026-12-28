@@ -1,6 +1,7 @@
 // Tests of the prover on small programs. More of them run too, to see that nothing proved
 // fails: lang/src/prove_tests.rs.
 use @/checking/Session
+use @/checks_test/MAPS
 use @/compiling_test/session
 
 /// `session` reads the program `lines`, which is right.
@@ -55,7 +56,7 @@ test "a function that is too long to follow keeps its checks" {
 }
 
 test "less is proved the sooner it gives up, and never more" {
-    let session = session()
+    let session = session(more: MAPS)
     let program = [
         r"fn sure(is: Bool) requires is {}",
         r"class Shelf { var xs: List<Int>, var by: Map<Int, Int>, var n: Int }",

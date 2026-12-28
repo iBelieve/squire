@@ -1,4 +1,5 @@
 // Tests of the prover on what other code changes, and on the rules of records and classes.
+use @/checks_test/MAPS
 use @/compiling_test/session
 use @/prove_test/outcomes
 
@@ -69,7 +70,7 @@ test "which rules a method breaks" {
 }
 
 test "which rules a method breaks while something is dropped, or in a loop" {
-    let from = session()
+    let from = session(more: MAPS)
     assert_eq(outcomes(from, [
         r"class K { var a: Int, var b: Int, invariant a > 0, invariant b > 0 }",
         r"let k = K { a: 1, b: 1 }",
@@ -103,7 +104,7 @@ test "which rules a method breaks while something is dropped, or in a loop" {
 }
 
 test "what the rules of a type read" {
-    let from = session()
+    let from = session(more: MAPS)
     assert_eq(outcomes(from, [
         r"class Seen { var at: Map<Int, Int>, invariant at.len() <= 2 }",
         r"fn Seen.add(self, n: Int) { if self.at.len() < 2 { self.at.insert(n, 1) } }",

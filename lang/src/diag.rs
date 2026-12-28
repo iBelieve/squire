@@ -14,6 +14,7 @@ use crate::front;
 use crate::front::wire::{Findings, Fix, Mistake};
 use crate::lexer::{Pos, SyntaxError};
 use crate::package::{Source, Wrong};
+use crate::testing::{Suite, TestCode};
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::rc::Rc;
@@ -197,7 +198,7 @@ pub fn checked_program(source: impl Into<Source>, prove: bool) -> Result<Checked
     {
         return Err(with_todos(vec![Diagnostic::from(problem)], &checker));
     }
-    let blocks = [prelude.block, program];
+    let blocks = vec![prelude.block, program];
     let mistakes = match prove {
         true => errors_of_contracts(&source, &checker, &blocks[1], public(&blocks[1])),
         false => Vec::new(),
@@ -207,8 +208,13 @@ pub fn checked_program(source: impl Into<Source>, prove: bool) -> Result<Checked
         // Those that use a library call what it marks `pub`.
         called: source.is_library().then(Vec::new),
         with_tests: None,
+        tests: source.is_for_tests().then(|| TestCode {
+            source: source.clone(),
+            blocks,
+            world: None,
+        }),
         mistakes,
-        checker,
+        checker: Rc::new(checker),
     };
     if source.leaves_out_tests() {
         checked.add_tests(checked_program(source.for_tests(), prove)?);
@@ -290,9 +296,11 @@ pub struct Checked {
     /// file can have more, as code at the prompt does.
     pub called: Option<Vec<String>>,
     /// What checked it, which knows its types.
-    pub checker: Checker,
+    pub checker: Rc<Checker>,
     /// What checked it with its fakes and its files of tests, if it has any.
-    pub with_tests: Option<Checker>,
+    pub with_tests: Option<Rc<Checker>>,
+    /// The code that it checked then.
+    pub(crate) tests: Option<TestCode>,
 }
 
 impl Checked {
@@ -306,6 +314,17 @@ impl Checked {
         }
         self.called = tests.called;
         self.with_tests = Some(tests.checker);
+        self.tests = tests.tests;
+    }
+
+    /// Its tests, to run, if it was checked with fakes or files of tests. Only once:
+    /// from then on, what checked it is what checked it with them.
+    pub fn suite(&mut self) -> Option<Suite> {
+        let checker = self.with_tests.clone()?;
+        // All that checked it without them can go: whatever is kept as tests run is gone
+        // through each time that their memory is collected.
+        self.checker = checker.clone();
+        Some(self.tests.take()?.suite(checker))
     }
 
     /// Every error in it: its `todo()`s, its [`mistakes`](Self::mistakes), what it does

@@ -144,6 +144,7 @@ use crate::front::{self, Refusal};
 use crate::lexer::Pos;
 use crate::package::{Faked, Read, Source, short_name};
 use crate::parser::parse;
+use crate::testing::TestCode;
 use crate::types::{Scheme, Ty, Width};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
@@ -1517,14 +1518,17 @@ pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Check
     };
     let todos = || crate::diag::with_todos(Vec::new(), &checker);
     let mut found = match checked {
-        Ok((blocks, read)) => {
+        Ok((code, read)) => {
             let mistakes = match prove {
                 true => {
-                    let program = blocks.last().expect("the file's own code");
+                    let program = code.last().expect("the file's own code");
                     crate::diag::errors_of_contracts(&desc.source, &checker, program, desc.called_by_glue())
                 }
                 false => Vec::new(),
             };
+            // Without its fakes and its files of tests, the code is what a
+            // build takes. With them, it has to check too.
+            let left_out = read.faked.has_fakes || desc.source.leaves_out_tests();
             let mut called: Vec<String> = desc
                 .called_by_glue()
                 .iter()
@@ -1540,12 +1544,14 @@ pub fn checked_file(desc: &Descriptor, prove: bool) -> Result<crate::diag::Check
                 todos: todos(),
                 called: Some(called),
                 with_tests: None,
+                tests: desc.source.is_for_tests().then(|| TestCode {
+                    source: desc.source.clone(),
+                    blocks: code,
+                    world: Some((desc.clone(), read.faked.fakes)),
+                }),
                 mistakes,
-                checker,
+                checker: Rc::new(checker),
             };
-            // Without its fakes and its files of tests, the code is what a
-            // build takes. With them, it has to check too.
-            let left_out = read.faked.has_fakes || desc.source.leaves_out_tests();
             if left_out && !desc.source.is_for_tests() {
                 let tests = Descriptor {
                     source: desc.source.for_tests(),

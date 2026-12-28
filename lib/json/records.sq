@@ -18,7 +18,7 @@ const MAX_EXPONENT = 1_000_000_000
 /// them. An error in the text itself starts with its line and column, as those
 /// of `Json.parse`, and one in what it holds with where that is:
 /// `/users/0/name: expected a string, found 5`.
-pub fn from_json<comptime T>(text: Str) -> Result<T, Str> {
+pub fn T.from_json<comptime T>(text: Str) -> Result<T, Str> {
     let scan = Scan(text, MAX_VALUES)?
     read(scan, 0).map_err(fn(why) { if why.starts_with(":") { "the value{why}" } else { why } })
 }
@@ -373,11 +373,11 @@ fn Scan.search(self, name: Str, start: Int, end: Int) -> Result<Option<Int>, Str
     Ok(None)
 }
 
-/// `value` as JSON text on one line, without spaces: a record, or a list, a
+/// This as JSON text on one line, without spaces: a record, or a list, a
 /// Map or an enum of them. `from_json` reads it back as the same.
-pub fn to_json<comptime T>(value: T) -> Str {
+pub fn T.to_json<comptime T>(self) -> Str {
     let out = Writer(lines: false)
-    write(out, value)
+    write(out, self)
     out.out.to_str()
 }
 

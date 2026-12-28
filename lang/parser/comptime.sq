@@ -6,6 +6,11 @@
 // call it. The function itself is checked only by its signature, and the rest of the
 // compiler sees only its copies.
 //
+// `fn T.show<comptime T>(self) -> Str`, named after its type parameter, is a function of every
+// type: code calls it as `x.show()`, or as `Point.f()` or `List<Point>.f()` if it takes no self.
+// Its name is `show`, as if it were no method, and a file has it only if a `use` line gives it
+// that name (names.sq notes which one a call means). A type's own function comes first.
+//
 // A comptime parameter, `fn sql(comptime text: Str) -> Sql`, gets a copy for each value
 // too. A function whose parameters are all comptime is given only what is known as the
 // program is built, so if it is pure and gives data, each copy is called then
@@ -22,6 +27,7 @@ use @/tree/{Arg, Arm, CaseName, Claim, Expr, ExprKind, FieldPattern, FieldValue,
 use @/fixed/Fixed
 use @/numbers/whole
 use @/reflect/{CaseOf, Narrowed, Reflected}
+use @/scope/own_name
 use @/types/{NEVER, Ty, WIDTHS, Width, width_named}
 use @/walk/calls
 
@@ -114,27 +120,52 @@ fn Checker.not_comptime_now(self, kind: StmtKind) {
 }
 
 /// Note the call of `name`, if it is of a function with a comptime type parameter: it
-/// calls a copy, once what its types are is known. The type arguments chosen for it are the
-/// `instances` from `first` on, before those of its arguments' code.
+/// calls a copy, once what its types are is known.
 pub fn Checker.note_comptime_call(self, name: Name, note: Note, args: List<Arg>, at: Pos, first: Int) {
-    if self.is_trial || self.local(name.means) is Some(_) {
-        return nil
+    if !self.is_trial && self.local(name.means) is None && self.comptime.fns.contains_key(name.means) {
+        self.note_copy_call(name, note, args, at, first)
     }
-    let Some((def, _)) = self.comptime.fns.get(name.means) else { return nil }
-    let instances = self.instances.iter().skip(first).take(def.generics.len()).to_list()
-    self.comptime.calls.push(ComptimeCall { of: name.means, name, note, given: self.given_here(name.means, note, args), instances, at })
 }
 
-/// Note the resources that `call`, which calls a copy now, gives that for its type parameters:
-/// those of its function that are not comptime. A copy has the code that says whether it can take
-/// them (generic.sq), and that of a comptime one's type is checked with it.
+/// The same, of a function that has copies. The type arguments chosen for it are the
+/// `instances` from `first` on, before those of its arguments' code.
+pub fn Checker.note_copy_call(self, name: Name, note: Note, args: List<Arg>, at: Pos, first: Int) {
+    self.comptime.calls.push(ComptimeCall { of: name.means, name, note, given: self.given_here(name.means, note, args), instances: self.instances_of(name.means, first), at })
+}
+
+/// The type arguments chosen for `of`, a function that has copies: the `instances` from `first` on.
+fn Checker.instances_of(self, of: Str, first: Int) -> List<Instance> {
+    let (def, _) = self.comptime.fns[of]
+    self.instances.iter().skip(first).take(def.generics.len()).to_list()
+}
+
+/// The function that the call calls: its copy, once it has one. For `x.f()`, of a function of
+/// every type, the note says so.
+pub fn ComptimeCall.calls(self) -> Str { match self.note.callee { Some(.Method(now) | .Static(now)) => now, _ => self.name.means } }
+
+/// What the type arguments `instances` of a call of `of` give `copy`, the copy that it calls:
+/// those for the type parameters that are not comptime. A copy has the code that says whether
+/// it can take a resource for one (generic.sq). For a comptime one its code has the type.
+fn Checker.given_to(self, copy: Str, of: Str, instances: List<Instance>) -> List<Instance> {
+    let (def, _) = self.comptime.fns[of]
+    let kept = def.generics.iter().zip(instances).filter(fn(one) { !one.0.comptime }).map(fn(one) { one.1 })
+    kept.enumerate().map(fn(one) { Instance { of: TypeParam { function: copy, param: one.0, ..one.1.of }, ..one.1 } }).to_list()
+}
+
+/// Note the resources that `call`, which has a copy now, gives that.
 pub fn Checker.note_copy_given(self, call: ComptimeCall) {
-    let (def, _) = self.comptime.fns[call.of]
-    let kept = def.generics.iter().zip(call.instances).filter(fn(one) { !one.0.comptime })
-    for (param, (_, one)) in kept.enumerate() {
+    for one in self.given_to(copy: call.calls(), of: call.of, call.instances) {
         if self.is_affine(one.ty) {
-            self.given.push(Instance { of: TypeParam { function: call.name.means, param, ..one.of }, ..one })
+            self.given.push(one)
         }
+    }
+}
+
+/// In a trial, note what a call of `of`, a function of every type, gives its copy `copy`: the
+/// call finds the function by its name again.
+pub fn Checker.note_given_again(self, copy: Str, of: Str, first: Int) {
+    for one in self.given_to(copy, of, self.instances_of(of, first)) {
+        self.instances.push(one)
     }
 }
 
@@ -181,9 +212,37 @@ pub fn Checker.note_const_value(self, stmt: Stmt) {
 /// parameter.
 pub fn Checker.not_comptime_value(self, name: Str) -> Result<Nil, Str> {
     if self.local(name) is None && self.comptime.fns.contains_key(name) {
+        self.not_for_all(name)?
         return Err("{name} has a copy for each type that it is called with, so code can only call it: write fn(x) {{ {name}(x) }} for a function that does")
     }
     Ok(nil)
+}
+
+/// The function of every type that `x.name()` can call, if there is one. `note` is the
+/// call's.
+pub fn Checker.for_all(self, note: Note, name: Str) -> Option<Str> {
+    match note.for_all {
+        .Named(f) => Some(f),
+        .Unsaid if self.is_for_all(name) => Some(name),
+        _ => None,
+    }
+}
+
+/// Whether `f` is a function of every type.
+pub fn Checker.is_for_all(self, f: Str) -> Bool { match self.comptime.fns.get(f) { Some((def, _)) => def.for_all, None => false } }
+
+/// Fail if code names `f` as other functions are, and it is one of every type.
+pub fn Checker.not_for_all(self, f: Str) -> Result<Nil, Str> {
+    if !self.is_for_all(f) {
+        return Ok(nil)
+    }
+    let name = own_name(f)
+    Err("{name} is a function of every type, which code calls on a value or a type: write {if self.for_all_is_static(f) { "Point.{name}(...)" } else { "x.{name}()" }}")
+}
+
+/// Whether the function `f` of every type takes no self.
+pub fn Checker.for_all_is_static(self, f: Str) -> Bool {
+    match self.comptime.fns.get(f) { Some((def, _)) => def.params.first().map(fn(param) { param.name }) != Some("self"), None => false }
 }
 
 /// A new copy of a function with a comptime type parameter, and whether a `comptime for`
@@ -816,7 +875,20 @@ pub fn Copier.optional(self, expr: Option<Expr>) -> Option<Expr> { expr.map(fn(e
 
 pub fn Copier.exprs(self, exprs: List<Expr>) -> List<Expr> { exprs.iter().map(fn(e) { self.expr(e) }).to_list() }
 
-pub fn Copier.expr(self, expr: Expr) -> Expr { Expr.of(expr.at, self.expr_kind(expr.at, expr.kind)) }
+pub fn Copier.expr(self, expr: Expr) -> Expr {
+    let kind = match expr.kind {
+        // `T.f()`, of a function of every type.
+        .Method { base: Expr { kind: .Var(of), at, .. }, name, args } if self.checker.for_all(expr.note, name) is Some(_) && self.types.contains_key(of.text) && !self.has_own(self.types[of.text], name) =>
+            ExprKind.Method { base: Expr.of(at, .TypeOf(written(self.types[of.text]))), name, args: self.args(args) },
+        _ => self.expr_kind(expr.at, expr.kind),
+    }
+    let copied = Expr.of(expr.at, kind)
+    copied.note.for_all = expr.note.for_all
+    copied
+}
+
+/// Whether the type has a function `name` of its own.
+fn Copier.has_own(self, ty: Ty, name: Str) -> Bool { match ty { .Named { name: of, .. } => self.checker.known.globals.contains_key("{of}.{name}"), _ => false } }
 
 fn Copier.expr_kind(self, at: Pos, kind: ExprKind) -> ExprKind {
     match kind {
@@ -824,6 +896,7 @@ fn Copier.expr_kind(self, at: Pos, kind: ExprKind) -> ExprKind {
         .Tuple(items) => .Tuple(self.exprs(items)),
         .Var(name) => self.variable(at, name),
         .Argument(name) => self.argument(at, name),
+        .TypeOf(ty) => .TypeOf(self.ty(ty)),
         .Case(case) => .Case(fresh_case(case)),
         .Not(e) => .Not(self.expr(e)),
         .Negative(e) => .Negative(self.expr(e)),

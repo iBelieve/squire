@@ -139,9 +139,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Use `const` in `lang/parser` (its keyword list and map, and every top-level `let` of data), once the seed is made from a parser that knows it; then drop `Checker.data_lets` for the package `squire:parser`, which lets its lets of data stay lets.
 - Let `embed_bytes` and `embed_text` read files in the REPL and in the web compiler, which read none: there, a const that embeds a file is an error.
 - Check record layouts as the program is built: `comptime assert(OnDisk.SIZE == 1024, ...)` needs a way to ask a type its size (reflection, step 2 of the comptime design).
-- Let a function with a comptime type parameter be a method, or be written in an impl, a trait or a block. Only a function at the top level can have one now.
+- Let a function with a comptime type parameter be a method of one type, or be written in an impl, a trait or a block. Only a function at the top level can have one now, which can be of every type (`fn T.show<comptime T>(self)`).
 - Let a comptime type parameter have traits (`<comptime T: Show>`), and say a field's type (`f.type`). Each copy is checked with its own type, so neither is needed to be safe, but they would give a clearer error at the call.
-- Call a function with a comptime type parameter whose type is not in its arguments, like `field_names<Point>()`: calls give no type arguments yet, so T has to be the type of an argument.
+- Pass a function of every type as a value: `texts.iter().map(Point.from_json)`. It has to be called now.
+- Make `to_sqd(value)` in the prelude a function of every type, `value.to_sqd()`, and `T.from_sqd(text)` too in place of the compiler's own reader (`data_files.sq`). The seed reads the prelude, so it first has to be one that knows them (`tools/seed.sh`).
 - Show a function with a comptime type parameter as the REPL's prompt defines it, when the same input does not call it: only its copies go to the interpreter, so an input with none shows nothing.
 - Let a comptime type parameter be a function type, or a type that holds one (`named(fn(x: Int) { x })`). A copy's calls are checked as the function's, whose effects then do not line up with the copy's, so it is an error now.
 - Compile a call of a small function with a comptime parameter that is passed a function that does not suspend. It fails with "internal error: a call that can suspend, in a function that cannot": `fn f<comptime T>(x: T, g: fn(Int) -> Int) -> Int { print(x); await g(2) }`, called as `f(1, fn(n) { n })`. The effects of a function and its copies are one class, with the parameters of each, and `Effects.settled` takes that for several functions'.
@@ -193,7 +194,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - See that a function is pure when a closure of its changes only what the function made and passes to it, as in `xs.iter().reduce(StrBuilder(), fn(b, x) { b.push(x); b })`. It counts as not pure now.
 - See what a function in a global `let` does. A call of one counts as not pure now, whatever it does.
 - Let `drop` count only where it can run. A function that makes a resource and gives it back counts as running its `drop`. `fn wrap<T>(own x: T) -> Option<T> { Some(x) }` counts as pure only if its arguments are, for the same reason.
-- Make the tests of the checker in `lang/parser` quicker. Each one checks a small prelude first, which the interpreter takes most of a second for. Tests could share what a `lazy let` makes.
 - Name the functions of components, so that profiles and backtraces show more than numbers. Programs have a name section, but a world's component leaves it out: it would make its WebAssembly 10 to 20% larger. It could be an option of `squire-mkimage`.
 - Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.

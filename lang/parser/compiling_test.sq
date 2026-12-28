@@ -3,7 +3,7 @@
 use @/abi/WorldType
 use @/builder_test/small_runtime
 use @/checking/Session
-use @/checks_test/PRELUDE
+use @/checks_test/{BASICS, TASKS, parts_for}
 use @/crossing_streams/StreamNames
 use @/prove_test/outcomes
 use @/world_code/{WorldExport, WorldFunc, WorldImport, WorldResource}
@@ -14,14 +14,12 @@ let MORE_PRELUDE = [
     r"fn List<T>.repeat(self, n: Int) -> List<T> { if n < 2 { list(self) } else { self + self.repeat(n - 1) } }",
     r"fn Bytes.chunks(self, n: Int) -> Iter<Bytes> { for i in 0..self.len() { yield self.slice(start: i, end: i + n) } }",
     r"fn Iter<T>.chunks(self, n: Int) -> Iter<List<T>> { for await x in self { yield [x].repeat(n) } }",
-    r"fn __limit_cleanup() { await __wait(__cleanup_limit()); __cleanup_over() }",
-    r"fn stop_rest(cleanup: Int) -> Bool { let _ = __finish(true); await __look(true); await __stop_others(cleanup); __finish(false) }",
 ]
 
-/// A session whose parent has checked the prelude.
-pub fn session() -> Session {
+/// A session whose parent has checked the basics of the prelude, and `more` of it.
+pub fn session(more: List<Str> = []) -> Session {
     let session = Session.new()
-    let checked = session.code((PRELUDE + MORE_PRELUDE).join("\n"), line: u32(1), waits: None).map_err(fn(refused) { refused.problems[0].message })
+    let checked = session.code((BASICS + MORE_PRELUDE + more).join("\n"), line: u32(1), waits: None).map_err(fn(refused) { refused.problems[0].message })
     assert(checked is Ok(_), "the prelude is wrong")
     session.fork()
 }
@@ -61,7 +59,7 @@ fn sizes(from: Session, lines: List<Str>) -> Result<(Int, Int), Str> {
 
 /// Checks that each of these programs compiles.
 fn all_compile(programs: List<List<Str>>) {
-    let known = session()
+    let known = session(more: parts_for(programs.iter().map(fn(lines) { lines.join("\n") }).to_list()))
     for lines in programs {
         assert_eq((lines[0], compiled(known, lines, .Program)), (lines[0], "compiled"))
     }
@@ -813,7 +811,7 @@ test "small functions go in their callers" {
 
 /// Checks that these programs are smaller without the checks that are proved.
 fn need_fewer_checks(programs: List<List<Str>>) -> Result<Nil, Str> {
-    let from = session()
+    let from = session(more: parts_for(programs.iter().map(fn(lines) { lines.join("\n") }).to_list()))
     for lines in programs {
         let (checked, proved) = sizes(from, lines)?
         assert(proved < checked, "{lines}: {proved} bytes, and {checked} with its checks")
@@ -1038,7 +1036,7 @@ fn known_boundary() -> Boundary {
 
 /// A session that has checked the imports too.
 fn world_session() -> Session {
-    let from = session()
+    let from = session(more: TASKS)
     let waits = [false, false, false, true, false, false, true, false, false, true, true, false, true, true, false, false, false]
     if let Err(refused) = from.code(IMPORTS.join("\n"), line: u32(1), waits: Some(waits)) {
         assert_eq(refused.problems.iter().map(fn(one) { "{one.at.line}: {one.message}" }).to_list(), [])

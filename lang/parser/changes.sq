@@ -425,7 +425,8 @@ fn Checker.still_takes(self, input: Input, user: User, one: TypeParam) -> Result
     if let Some(global) = self.known.globals.get(one.function) and one.param >= global.scheme.params.len() {
         return Ok(nil)
     }
-    if self.refusal(one) == None {
+    // Nothing gives one to a function that has comptime parameters now, only to its copies.
+    if self.comptime.fns.contains_key(one.function) || self.refusal(one) == None {
         return Ok(nil)
     }
     self.at = match self.definition(input, one.function) { Some((_, stmt)) => stmt.at, None => input.program[0].at }
