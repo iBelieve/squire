@@ -1,0 +1,52 @@
+// Tests of the names of interfaces' types.
+use @/lexer/lex
+
+/// The tokens of `source`, which has them.
+fn tokens(source: Str) -> List<Token> { match lex(source, 1) { Ok(all) => all, Err(_) => [] } }
+
+fn shown(tokens: List<Token>) -> Str { tokens.iter().map(fn(token) { token.tok.shown() }).to_list().join(" ") }
+
+test "a type goes by its interface's name and its own" {
+    assert_eq(interface_type("Display.Dimensions"), Some(("Display", "Dimensions")))
+    assert_eq(interface_type("lib:x/a/Display.Dimensions"), Some(("lib:x/a/Display", "Dimensions")))
+    for name in ["Dimensions", "Display.size", "Display.Dimensions.area", "v", ""] {
+        assert_eq(interface_type(name), None)
+    }
+    assert_eq(["Display.Dimensions", "Dimensions", "Display.size"].iter().map(short_name).to_list(), ["Dimensions", "Dimensions", "Display.size"])
+    assert_eq(["A", "a", "_", ""].iter().map(is_capital).to_list(), [true, false, false, false])
+}
+
+test "both names are one token" {
+    let code = tokens("Display.Dimensions Display.size() Kind.File x.Display.Dimensions Display.Kind.File")
+    let known = Interfaces { names: Set.from(["Display"].iter()), ..NO_INTERFACES }
+    let joined = known.joined(code)
+    assert_eq(joined.len(), code.len() - 4)
+    assert_eq((joined[0].tok, joined[0].at.col), (.Name("Display.Dimensions"), 1))
+    assert(joined[0].has_whole("Display.Dimensions"), "the code has all of it")
+    assert(!joined[1].has_whole("Display.Dimensions"), "it has less")
+    assert_eq(shown(NO_INTERFACES.joined(code)), shown(code))
+}
+
+test "code of the compiler's own does not say which are interfaces" {
+    let code = tokens("enum Kind {{ File }}\nenum Http.Method {{ Get }}\nKind.File Option.Some Todos.Item Http.Method.Get")
+    let joined = Interfaces.made(code).joined(code).iter().filter(fn(token) { token.tok is .Name(_) }).map(fn(token) { token.tok.shown() })
+    assert_eq(joined.to_list().join(" "), "Kind File Http.Method Get Kind File Option Some Todos.Item Http.Method Get")
+}
+
+test "a block's types have short names in it" {
+    let block = Block { name: "Shell", types: Set.from(["Shell", "Line"].iter()) }
+    let whole = fn(code: Str, i: Int) { block.whole_name(tokens(code), i) }
+    assert_eq(whole("Line {{ }}", 0), Some("Shell.Line"))
+    assert_eq(whole("Other", 0), None)
+    assert_eq(whole("{{ }}", 0), None)
+    // A case, and the interface itself.
+    assert_eq(whole("Kind.Line", 2), None)
+    assert_eq(whole("Shell.open()", 0), None)
+    assert_eq(whole("fn Shell.close(self)", 1), Some("Shell.Shell"))
+    assert_eq(whole("own s: Shell)", 3), Some("Shell.Shell"))
+}
+
+test "the types that a block defines" {
+    let code = tokens("record A {{ b: B }}\nenum C {{ D }}; fn f() {{ class E {{}} }}\nresource F\nclass G {{}}\n}}\nrecord H {{}}")
+    assert_eq(defined_types(code, 0), ["A", "C", "F", "G"])
+}

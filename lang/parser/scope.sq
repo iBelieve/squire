@@ -8,6 +8,7 @@ use @/lexer/Pos
 use @/notes/Note
 use @/own/collection
 use @/places/Place
+use @/qualified/interface_type
 use @/tree/Name
 use @/vars_given/Stays
 use @/types/{Scheme, Ty, mono}
@@ -358,11 +359,12 @@ pub fn own_name(name: Str) -> Str {
     name.byte_slice(start, end: name.byte_len())
 }
 
-/// The type and the method that a method's name is made of: `Point.show`.
-pub fn method_parts(name: Str) -> Option<(Str, Str)> {
-    let dot = name.byte_find(".")?
-    Some((name.byte_slice(start: 0, end: dot), name.byte_slice(start: dot + 1, end: name.byte_len())))
-}
+/// The type and the method that a method's name is made of: `Point.show`, or
+/// `Files.Folder.open`, whose type is an interface's. That type's own name is not one.
+pub fn method_parts(name: Str) -> Option<(Str, Str)> { if interface_type(name) is Some(_) { None } else { name.rsplit_once(".") } }
+
+/// The type that the function `name` is after, or the name itself if it is after none.
+pub fn owner_of(name: Str) -> Str { match method_parts(name) { Some((of, _)) => of, None => name } }
 
 /// Names of built-in types, which cannot be defined again.
 pub let BUILT_IN_TYPES = [

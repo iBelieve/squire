@@ -39,5 +39,5 @@ provide Points {
 
 provide Guide {
     /// The last trip, whose type is the other block's.
-    fn last_trip() -> Option<Trip> { last() }
+    fn last_trip() -> Option<Points.Trip> { last() }
 }

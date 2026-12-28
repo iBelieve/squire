@@ -6,6 +6,7 @@ use @/gen/Gen
 use @/ops/{ELSE, I32_ADD, I32_AND, I32_EQZ, I32_GT_S, I32_GT_U, I32_LT_U, I32_MUL, I32_NE, I32_OR, I32_SHL, I32_SUB, I64_GE_S, Op, REF_IS_NULL, RETURN, SELECT, UNREACHABLE, Val}
 use @/lists/new_array
 use @/own/collection
+use @/qualified/short_name
 use @/scope/own_name
 use @/shapes/Case
 use @/types/{Ty, Width}
@@ -340,7 +341,7 @@ fn Gen.write_struct(self, ty: Ty) -> Result<Nil, Str> {
         }
         (.Named { name, .. }, Some(.Record { ty: struct_ty, fields })) => {
             let is_class = self.c.checker.known.types[name].is_class
-            let shown = own_name(name)
+            let shown = short_name(own_name(name))
             self.enter("{shown} {{ ... }}", nests: is_class)
             self.put("{shown} {{ ")
             self.write_fields(value: 0, ty: struct_ty, first: 0, fields)?

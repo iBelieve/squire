@@ -174,7 +174,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Stop the work that another component does for a call once its caller is stopped. The caller does not wait for it, but it carries on, for nobody: a request that `squire:net/Http` gave up on can have a socket for a while after its place is free.
 - Tell a component with `use every` when a provider comes or goes. It asks again with `providers()` for now, and the providers it can have are those of the graph.
 - Let `use every` have a provider in a closure, and two of one list in one call: each is a resource, so a closure cannot use `disks[0]`, and `copy(disks[0], disks[1])` is an error.
-- Let a component use an interface that hands out resources and serve it too. Squire cannot tell the two types of one name apart, so no component can stand between a file system and the programs that use it.
+- Let a component use an interface that hands out resources and serve it too. In WIT, both sides' types are the same ones, and Squire takes them for one, so no component can stand between a file system and the programs that use it.
 - Read data files with `from_sqd` in the REPL, too. Only files and packages can.
 - Hold the prelude and the reader of data files (`lang/src/sqd.sq`) to the limits on CRAP scores and repeats, as `squire test` and `squire check` hold other code. Rust's tests cover them, and they do not measure which ways they go.
 - Give a program's code outside functions a CRAP score. Tests do not run it, so nothing says that it is risky.

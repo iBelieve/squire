@@ -60,7 +60,7 @@ impl Facts {
         }
         for stmt in &program.stmts {
             if let StmtKind::Fn(def) = &stmt.kind
-                && let Some((of, _)) = def.name.as_deref().and_then(|name| name.split_once('.'))
+                && let Some((of, _)) = def.name.as_deref().and_then(|name| name.rsplit_once('.'))
                 && def.checks(of)
                 && let Some(info) = self.types.get_mut(of)
                 && info.source == def.source

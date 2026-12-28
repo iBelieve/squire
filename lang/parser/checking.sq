@@ -13,7 +13,7 @@ use @/fakes/Import
 use @/lexer/Pos
 use @/making/Caller
 use @/own_code/OwnCode
-use @/package/{Placed, Problem, Program, Sources, code_only, forget_parsed, parsed}
+use @/package/{Placed, Problem, Program, Sources, code_only, forget_parsed, made_code, parsed}
 use @/program/{Checked, Shown}
 use @/property/{CALL_STEPS, Tried, properties}
 use @/risk/Risk
@@ -84,7 +84,8 @@ pub fn Session.fork(self) -> Session { Session { checker: self.checker.fork(), i
 /// wrong with it is the first thing found. If it is the code made for a world's imports,
 /// `waits` says whether each of them waits.
 pub fn Session.code(self, source: Str, line: U32, waits: Option<List<Bool>>) -> Result<Writer, Refusal> {
-    let stmts = code_only(source, line).map_err(fn(e) {
+    let read = if waits is Some(_) { made_code(source, line) } else { code_only(source, line) }
+    let stmts = read.map_err(fn(e) {
         Refusal { problems: [Problem { at: e.at, message: e.message, is_syntax: true }], todos: [], incomplete: e.incomplete }
     })?
     self.checker.made_lines = if waits is Some(_) { (0, NO_LINE) } else { (0, 0) }
@@ -127,7 +128,7 @@ pub fn Session.files(self, world: Option<World>, wants_all: Bool) -> Result<Writ
     }
     let Some(of) = world else { return self.check(read.stmts, Some(sources), wants_all, passed_on: read.passed_on.iter().map(fn(one) { one.global }).to_list()) }
     let program = read.fit_fakes(of.imports).map_err(refused)?
-    let made = code_only(of.preamble, of.line).map_err(fn(e) { refused([Problem { at: e.at, message: e.message, is_syntax: true }]) })?
+    let made = made_code(of.preamble, of.line).map_err(fn(e) { refused([Problem { at: e.at, message: e.message, is_syntax: true }]) })?
     var stmts = made.iter().map(fn(stmt) { Placed { file: sources.files.len() + 1, stmt, in_library: false, in_fake: false } }).to_list()
     for one in program.stmts {
         stmts.push(one)

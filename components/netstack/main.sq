@@ -264,13 +264,13 @@ fn close(connection: Tcp) -> Result<Nil, Str> {
     Ok(nil)
 }
 
-fn from_address(address: Ipv4Address) -> U32 {
+fn from_address(address: Sockets.Ipv4Address) -> U32 {
     (u32(address.a) << 24) | (u32(address.b) << 16) | (u32(address.c) << 8) | u32(address.d)
 }
 
-fn to_address(address: U32) -> Ipv4Address {
+fn to_address(address: U32) -> Sockets.Ipv4Address {
     let part = fn(shift: Int) { u8((address >> shift) & 255) }
-    Ipv4Address { a: part(24), b: part(16), c: part(8), d: part(0) }
+    Sockets.Ipv4Address { a: part(24), b: part(16), c: part(8), d: part(0) }
 }
 
 provide squire:net/Sockets {

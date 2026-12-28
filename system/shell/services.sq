@@ -43,7 +43,7 @@ pub fn fetch(url: Str) -> Result<List<Str>, Str> {
     Ok(page(await Http.get(url)?))
 }
 
-fn page(response: Response) -> List<Str> {
+fn page(response: Http.Response) -> List<Str> {
     let cut = if response.truncated { ", cut short" } else { "" }
     let status = "{response.status} {response.reason} ({response.body.len()} bytes{cut})"
     let lines = text_lines(response.body, WIDTH)
@@ -79,7 +79,7 @@ fn usage() -> Result<List<Str>, Str> {
     Err("takes nothing, add TEXT, or done N")
 }
 
-fn item_line(item: Item) -> Str {
+fn item_line(item: Todos.Item) -> Str {
     let mark = if item.done { "x" } else { " " }
     "[{mark}] {item.id} {item.text}"
 }

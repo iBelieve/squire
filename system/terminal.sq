@@ -18,9 +18,9 @@ const MAX_FAILURES = 3
 const CTRL_C = u8(0x03)
 
 // The shell, which both tasks use at once. None before the first.
-var shell: Option<Shell> = None
+var shell: Option<Shells.Shell> = None
 // What it does, as it answered last. Over without a shell, or once it failed.
-var doing: Doing = .Over
+var doing: Shells.Doing = .Over
 // How many of its answers are shown.
 var answers: U64 = 0
 // Whether it is taking what was typed. It takes one thing at a time.
@@ -110,7 +110,7 @@ fn pass_on(keys: Bytes) {
 
 // Show the shell's answer, after those that it gave before: one to
 // `run_more` can come later than the next to `pass_on`.
-fn show(shown: Shown) {
+fn show(shown: Shells.Shown) {
     await until answers == shown.number || doing == .Over
     // The one before never comes, as the shell failed.
     if answers != shown.number { return nil }

@@ -509,8 +509,12 @@ mod tests {
         let plain: Vec<&Item> = plain.into_iter().map(|one| &one.item).collect();
         for one in every {
             // The types are the same, but the interface has no functions.
-            let free = format!("{}.", type_name(api.uses[0].rsplit('/').next().unwrap()));
-            let types = plain.iter().copied().filter(|item| !item.name.starts_with(&free));
+            let of = type_name(api.uses[0].rsplit('/').next().unwrap());
+            let free = |name: &str| name.rsplit_once('.').is_some_and(|(owner, _)| owner == of);
+            let types = plain
+                .iter()
+                .copied()
+                .filter(|item| item.kind != "fn" || !free(&item.name));
             defines(
                 &one.item.signature,
                 &types.chain(&one.inside).collect::<Vec<_>>(),
@@ -555,7 +559,7 @@ mod tests {
             code.push_str(&format!("{}{rest}\n", item.signature));
         }
         let (mut shown, _) = Checker::new();
-        if let Err(e) = shown.code(&code, 1, None) {
+        if let Err(e) = shown.code(&code, 1, Some(&[])) {
             panic!("{line}: {}\n{code}", e.message());
         }
 
@@ -713,7 +717,7 @@ interface shape-store {
 // At length.
 use acme:shapes/ShapeStore@0.2
 
-enum Shape {
+enum ShapeStore.Shape {
     /// Nothing.
     Empty,
     Circle(Float),
@@ -726,25 +730,25 @@ enum Shape {
 }
 
 /// Holds shapes.
-resource Canvas
+resource ShapeStore.Canvas
 
 /// One of this size.
-fn Canvas.new(size: U32) -> Canvas
+fn ShapeStore.Canvas.new(size: U32) -> ShapeStore.Canvas
 
-fn Canvas.from_name(name: Str) -> Result<Canvas, Nil>
+fn ShapeStore.Canvas.from_name(name: Str) -> Result<ShapeStore.Canvas, Nil>
 
 /// Put it there.
-fn Canvas.draw(self, shape: Shape, at: U32 = 0) -> Nil
+fn ShapeStore.Canvas.draw(self, shape: ShapeStore.Shape, at: U32 = 0) -> Nil
 
-fn Canvas.mix(self, a: Paint, b: Paint) -> Paint symmetric(a, b) // suspends
+fn ShapeStore.Canvas.mix(self, a: Colors.Paint, b: Colors.Paint) -> Colors.Paint symmetric(a, b) // suspends
 
 /// Both in one.
-fn ShapeStore.join(own one: Canvas, other: Canvas, in_: (Bool, Char)) -> Canvas
+fn ShapeStore.join(own one: ShapeStore.Canvas, other: ShapeStore.Canvas, in_: (Bool, Char)) -> ShapeStore.Canvas
 
 /// How it is mixed.
 ///
 /// From `acme:shapes/Colors`.
-record Paint { red: U8, in: U8 }
+record Colors.Paint { red: U8, in: U8 }
 "#;
         let api = made("text", &files, "acme:shapes/ShapeStore@0.2").unwrap();
         assert_eq!(crate::front::api_text(&api), want);
@@ -789,14 +793,14 @@ interface switches {
 use acme:lamps/Lamp@0.1
 
 /// A color.
-record Hue { red: U8 }
+record Lamp.Hue { red: U8 }
 
-resource Beam
+resource Lamp.Beam
 
-fn Beam.stop(self) -> Nil
+fn Lamp.Beam.stop(self) -> Nil
 
 /// Turn it on.
-fn Lamp.light(hue: Hue, level: U32 = 9) -> Beam // suspends
+fn Lamp.light(hue: Lamp.Hue, level: U32 = 9) -> Lamp.Beam // suspends
 
 /// To use each component that provides it, and not only one: the functions are
 /// methods of a provider then, and the types are the same.
@@ -807,7 +811,7 @@ resource Lamp
 fn Lamp.providers() -> List<Lamp>
 /// What the system calls it.
 fn Lamp.provider_name(self) -> Str
-fn Lamp.light(self, hue: Hue, level: U32 = 9) -> Beam // suspends
+fn Lamp.light(self, hue: Lamp.Hue, level: U32 = 9) -> Lamp.Beam // suspends
 ";
         assert_eq!(crate::front::api_text(&api), want);
         let every = api.items.last().unwrap();
@@ -888,7 +892,6 @@ fn Lamp.light(self, hue: Hue, level: U32 = 9) -> Beam // suspends
     #[test]
     fn what_the_checker_refuses_is_not_shown() {
         for (test, inside) in [
-            ("built-in", "record int { a: u8 } open: func() -> int;"),
             (
                 "twice",
                 "resource pen { constructor(); new: static func() -> pen; }",

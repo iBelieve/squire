@@ -1,11 +1,12 @@
 // The files in the store, through its zones.
+use squire:storage/Files
 use squire:storage/Zones
 use @/item/Item
 use @/messages/{Failure, failure, no_file}
 use @/path/{Path, ZONES}
 
 /// The folder at `path`, which has to be in a zone or one.
-fn folder(path: Path) -> Result<Folder, Str> {
+fn folder(path: Path) -> Result<Files.Folder, Str> {
     let zone = match path.names.first() {
         Some("system") => Zones.system()?,
         Some("user") => Zones.user()?,
