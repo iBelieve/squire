@@ -1,5 +1,6 @@
 // The protocol with files in memory, as clients speak it. The
 // QEMU test (tools/ssh-test.sh) copies files with OpenSSH's `scp` and `sftp`.
+use squire:storage/Files
 use squire:storage/Zones
 use @/room_test/{all_room, held, is_empty}
 
@@ -57,9 +58,6 @@ fake Zones {
     /// more until they are not in here.
     var slow = Set()
 
-    resource Folder { path: Str }
-    resource File { path: Str }
-
     /// Put the file `path` there, or a folder if it has no `parts`.
     fn put(path: Str, own parts: Option<List<Bytes>>, modified: Option<Int>) {
         kept.insert(path, parts)
@@ -90,10 +88,62 @@ fake Zones {
     /// Let the file `path` have `more` parts than its size says.
     fn change(path: Str, more: Int) { changed.insert(path, more) }
 
-    fn system() -> Result<Folder, Str> { Ok(Folder { path: "system" }) }
-    fn user() -> Result<Folder, Str> { Ok(Folder { path: "user" }) }
+    fn system() -> Result<Files.Folder, Str> { Ok(Files.Folder { path: "system" }) }
+    fn user() -> Result<Files.Folder, Str> { Ok(Files.Folder { path: "user" }) }
 
     fn size(parts: List<Bytes>) -> U64 { u64(parts.iter().map(fn(part) { part.len() }).sum()) }
+
+    fn sent(own parts: List<Bytes>, breaks: Bool, more: Int) -> Stream<Bytes, Str> {
+        if more > 0 { parts.push(bytes(9)) }
+        if more < 0 || breaks { let _ = parts.pop() }
+        for part in parts {
+            yield bytes(part)
+        }
+        if breaks { Err("the disk failed")? }
+    }
+
+    /// A session with the folder `apps` and the file `notes`.
+    fn session() -> Session {
+        Zones.put("user/apps", None, None)
+        Zones.put("user/notes", Some([bytes("some notes")]), None)
+        Session()
+    }
+
+    fn saved(path: Str) -> Option<Bytes> {
+        Zones.parts(path).map(fn(parts) { joined(parts) })
+    }
+
+    /// Whether the file `path` has the contents `want`, however they were cut.
+    fn has(path: Str, want: List<Bytes>) -> Result<Bool, Str> {
+        let there = Zones.parts(path).ok_or("{path} is not there")?
+        var rest = bytes(0)
+        var next = 0
+        for part in there {
+            rest.push_bytes(part)
+            var at = 0
+            while next < want.len() && at + want[next].len() <= rest.len() {
+                if rest[at..at + want[next].len()] != want[next] { return Ok(false) }
+                at += want[next].len()
+                next += 1
+            }
+            rest = rest[at..rest.len()]
+        }
+        Ok(next == want.len() && rest.len() == 0)
+    }
+
+    /// A session with files and folders that have dates.
+    fn dated() -> Session {
+        let session = Zones.session()
+        Zones.put("user/dated", None, Some(NOW - 60))
+        Zones.put("user/dated/file", Some([bytes(3)]), Some(951_782_399))
+        Zones.put("user/dated/large", Some([bytes(MAX_KEPT), bytes(1)]), Some(NOW - 3600))
+        session
+    }
+}
+
+fake Files {
+    resource Folder { path: Str }
+    resource File { path: Str }
 
     fn Folder.entries(self) -> Result<List<Entry>, Str> {
         let start = "{self.path}/"
@@ -155,53 +205,6 @@ fake Zones {
     fn File.read(self) -> Result<Stream<Bytes, Str>, Str> {
         await yield_now()
         Ok(Zones.sent(Zones.parts(self.path).ok_or("no file")?, broken.contains(self.path), changed.get(self.path).unwrap_or(0)))
-    }
-
-    fn sent(own parts: List<Bytes>, breaks: Bool, more: Int) -> Stream<Bytes, Str> {
-        if more > 0 { parts.push(bytes(9)) }
-        if more < 0 || breaks { let _ = parts.pop() }
-        for part in parts {
-            yield bytes(part)
-        }
-        if breaks { Err("the disk failed")? }
-    }
-
-    /// A session with the folder `apps` and the file `notes`.
-    fn session() -> Session {
-        Zones.put("user/apps", None, None)
-        Zones.put("user/notes", Some([bytes("some notes")]), None)
-        Session()
-    }
-
-    fn saved(path: Str) -> Option<Bytes> {
-        Zones.parts(path).map(fn(parts) { joined(parts) })
-    }
-
-    /// Whether the file `path` has the contents `want`, however they were cut.
-    fn has(path: Str, want: List<Bytes>) -> Result<Bool, Str> {
-        let there = Zones.parts(path).ok_or("{path} is not there")?
-        var rest = bytes(0)
-        var next = 0
-        for part in there {
-            rest.push_bytes(part)
-            var at = 0
-            while next < want.len() && at + want[next].len() <= rest.len() {
-                if rest[at..at + want[next].len()] != want[next] { return Ok(false) }
-                at += want[next].len()
-                next += 1
-            }
-            rest = rest[at..rest.len()]
-        }
-        Ok(next == want.len() && rest.len() == 0)
-    }
-
-    /// A session with files and folders that have dates.
-    fn dated() -> Session {
-        let session = Zones.session()
-        Zones.put("user/dated", None, Some(NOW - 60))
-        Zones.put("user/dated/file", Some([bytes(3)]), Some(951_782_399))
-        Zones.put("user/dated/large", Some([bytes(MAX_KEPT), bytes(1)]), Some(NOW - 3600))
-        session
     }
 }
 

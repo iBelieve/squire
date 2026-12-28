@@ -820,6 +820,15 @@ mod tests {
         );
     }
 
+    /// A drop that runs as a test ends reads a global that never got a value.
+    #[test]
+    fn what_stays_unset_is_so_as_a_test_ends() {
+        let source = "use squire:clock/Clock\nresource Bus { at: U64 }\nresource Card { n: Int }\nlet card = Card { n: 1 }\nlet bus = Bus { at: Clock.now() }\nfn Card.drop(self) { print(bus.at) }\nfn run(_args: List<Str>) -> Result<Nil, Str> { Ok(nil) }\ntest \"ends\" { assert_eq(card.n, 1) }\n";
+        let shown = run(Source::from(source)).join("\n");
+        assert!(shown.contains("bus has no value yet"), "{shown}");
+        assert!(!shown.contains("differ"), "{shown}");
+    }
+
     /// A file that uses the clock and egress, with `rest`: its fakes and
     /// tests.
     fn with_egress(rest: &str) -> Source {
@@ -842,11 +851,55 @@ mod tests {
             let shown = run(with_egress(&source));
             assert_eq!(shown[..2], ["ok    : asks", "ok    : anew"]);
             assert!(
-                shown[2].contains("a test cannot call Connection.close: its fake does not have it"),
+                shown[2].contains("a test cannot call Egress.Connection.close: its fake does not have it"),
                 "{shown:?}"
             );
             assert!(!shown[2].contains("differ"), "{shown:?}");
         }
+    }
+
+    /// Two interfaces and the file itself each have types of one name, in compiled code
+    /// and in the interpreter.
+    #[test]
+    fn interfaces_can_have_types_of_one_name() {
+        let dir = std::env::temp_dir().join(format!("squire-types-of-one-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit/console.wit");
+        std::fs::copy(wit, dir.join("console.wit")).unwrap();
+        std::fs::write(
+            dir.join("a.wit"),
+            "package test:a@0.1.0;\ninterface display { record size { w: u32 } resource pen { width: func() -> size; } get: func() -> size; make: func() -> pen; }\ninterface canvas { enum size { small, big } resource pen { name: func() -> string; } get: func() -> size; make: func() -> pen; }\n",
+        )
+        .unwrap();
+        let source = r#"use test:a/{Canvas, Display}
+record Size { deep: Int }
+fn Size.shown(self) -> Str { "{self.deep} deep" }
+fn wide(of: Display.Size, kind: Canvas.Size) -> U32 { if kind == Canvas.Size.Big { of.w * 2 } else { of.w } }
+fn all() -> Str {
+    let pens: (Display.Pen, Canvas.Pen) = (Display.make(), Canvas.make())
+    "{wide(Display.get(), Canvas.get())} {Display.Size { w: 1 }} {Size { deep: 3 }.shown()} {pens.0.width().w} {pens.1.name()}"
+}
+fn run(_args: List<Str>) -> Result<Nil, Str> {
+    print(all())
+    Ok(nil)
+}
+fake Display {
+    resource Pen { size: Size }
+    fn Pen.width(self) -> Size { self.size }
+    fn get() -> Size { Size { w: 20 } }
+    fn make() -> Pen { Pen { size: Size { w: 7 } } }
+}
+fake Canvas {
+    resource Pen { name: Str }
+    fn Pen.name(self) -> Str { self.name }
+    fn get() -> Size { .Big }
+    fn make() -> Pen { Pen { name: "quill" } }
+}
+test "all" { assert_eq(all(), "40 Size {{ w: 1 }} 3 deep 7 quill") }
+"#;
+        let shown = run_in(Source::from(source), dir.clone());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(shown, ["ok    : all"]);
     }
 
     /// A fake's vars can use the file's consts, wherever they are, and its own.
@@ -988,11 +1041,11 @@ mod tests {
         write("p/package.sqd", "package: \"test:p@0.1.0\"\n");
         write(
             "p/main.sq",
-            "use test:box/Boxes\nuse @/shelf/look\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(await look(\"a\"))\n    Boxes.keep(Thing(\"b\"))\n    Ok(nil)\n}\ntest \"root\" {\n    run_it()?\n    assert_eq(await at_once([fn() { await look(\"x\") }, fn() { await look(\"y\") }]), [\"x big\", \"y big\"])\n}\nfn run_it() -> Result<Nil, Str> {\n    Boxes.keep(Thing(\"b\"))\n    Ok(nil)\n}\n",
+            "use test:box/Boxes\nuse @/shelf/look\nfn run(_args: List<Str>) -> Result<Nil, Str> {\n    print(await look(\"a\"))\n    Boxes.keep(Boxes.Thing(\"b\"))\n    Ok(nil)\n}\ntest \"root\" {\n    run_it()?\n    assert_eq(await at_once([fn() { await look(\"x\") }, fn() { await look(\"y\") }]), [\"x big\", \"y big\"])\n}\nfn run_it() -> Result<Nil, Str> {\n    Boxes.keep(Boxes.Thing(\"b\"))\n    Ok(nil)\n}\n",
         );
         write(
             "p/shelf.sq",
-            "use test:box/Boxes\nconst count = 5\npub fn look(name: Str) -> Str {\n    let found = await Boxes.find(name)\n    let size = match found.size { .Small => \"small\", .Big => \"big\" }\n    print(count)\n    \"{found.item.name()} {size}\"\n}\nfake Boxes {\n    var kept: List<Str> = []\n    record Note { text: Str }\n    var notes: List<Note> = []\n    resource Thing { name: Str }\n    fn Thing.new(name: Str) -> Thing { Thing { name: name } }\n    fn Thing.name(self) -> Str { self.name }\n    fn find(name: Str) -> Found {\n        notes.push(Note { text: name })\n        Found { item: Thing(name), size: .Big }\n    }\n    fn keep(own item: Thing) { kept.push(item.name) }\n}\ntest \"module\" {\n    assert_eq(await look(\"a\"), \"a big\")\n    Boxes.keep(Thing(\"c\"))\n    assert_eq(kept, [\"c\"])\n    assert_eq(notes, [Note { text: \"a\" }])\n}\n",
+            "use test:box/Boxes\nconst count = 5\npub fn look(name: Str) -> Str {\n    let found = await Boxes.find(name)\n    let size = match found.size { .Small => \"small\", .Big => \"big\" }\n    print(count)\n    \"{found.item.name()} {size}\"\n}\nfake Boxes {\n    var kept: List<Str> = []\n    record Note { text: Str }\n    var notes: List<Note> = []\n    resource Thing { name: Str }\n    fn Thing.new(name: Str) -> Thing { Thing { name: name } }\n    fn Thing.name(self) -> Str { self.name }\n    fn find(name: Str) -> Found {\n        notes.push(Note { text: name })\n        Found { item: Thing(name), size: .Big }\n    }\n    fn keep(own item: Thing) { kept.push(item.name) }\n}\ntest \"module\" {\n    assert_eq(await look(\"a\"), \"a big\")\n    Boxes.keep(Boxes.Thing(\"c\"))\n    assert_eq(kept, [\"c\"])\n    assert_eq(notes, [Note { text: \"a\" }])\n}\n",
         );
         let shown = Source::load(&dir.join("p")).map(|source| run_in(source, dir.join("wit")));
         let twice = {
@@ -1301,11 +1354,12 @@ mod tests {
             let name = |m: String| m.split([' ', ',']).nth(3).unwrap().to_string();
             found.into_iter().map(|(line, _, m)| (line, name(m))).collect()
         };
-        let all = [(4, "Box.one"), (6, "Thing.new"), (8, "Thing.get")].map(|(l, n)| (l, n.to_string()));
+        let all =
+            [(4, "Box.one"), (6, "Box.Thing.new"), (8, "Box.Thing.get")].map(|(l, n)| (l, n.to_string()));
         assert_eq!(names(package("")), all);
         let one = "fn through() -> Int { Box.one() }\ntest \"one\" { assert_eq(through(), 1) }\n";
         assert_eq!(names(package(one)), all[1..]);
-        let rest = "test \"thing\" { assert_eq(Thing().get(), 2) }\n";
+        let rest = "test \"thing\" { assert_eq(Box.Thing().get(), 2) }\n";
         assert_eq!(names(package(&format!("{one}{rest}"))), []);
         // No test that calls this one could pass.
         let ends = |body: &str| {
@@ -1470,7 +1524,7 @@ mod tests {
         .unwrap();
         let shown = run_in(
             Source::from(
-                "package test:impl@0.1.0\nprovide test:shapes/Shapes {\n    resource Thing { n: Str }\n    fn Thing.name(self) -> Str { self.n }\n    fn open(k: Kind) -> Thing {\n        match k { .Thing(s) => Thing { n: s }, .Box(b) => Thing { n: \"{b.n}\" } }\n    }\n}\ntest \"both\" {\n    assert_eq(Shapes.open(.Thing(\"a\")).name(), \"a\")\n    assert_eq(Shapes.open(.Box(Box { n: u32(2) })).name(), \"2\")\n}\n",
+                "package test:impl@0.1.0\nprovide test:shapes/Shapes {\n    resource Thing { n: Str }\n    fn Thing.name(self) -> Str { self.n }\n    fn open(k: Kind) -> Thing {\n        match k { .Thing(s) => Thing { n: s }, .Box(b) => Thing { n: \"{b.n}\" } }\n    }\n}\ntest \"both\" {\n    assert_eq(Shapes.open(.Thing(\"a\")).name(), \"a\")\n    assert_eq(Shapes.open(.Box(Shapes.Box { n: u32(2) })).name(), \"2\")\n}\n",
             ),
             dir.clone(),
         );

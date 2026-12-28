@@ -35,26 +35,28 @@
 //! device it is for, and gets no other. And it says what happens when an
 //! instance traps: the instance is gone, the call that trapped fails (its
 //! caller gets an error where the function has one), and the instance stays
-//! stopped or a fresh one takes its place, up to [`MAX_RESTARTS`] times a
-//! minute.
+//! stopped or a fresh one takes its place: at once, or if it keeps trapping,
+//! after a while (see `backoff.rs`).
 //!
 //! All of it runs as tasks on the kernel's scheduler. Every call into
 //! WebAssembly is async: a guest gives the CPU back when it waits (for a
 //! timer, or for a busy component it calls) and when the timer interrupt
 //! advances the engine's epoch, so guests that never wait share the CPU
-//! too. Init can spawn an instance's `run` as a task of its own, which
-//! keeps running after init is done.
+//! too. Init can have an instance's `run` go on in the background, which
+//! keeps running after init is done, beside the calls the instance serves.
 
 #![no_std]
 
 extern crate alloc;
 
+mod backoff;
 pub mod cache;
 pub mod compiler;
 pub mod devices;
 mod init;
 mod instances;
 mod launch;
+mod memory;
 mod output;
 pub mod precompiled;
 pub mod shared;
@@ -93,6 +95,7 @@ mod capabilities {
             "../../wit/console.wit",
             "../../wit/clock.wit",
             "../../wit/hw.wit",
+            "../../wit/shared.wit",
             "../../wit/virtio.wit",
             "../../wit/launch.wit",
             "../../wit/power.wit",
@@ -120,15 +123,19 @@ mod capabilities {
             "squire:hw/irq.line": crate::devices::Line,
             "squire:virtio/dma.buffer": squire_virtio::Buffer,
             "squire:virtio/virtqueue.queue": crate::virtio::QueueHandle,
+            "squire:shared/memory.shared-buffer": squire_link::SharedBuffer,
             "squire:launch/launcher.component": crate::launch::Component,
             "squire:launch/launcher.instance": crate::launch::Instance,
         },
     });
 }
 
-/// What the runtime needs from wherever it runs: a console, and a clock to
-/// schedule by.
-pub trait Platform: squire_sched::Clock {
+/// What the runtime needs from wherever it runs, on every core: a console,
+/// and clocks.
+pub trait Platform: Sync {
+    /// Nanoseconds since the machine started, as the scheduler's clock has it.
+    fn now_ns(&self) -> u64;
+
     /// Print a line of the runtime's own.
     fn log(&self, line: fmt::Arguments<'_>);
 
@@ -221,6 +228,10 @@ pub const LAUNCHER: &str = "squire:launch/launcher@0.1.0";
 /// The power interface, which the kernel provides.
 pub const POWER: &str = "squire:power/power@0.1.0";
 
+/// The interface of the buffers that components share, which the kernel
+/// provides.
+pub use squire_link::MEMORY;
+
 /// What a component can ask about its own links (`wit/link.wit`): the kernel
 /// gives it to each one that imports it.
 pub const LINK: &str = "squire:link/optional@0.1.0";
@@ -244,14 +255,6 @@ pub const VIRTIO_DEVICE: &str = "squire:virtio/device@0.1.0";
 pub const VIRTIO_TYPES: [&str; 2] = [DMA, VIRTQUEUE];
 const DMA: &str = "squire:virtio/dma@0.1.0";
 const VIRTQUEUE: &str = "squire:virtio/virtqueue@0.1.0";
-
-/// The most times an instance restarts within [`RESTART_WINDOW_NS`]. After
-/// that it stays stopped: a component that traps whenever it starts would
-/// otherwise keep the CPU busy restarting.
-pub const MAX_RESTARTS: usize = 5;
-
-/// See [`MAX_RESTARTS`]: a minute.
-pub const RESTART_WINDOW_NS: u64 = 60_000_000_000;
 
 /// Where init is in the boot image.
 pub const INIT: &str = "system/init.wasm";
@@ -395,6 +398,9 @@ struct Guest {
     name: String,
     limits: Limits,
     links: Links<Guest>,
+    /// What the shared buffers that it makes can still take, of
+    /// [`APP_MEMORY`] (and of the shared budget).
+    shared: Budget,
     /// Its devices, one for each device it imports, by [`devices::Slot`].
     /// Declared before `buffers`, so a virtio device is reset before any
     /// of its memory goes back (the buffers in the table are not in
@@ -431,6 +437,7 @@ impl Guest {
             name: name.into(),
             limits: Limits::new(budget),
             links: Links::new(scheduler.clone(), Default::default()),
+            shared: Budget::new(APP_MEMORY),
             devices: Vec::new(),
             buffers: table::Table::new(virtio::MAX_BUFFERS),
             dma_used: 0,
@@ -538,7 +545,7 @@ impl<T> capabilities::squire::clock::timer::HostWithStore<T> for HasSelf<Guest> 
 /// implementation of it in `linker`. An error if the kernel does not provide
 /// it, or only with a device.
 fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Result<()> {
-    use capabilities::squire::{clock, launch, power};
+    use capabilities::squire::{clock, launch, power, shared};
     let linker = &mut linker.instance(name)?;
     match interface {
         CONSOLE => console::squire::console::console::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
@@ -548,6 +555,7 @@ fn link_to_kernel(linker: &mut Linker<Guest>, name: &str, interface: &str) -> Re
         SET_CLOCK => clock::set_clock::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         LAUNCHER => launch::launcher::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         POWER => power::power::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
+        MEMORY => shared::memory::add_to_linker_instance::<_, HasSelf<_>>(linker, |g| g),
         DEVICE | VIRTIO_DEVICE => bail!("the kernel provides {interface} only with a device"),
         _ if DEVICE_TYPES.contains(&interface) || VIRTIO_TYPES.contains(&interface) => {
             bail!("the kernel provides {interface} with a device")

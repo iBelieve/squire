@@ -3708,6 +3708,28 @@ fn resources_drop_when_their_owner_is_done() {
         with_file(&[global, "var n = 1; let f = File { name: \"h\" }; 1 / 0", "f.name"]),
         ["\"g\" : Str"]
     );
+    // One that a call replaces too: it is put back if the input fails.
+    let door = "var door = File { name: \"a\" }\nfn swap(name: Str) { door = File { name: name }; print(\"now {name}\") }";
+    let fails = "swap(\"b\"); swap(\"c\"); 1 / 0";
+    assert_eq!(
+        with_file(&[door, fails]),
+        ["now b", "now c", "error: division by zero", "closing c"]
+    );
+    assert_eq!(
+        with_file(&[door, fails, "swap(\"d\"); swap(\"e\")"]),
+        ["now d", "now e", "closing a", "closing d"]
+    );
+    // One that a drop replaces, after an input and on :reset, drops once.
+    let gate = "resource Gate { name: Str }\nvar gate = Some(Gate { name: \"a\" })\nvar last = Some(Gate { name: \"z\" })\n\
+                fn Gate.drop(self) { print(\"shutting {self.name}\"); last = None; gate = None }";
+    assert_eq!(
+        eval(&[gate, "gate = Some(Gate { name: \"b\" })"]),
+        ["shutting a", "shutting z", "shutting b"]
+    );
+    assert_eq!(
+        eval(&[gate, ":reset"]),
+        ["shutting a", "shutting z", "forgot your definitions"]
+    );
     assert_eq!(
         with_file(&[global, ":reset"]),
         ["closing g", "forgot your definitions"]
@@ -4263,16 +4285,12 @@ fn take_and_replace_change_an_item() {
         check("{ var xs = files(); let f = replace(xs[1], Some(File { name: \"z\" })); 1 }"),
         ["closing y", "closing x", "closing z", "1 : Int"]
     );
-    // An index that is not there takes nothing.
-    // Nor does one in a list that ended while the new value was worked out.
+    // A list that ends while the new value is worked out does so once it has that.
     assert_eq!(
         check("{ var xs = files(); let f = replace(xs[0], { drop(take(xs)); None }); 1 }"),
-        [
-            "closing x",
-            "closing y",
-            "error: index 0 is out of range (the length is 0)"
-        ]
+        ["closing y", "closing x", "1 : Int"]
     );
+    // An index that is not there takes nothing.
     assert_eq!(
         check("{ var xs = files(); let f = take(xs[2]); 1 }"),
         ["error: index 2 is out of range (the length is 2)"]

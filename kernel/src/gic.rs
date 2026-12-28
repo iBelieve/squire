@@ -2,6 +2,7 @@
 //! `gic-version=2` and on the Raspberry Pi 4 (a GIC-400). The device tree
 //! says where it is.
 
+use crate::cores;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use squire_kernel::machine::Gic;
@@ -18,6 +19,7 @@ const GICD_ISENABLER: usize = 0x100;
 const GICD_ICENABLER: usize = 0x180;
 const GICD_IPRIORITYR: usize = 0x400;
 const GICD_ITARGETSR: usize = 0x800;
+const GICD_SGIR: usize = 0xf00;
 
 /// The first shared peripheral interrupt (devices); lower numbers are
 /// per-core.
@@ -53,14 +55,43 @@ pub fn init(gic: &Gic) {
             write_volatile(gicd(GICD_ICENABLER + i as usize * 4), u32::MAX);
         }
         write_volatile(gicd(GICD_CTLR), 1);
+    }
+    init_core();
+}
 
+/// Set up this core's own part of the GIC: its interface, and the interrupts
+/// that cores send each other.
+pub fn init_core() {
+    for intid in [cores::WAKE, cores::STOP, cores::HALT] {
+        enable(intid);
+    }
+    // SAFETY: the registers of this core's interface, whose interrupts are
+    // masked.
+    unsafe {
         write_volatile(gicc(GICC_PMR), 0xff);
         write_volatile(gicc(GICC_BPR), 0);
         write_volatile(gicc(GICC_CTLR), 1);
     }
 }
 
-/// Unmask interrupt `intid` at the distributor, sending it to this core.
+/// This core's bit, among those of the cores an interrupt can go to.
+pub fn this_core() -> u8 {
+    // SAFETY: a register of the distributor. Each core reads its own bit as
+    // the target of the interrupts that only it gets.
+    unsafe { read_volatile(gicd(GICD_ITARGETSR).cast::<u8>()) }
+}
+
+/// Send interrupt `intid` (0 to 15) to `cores`, by their bits.
+pub fn send(intid: u32, cores: u8) {
+    // What this core wrote so far has to be there for the others to see
+    // once they are interrupted.
+    crate::arch::data_sync_barrier();
+    // SAFETY: a register of the distributor that only sends interrupts.
+    unsafe { write_volatile(gicd(GICD_SGIR), u32::from(cores) << 16 | intid) };
+}
+
+/// Unmask interrupt `intid` at the distributor. A device's goes to core 0,
+/// others come to this core.
 pub fn enable(intid: u32) {
     // SAFETY: these are the GIC distributor's registers; IPRIORITYR and
     // ITARGETSR are byte-accessible. Each write is one register, so an
@@ -104,6 +135,7 @@ pub fn handle_irq() {
     }
     match intid {
         crate::timer::IRQ => crate::timer::handle_irq(),
+        _ if cores::handle_irq(intid) => {}
         _ if crate::devices::handle_irq(intid) => {}
         _ => panic!("unexpected interrupt {intid}"),
     }

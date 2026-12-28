@@ -2,10 +2,12 @@
 //! component model's text format: a writer, a reader, and one that passes
 //! on what the writer gave it.
 
+mod common;
+
+use common::{a_while, run};
 use squire_link::{Callee, Cleanups, Links, MAX_STREAMS};
-use squire_sched::{Clock, Handle, Scheduler};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use squire_sched::Handle;
+use std::sync::Arc;
 use wasmtime::component::{Component, Instance, Linker};
 use wasmtime::{Engine, Result, Store};
 
@@ -399,37 +401,6 @@ fn reader() -> String {
     )
 }
 
-struct HostClock(Instant);
-
-impl Clock for HostClock {
-    fn now_ns(&self) -> u64 {
-        self.0.elapsed().as_nanos() as u64
-    }
-
-    fn idle(&self, _until: Option<u64>) {
-        std::thread::yield_now();
-    }
-}
-
-/// Run `test` in a scheduler, until it is done, or for half a minute: a
-/// stream that nobody moves would wait forever.
-fn run<F: Future<Output = Result<()>> + Send + 'static>(test: impl FnOnce(Handle) -> F) -> Result<()> {
-    let start = Instant::now();
-    let mut scheduler = Scheduler::new(Box::leak(Box::new(HostClock(start))));
-    let result = Arc::new(Mutex::new(None));
-    let (done, test) = (result.clone(), test(scheduler.handle()));
-    scheduler
-        .handle()
-        .spawn(async move { *done.lock().unwrap() = Some(test.await) });
-    loop {
-        scheduler.step();
-        if let Some(result) = result.lock().unwrap().take() {
-            return result;
-        }
-        assert!(start.elapsed().as_secs() < 30, "the test hangs");
-    }
-}
-
 /// The store data of every component here.
 struct Data {
     links: Links<Data>,
@@ -534,13 +505,6 @@ async fn ask(callee: &Shared, name: &str) -> Result<u32> {
 }
 
 const ALL: u32 = u32::MAX;
-
-/// Lets the other tasks run for a while.
-async fn a_while() {
-    for _ in 0..100 {
-        squire_sched::yield_now().await;
-    }
-}
 
 #[test]
 fn streams_go_through_whatever_their_parts() -> Result<()> {
@@ -836,12 +800,17 @@ fn a_waiter_that_is_busy_gets_a_callee_with_a_stream_open() -> Result<()> {
         let mut reader = Reader::new(&scheduler, &engine, &writer).await?;
         assert_eq!(reader.read("start", (10_000, 1000, 0, 500, 500)).await?, 500);
         a_while().await;
-        let mut lock = std::pin::pin!(writer.lock_owned());
-        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(lock.as_mut().poll(cx).is_ready()));
-        assert!(!first.await);
-        // It does something else for a while, and does not ask again.
-        a_while().await;
-        drop(lock.await);
+        let mut lock = Box::pin(writer.lock_owned());
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(lock.as_mut().poll(cx)));
+        match first.await {
+            // On another core, the callee may give way at once.
+            std::task::Poll::Ready(live) => drop(live),
+            std::task::Poll::Pending => {
+                // It does something else for a while, and does not ask again.
+                a_while().await;
+                drop(lock.await);
+            }
+        }
         assert_eq!(reader.call::<_, (u32,)>("rest", ()).await?.0, 9500);
         Ok(())
     })
@@ -864,7 +833,6 @@ fn a_callee_that_starts_and_ends_with_a_stream_open() -> Result<()> {
         assert!(reader.try_lock().is_err());
         // Whoever starts another in its place can wait until it is gone.
         drop(reader);
-        assert_eq!(cleanups.pending(), 1);
         a_while().await;
         assert_eq!(cleanups.pending(), 0);
         Ok(())

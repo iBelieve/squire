@@ -199,13 +199,13 @@ interface Files {
 /// it only to trusted components (the shell, for now).
 interface Zones {
     /// The system's own storage.
-    fn system() -> Result<Folder, Str>
+    fn system() -> Result<Files.Folder, Str>
 
     /// The user's content.
-    fn user() -> Result<Folder, Str>
+    fn user() -> Result<Files.Folder, Str>
 
     /// The app `name`'s private storage, made if it has none yet.
-    fn app(name: Str) -> Result<Folder, Str>
+    fn app(name: Str) -> Result<Files.Folder, Str>
 }
 
 /// Compiled components, kept across reboots. The kernel links its compile

@@ -4,7 +4,9 @@
 // theirs). lang/src/package.rs says which names a file has.
 use @/lexer/Pos
 use @/package/{is_test_module, Faked, Placed, Problem, Sources}
+use @/qualified/{interface_type, is_capital, short_name}
 use @/rules/{crossing, kept_by, made_by}
+use @/scope/{method_parts, own_name, owner_of}
 use @/tree/{Arg, CaseName, Doc, Expr, FieldDef, FieldValue, File, Function, Generic, ImplDef, ItemUse, Maker, Name}
 use @/tree/{Pattern, Stmt, StmtKind, TraitDef, Type, TypeDef}
 
@@ -44,9 +46,9 @@ pub class Modules {
     world: Set<Str>,
     /// What each file defines.
     items: List<Map<Str, Item>>,
-    /// The types that the root's blocks take from other files, which are then
-    /// the program's, as the root's own are; and the path of the file of each.
-    var taken: Map<Str, Str>,
+    /// The types that the root's blocks take from other files, which then have the block's
+    /// name before theirs (`Syntax.Pos`); and the file of each, and the item.
+    var taken: Map<Str, (Int, Item)>,
     /// What each file's names mean: its own items and its `use` lines'.
     var scopes: List<Map<Str, Meaning>>,
     /// The WIT interfaces some file uses, by the name it goes by, and the path
@@ -149,16 +151,6 @@ fn Sources.global(self, file: Int, name: Str) -> Str {
     let package = if source.package > 0 { "{self.packages[source.package].name}/" } else { "" }
     let module = if source.module != "" { "{source.module}/" } else { "" }
     "{package}{module}{name}"
-}
-
-/// A name's own part, without the module it is in: `Url` for
-/// `squire:http/Url`.
-fn own_name(name: Str) -> Str {
-    var start = name.byte_len()
-    while start > 0 && name.byte_at(start - 1) != '/' {
-        start -= 1
-    }
-    name.byte_slice(start, end: name.byte_len())
 }
 
 pub fn Modules.order(self) -> List<Int> { list(self.order) }
@@ -281,16 +273,14 @@ fn Modules.offered(self, file: Int, name: Str) -> Result<Item, Str> {
 /// for the world to find. What is wrong with their `use` lines, `import` says.
 fn Modules.take(self) {
     for one in self.files[0].header.items {
-        if !one.in_contract {
-            continue
-        }
+        let Some(block) = one.block else { continue }
         if let Ok(target) = self.target(0, one) {
             for used in one.names {
                 if let Ok(item) = self.offered(target, used.name) {
-                    let name = own_name(item.global)
-                    if let Some(file) = self.file_of(item.global) and item.is_data && name == used.name {
-                        item.global = name
-                        self.taken.insert(name, self.sources.files[file].path)
+                    // Another block may have it already.
+                    if let Some(file) = self.file_of(item.global) and item.is_data && own_name(item.global) == used.name && interface_type(item.global) is None {
+                        item.global = "{block}.{used.name}"
+                        self.taken.insert(item.global, (file, item))
                     }
                 }
             }
@@ -302,12 +292,11 @@ fn Modules.take(self) {
 pub fn Modules.taken_docs(self) -> List<Doc> {
     self.take()
     var docs: List<Doc> = []
-    for name in self.taken.keys() {
-        if let Some(file) = self.file_of(name) {
-            for doc in self.files[file].docs {
-                if doc.of == name || doc.of.starts_with("{name}.") {
-                    docs.push(doc)
-                }
+    for global in self.taken.keys() {
+        let name = short_name(global)
+        for doc in self.files[self.taken[global].0].docs {
+            if doc.of == name || doc.of.starts_with("{name}.") {
+                docs.push(Doc { of: "{global}{doc.of.byte_slice(start: name.byte_len(), end: doc.of.byte_len())}", ..doc })
             }
         }
     }
@@ -417,18 +406,25 @@ fn Modules.import(self, file: Int, target: Int, one: ItemUse) {
     for used in one.names {
         let here = used.alias.unwrap_or(used.name)
         match self.offered(target, used.name) {
-            Ok(item) => {
-                if one.in_contract && item.has_where {
+            Ok(item) if one.block is Some(_) => {
+                let block = one.block.unwrap_or("")
+                let known = own_name(item.global)
+                if item.has_where {
                     self.wrong(used.at, crossing(here))
-                } else if one.in_contract && !item.is_data {
+                } else if !item.is_data {
                     self.wrong(used.at, "a block takes only records and enums from other files, and {here} is neither: define a class or a resource in the block, and call the rest from its functions")
-                } else if one.in_contract && own_name(item.global) != here {
-                    self.wrong(used.at, "{here} is another name of {own_name(item.global)}, and a contract's types go by their own")
+                } else if short_name(known) != here {
+                    self.wrong(used.at, "{here} is another name of {short_name(known)}, and a contract's types go by their own")
+                } else if known != "{block}.{here}" {
+                    self.wrong(used.at, "{here} is in another block already: take it out of this use line, and call it {known} here")
+                } else if self.scopes[file].contains_key(known) {
+                    self.wrong(used.at, "{known} is already a name in this file: a block has one type of a name")
                 }
-                if self.scopes[file].contains_key(here) && one.in_contract {
-                    self.wrong(used.at, "{here} is already a name in this file: a block's types are the whole file's, so one use line, in one block, is enough")
-                } else if self.scopes[file].contains_key(here) {
-                    let other = if is_type_name(here) { "Other{here}" } else { "other_{here}" }
+                self.scopes[file].insert(known, Meaning { global: item.global, imported: true })
+            }
+            Ok(item) => {
+                if self.scopes[file].contains_key(here) {
+                    let other = if is_capital(here) { "Other{here}" } else { "other_{here}" }
                     self.wrong(used.at, "{here} is already a name in this file: give this one another, like `use {one.from()}/{used.name} as {other}`")
                 }
                 self.scopes[file].insert(here, Meaning { global: item.global, imported: true })
@@ -437,8 +433,6 @@ fn Modules.import(self, file: Int, target: Int, one: ItemUse) {
         }
     }
 }
-
-fn is_type_name(name: Str) -> Bool { char(name.byte_at(0)).is_ascii_uppercase() }
 
 /// The module or the library, as the line names it: `@/commands/ls`.
 fn ItemUse.from(self) -> Str { "{if self.inside { "@/" } else { "" }}{self.path.join("/")}" }
@@ -466,7 +460,7 @@ pub fn Modules.file(self, file: Int, code: List<Placed>) {
         names.top(stmt)
         // `Port.from` is no less public than Port: a copy of another file's function with a
         // comptime type parameter calls it.
-        if let .Fn(def) = stmt.kind and let Function { receiver: Some(_), name: Some(name), .. } = def and !stmt.public && !self.faked.contains(name.means.split(".")[0]) && made_by(def) is None {
+        if let .Fn(def) = stmt.kind and let Function { receiver: Some(_), name: Some(name), .. } = def and !stmt.public && !self.faked.contains(owner_of(name.means)) && made_by(def) is None {
             self.private.push(Private { name: name.means, file })
         }
     }
@@ -481,7 +475,7 @@ pub fn Modules.file(self, file: Int, code: List<Placed>) {
             let here = used.alias.unwrap_or(used.name)
             // One with an error of its own has no meaning.
             let known = match self.scopes[file].get(here) { Some(meaning) => meaning.imported, None => false }
-            if known && !one.public && !one.in_contract && !names.used.contains(here) {
+            if known && !one.public && one.block is None && !names.used.contains(here) {
                 self.wrong(used.at, "the file takes {here} from {one.from()} but never uses it: take it out of the use line")
             }
         }
@@ -494,8 +488,14 @@ fn Modules.owner(self, name: Str) -> Option<Int> {
     self.file_of(name).map(fn(file) { self.sources.files[file].package })
 }
 
+/// Whether the root has a block that defines the interface it calls `name`.
+fn Modules.defines(self, name: Str) -> Bool { self.files[0].contracts.iter().any(fn(c) { c.name == name && !(c.kind is .Serve(_)) }) }
+
 /// Which file defines the global name `name`.
 fn Modules.file_of(self, name: Str) -> Option<Int> {
+    if let Some((file, _)) = self.taken.get(name) {
+        return Some(file)
+    }
     let short = own_name(name)
     (0..self.items.len()).iter().find(fn(file) {
         match self.items[file].get(short) { Some(item) => item.global == name, None => false }
@@ -544,8 +544,13 @@ fn Names.meaning(self, name: Str) -> Str {
         self.wrong("{name} is in {modules.sources.files[0].path}, the root, which no other file can use: move it to a module")
         return name
     }
-    if let Some(file) = modules.taken.get(name) {
-        self.wrong("{name} is in {file}, and this file does not use it: add a use line for it at the top of this file")
+    // A type is there where its interface is.
+    if let Some((of, short)) = interface_type(name) {
+        if self.file == 0 && modules.defines(of) {
+            self.wrong("{of} has no type {short}")
+            return name
+        }
+        let _ = self.meaning(of)
         return name
     }
     let path = modules.interfaces.get(name)
@@ -869,9 +874,11 @@ fn Names.impl_def(self, def: ImplDef) {
 fn Names.function(self, def: Function, place: Place) {
     let outer = self.enter_generics(def.generics)
     if let (.Top | .Member, Some(name)) = (place, def.name) {
-        let parts = name.text.split(".")
-        let owner = self.meaning(parts[0])
-        name.means = if parts.len() > 1 { "{owner}.{parts[1]}" } else { owner }
+        let (owner, method) = match method_parts(name.text) {
+            Some((of, part)) => (self.meaning(of), Some(part)),
+            None => (self.meaning(name.text), None),
+        }
+        name.means = match method { Some(part) => "{owner}.{part}", None => owner }
         if let Some(.Named { name: receiver, args }) = def.receiver {
             self.types(args)
             if receiver.text != "Self" {

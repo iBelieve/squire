@@ -9,7 +9,7 @@
 // can import it, and compiles the file to a component that exports it.
 package squire:todo@0.1.0
 
-var items: List<Item> = []
+var items: List<Todos.Item> = []
 
 /// A to-do list, kept in memory. Every function returns a result, even
 /// where it never fails, so that a caller gets an error, not a trap of its
@@ -52,7 +52,7 @@ provide Todos {
 }
 
 test "items are numbered from 1, in order" {
-    assert_eq(Todos.add("buy milk")?, Item { id: 1, text: "buy milk", done: false })
+    assert_eq(Todos.add("buy milk")?, Todos.Item { id: 1, text: "buy milk", done: false })
     assert_eq(Todos.add("walk the dog")?.id, 2)
     assert_eq(Todos.all()?.iter().map(fn(item) { item.text }).to_list(), ["buy milk", "walk the dog"])
 }

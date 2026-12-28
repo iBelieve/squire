@@ -23,8 +23,11 @@
 //! was preempted halfway, waits its turn instead of failing; other tasks run
 //! meanwhile. A callee that exports an async function serves many calls at
 //! once (see `serve.rs`): each starts right away, and goes on as the others
-//! wait. Callers can only link to instances started before them, so calls
-//! cannot go round in a cycle and wait for each other forever.
+//! wait. The tasks that an instance started in a call that is over go on between
+//! calls, and so does its `run`, if it has one that goes on in the background
+//! ([`Callee::run_in_background`]). Callers can only link to instances started
+//! before them, so calls cannot go round in a cycle and wait for each other
+//! forever.
 //!
 //! While a call of a function that is not async runs, its caller waits as a
 //! whole. An async function (`async func` in WIT) is called as the
@@ -36,11 +39,11 @@
 //! a `result` whose error is a `string` or nothing (like the functions of
 //! `squire:serial/port`), and traps too otherwise, since there is no value
 //! to give it. The callee's [`Supervisor`] then decides whether a fresh
-//! instance of the same component takes its place; calls after that reach
-//! the fresh instance, and those before it fail the same way as the call
-//! that trapped. Resources the caller held in the instance that trapped
-//! are gone with it: using one fails the call, and dropping one does
-//! nothing.
+//! instance of the same component takes its place, and when; calls after that
+//! reach the fresh instance, and those before it fail the same way as the call
+//! that trapped. A `run` in the background is called again there. Resources
+//! the caller held in the instance that trapped are gone with it: using one
+//! fails the call, and dropping one does nothing.
 //!
 //! A link is to a callee's place, which can be empty from the start
 //! ([`Callee::empty`]): the machine lacks the device it drives, say. Calls
@@ -62,6 +65,9 @@
 //! for them (see `stream.rs`). A function can only take a stream together
 //! with such a future.
 //!
+//! The kernel's shared buffers (`squire:shared/memory`) are no callee's: each
+//! side has a handle of its own to the same memory (see `shared.rs`).
+//!
 //! Types are checked when linking: every function the caller imports must
 //! have the same type in the callee, down to whether each resource is owned
 //! or borrowed. Values are checked again when they cross: Wasmtime checks
@@ -79,10 +85,13 @@
 
 extern crate alloc;
 
+mod background;
 mod serve;
+mod shared;
 mod stream;
 
 pub use serve::{MAX_ARGUMENT_BYTES, MAX_CALLS, MAX_RESULT_BYTES};
+pub use shared::{MAX_SHARED_BUFFERS, MEMORY, SharedBuffer, SharedBuffers};
 pub use stream::MAX_STREAMS;
 
 use alloc::boxed::Box;
@@ -91,9 +100,12 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
+use background::{Background, Run};
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use core::task::Waker;
+use shared::Loan;
 use squire_sched::{Handle, MutexGuard, OwnedMutexGuard};
 use stream::{Passing, Side, Streams};
 use wasmtime::component::types::{ComponentFunc, ComponentItem, Type};
@@ -113,16 +125,21 @@ pub const MAX_HANDLES: usize = 1 << 16;
 /// [`Arc`]) by every caller linked to it, and by whoever started it.
 pub struct Callee<U: Send + 'static> {
     live: Arc<squire_sched::Mutex<Live<U>>>,
-    /// What it is asked to do, if it exports async functions, or if streams
-    /// can go through its links: then it serves many calls at once.
-    /// Otherwise, each call locks `live`.
-    queue: Option<Arc<serve::Queue<U>>>,
+    stopped: Arc<spin::Mutex<Stopped>>,
+    /// What it is asked to do, and what runs its tasks between calls.
+    queue: Arc<serve::Queue<U>>,
+    /// Whether it exports async functions, or streams can go through its
+    /// links: then it serves many calls at once, from `queue`. Otherwise,
+    /// each call locks `live`.
+    serves: bool,
     /// What it exports, by interface: functions and resources by name.
     /// The same for every instance of the component.
     exports: Vec<(String, Vec<(String, Export)>)>,
     /// Its resource types, by number, as its component's types name them (in
     /// its functions' types).
     resource_types: Vec<ResourceType>,
+    /// What [`SharedBuffer`] is among its component's types, if it uses it.
+    shared_buffer: Option<ResourceType>,
     /// Where its instance counts while it ends, if it has links.
     cleanups: Option<Cleanups>,
 }
@@ -136,23 +153,42 @@ enum Export {
     /// A resource type, by its number among the callee's (see
     /// [`Running::resources`]).
     Resource(usize),
+    /// The kernel's [`SharedBuffer`], which an interface uses.
+    SharedBuffer,
 }
 
 /// What a [`Supervisor`] restarts a callee with: a fresh store, and an
-/// instance in it of the component it was instantiated from, or nothing.
+/// instance in it of the component it was instantiated from; or if that
+/// failed, when to try again.
 pub type Restarted<'a, U> =
-    Pin<Box<dyn Future<Output = Option<(Store<U>, Instance, Component)>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<(Store<U>, Instance, Component), Next>> + Send + 'a>>;
+
+/// When a fresh instance takes the place of one that trapped.
+pub enum Next {
+    Now,
+    /// This many nanoseconds from now, by this scheduler's clock. Until then,
+    /// calls to it fail.
+    After(Handle, u64),
+    /// It stays stopped.
+    Never,
+}
 
 /// Decides what happens when a callee traps (see [`Live::trapped`]).
 pub trait Supervisor<U>: Send {
     /// The instance trapped with `error`, and is gone: its store is
-    /// dropped, with whatever it held. Return a fresh store and instance
-    /// to take its place, with the [`Component`] it is an instance of, or
-    /// `None` to leave it stopped. The component has to be the same
+    /// dropped, with whatever it held. Reporting that is up to the supervisor
+    /// too.
+    fn trapped(&mut self, error: &Error) -> Next;
+
+    /// The time has come: make a fresh store and instance, with the
+    /// [`Component`] it is an instance of. That has to be the same
     /// WebAssembly component, but it may be compiled again (to faster
-    /// code, say): exports are found by name. Reporting the trap is up to
-    /// the supervisor too.
-    fn restart<'a>(&'a mut self, error: &'a Error) -> Restarted<'a, U>;
+    /// code, say): exports are found by name.
+    fn restart(&mut self) -> Restarted<'_, U>;
+
+    /// Its `run` in the background (see [`Callee::run_in_background`]) is
+    /// over for good: it returned `end`, or it trapped and stays stopped.
+    fn ran(&mut self, end: Result<(), String>);
 }
 
 /// The instance behind a [`Callee`], locked for one call at a time: the
@@ -160,8 +196,7 @@ pub trait Supervisor<U>: Send {
 pub struct Live<U: Send + 'static> {
     name: String,
     running: Option<Running<U>>,
-    /// Why it is stopped, when it is.
-    stopped: String,
+    stopped: Arc<spin::Mutex<Stopped>>,
     /// How many instances trapped so far. Resources belong to the instance
     /// of their generation.
     generation: u64,
@@ -178,8 +213,39 @@ pub struct Live<U: Send + 'static> {
     paths: Vec<(String, String)>,
     /// Finds its own links, in which it is the caller (see [`Callee::new`]).
     links: Option<GetLinks<U>>,
-    /// What it is asked to do (see [`Callee`]), if anything.
+    /// What it is asked to do (see [`Callee`]).
     queue: Weak<serve::Queue<U>>,
+    /// Its `run` in the background, until that is over for good.
+    background: Option<Background<U>>,
+    /// When a fresh instance takes the place of the one that trapped, if one
+    /// does later: by the scheduler's clock.
+    starts_at: Option<u64>,
+}
+
+/// Whether nothing runs in a callee, for whoever asks while it is locked: on
+/// another core, a call to it may be about to fail.
+struct Stopped {
+    /// Why nothing runs in it, if nothing does.
+    why: Option<String>,
+    /// How many [`Restarting`] there are: a fresh instance may run next.
+    restarting: usize,
+}
+
+/// While it lives, a callee counts as restarting: its supervisor decides about
+/// a fresh instance, or one waits for its time.
+struct Restarting(Arc<spin::Mutex<Stopped>>);
+
+impl Restarting {
+    fn new(stopped: &Arc<spin::Mutex<Stopped>>) -> Self {
+        stopped.lock().restarting += 1;
+        Restarting(stopped.clone())
+    }
+}
+
+impl Drop for Restarting {
+    fn drop(&mut self) {
+        self.0.lock().restarting -= 1;
+    }
 }
 
 /// Finds an instance's links in its store's data.
@@ -193,15 +259,17 @@ struct Running<U: 'static> {
     resources: Vec<ResourceType>,
     /// The streams that its links hold an end of in the store.
     streams: Streams,
+    /// The shared buffers that it has handles to.
+    buffers: SharedBuffers,
+    /// Its `run` in the background.
+    run: Run,
 }
 
 impl<U: Send + 'static> Drop for Callee<U> {
     /// It ends, with the calls it is serving: their callers are gone, for
     /// they held it.
     fn drop(&mut self) {
-        if let Some(queue) = &self.queue {
-            queue.close(self.cleanups.as_ref());
-        }
+        self.queue.close(self.cleanups.as_ref());
     }
 }
 
@@ -209,7 +277,7 @@ impl<U: Send + 'static> Callee<U> {
     /// `instance` of `component`, which lives in `store`, as a callee
     /// called `name`. When it traps, `supervisor` decides what happens;
     /// without one, it stays stopped. If it is linked to callees of its own,
-    /// `links` finds those links in its store's data.
+    /// or uses shared buffers, `links` finds its links in its store's data.
     pub fn new(
         name: &str,
         mut store: Store<U>,
@@ -221,13 +289,9 @@ impl<U: Send + 'static> Callee<U> {
         let cleanups = links.map(|links| links(store.data_mut()).cleanups.clone());
         let stopped = format!("{name} lacks its component's exports");
         let callee = Callee::with(name, component, supervisor, links, cleanups, stopped);
-        // (Not before there is a queue: streams that are open already need a
-        // session.)
-        callee
-            .live
-            .try_lock()
-            .expect("nobody else has it yet")
-            .start(store, instance);
+        let mut live = callee.live.try_lock().expect("nobody else has it yet");
+        live.start(store, instance);
+        drop(live);
         callee
     }
 
@@ -251,7 +315,8 @@ impl<U: Send + 'static> Callee<U> {
         stopped: String,
     ) -> Arc<Self> {
         let engine = component.engine();
-        let mut exports = Vec::new();
+        let shared_buffer = SharedBuffer::ty_in(component);
+        let mut exports: Vec<(String, Vec<(String, Export)>)> = Vec::new();
         let mut resource_exports = Vec::new();
         let mut resource_paths = Vec::new();
         let mut resource_types: Vec<ResourceType> = Vec::new();
@@ -274,6 +339,9 @@ impl<U: Send + 'static> Callee<U> {
                         items.push((name.into(), Export::Func(funcs.len(), ty)));
                         funcs.push(index);
                         paths.push((interface.into(), name.into()));
+                    }
+                    ComponentItem::Resource(ty) if Some(ty) == shared_buffer => {
+                        items.push((name.into(), Export::SharedBuffer));
                     }
                     ComponentItem::Resource(ty) => {
                         // One interface can `use` another's resource: it
@@ -300,11 +368,15 @@ impl<U: Send + 'static> Callee<U> {
             .flat_map(|(_, items)| items)
             .any(|(_, export)| matches!(export, Export::Func(_, ty) if ty.async_()));
         let serves = has_async || passes_streams(component);
+        let stopped = Arc::new(spin::Mutex::new(Stopped {
+            why: Some(stopped),
+            restarting: 0,
+        }));
         let live = |queue| {
             let live = Live {
                 name: name.into(),
                 running: None,
-                stopped,
+                stopped: stopped.clone(),
                 generation: 0,
                 supervisor,
                 funcs,
@@ -312,29 +384,32 @@ impl<U: Send + 'static> Callee<U> {
                 paths,
                 links,
                 queue,
+                background: None,
+                starts_at: None,
             };
             Arc::new(squire_sched::Mutex::new(live))
         };
-        let (live, queue) = if serves {
-            let queue = serve::Queue::new(live);
-            (queue.live(), Some(queue))
-        } else {
-            (live(Weak::new()), None)
-        };
+        let queue = serve::Queue::new(live);
         Arc::new(Callee {
+            live: queue.live(),
             queue,
-            live,
+            stopped,
+            serves,
             exports,
             resource_types,
+            shared_buffer,
             cleanups,
         })
     }
 
     /// Why nothing runs in it, if nothing does: it is [`Callee::empty`], or
-    /// it trapped and stays stopped. One that is busy with a call runs.
+    /// it trapped and stays stopped. One that its supervisor may restart runs.
     pub fn stopped(&self) -> Option<String> {
-        let live = self.live.try_lock()?;
-        live.running.is_none().then(|| live.stopped.clone())
+        let stopped = self.stopped.lock();
+        if stopped.restarting > 0 {
+            return None;
+        }
+        stopped.why.clone()
     }
 
     /// What it exports as `name` in the interface `interface` (a full name).
@@ -362,10 +437,10 @@ impl<U: Send + 'static> Callee<U> {
     /// The callee, to call it directly, once its current call (and any
     /// others waiting before this one) is done. If it serves many calls at
     /// once, that is once none is left: it takes new ones meanwhile, as
-    /// those it is serving may wait for them. (Streams that are open do not
-    /// hold it up.)
+    /// those it is serving may wait for them. (Streams that are open and
+    /// tasks that go on between calls do not hold it up.)
     pub async fn lock(&self) -> MutexGuard<'_, Live<U>> {
-        let _waiting = self.queue.as_ref().map(serve::Queue::wait_for_lock);
+        let _waiting = self.queue.wait_for_lock();
         self.live.lock().await
     }
 
@@ -375,9 +450,39 @@ impl<U: Send + 'static> Callee<U> {
         let queue = self.queue.clone();
         let lock = self.live.lock_owned();
         async move {
-            let _waiting = queue.as_ref().map(serve::Queue::wait_for_lock);
+            let _waiting = queue.wait_for_lock();
             lock.await
         }
+    }
+
+    /// Call its `run` export with `args`, in the background: it goes on beside
+    /// the calls that it serves, and keeps the callee until it is over. If the
+    /// instance traps, the one that takes its place has it called again. How it
+    /// ends, its supervisor hears, once what this returns is dropped: the
+    /// callee, still locked. An error if it is not an app, is stopped, or runs
+    /// in the background already.
+    pub async fn run_in_background(
+        self: &Arc<Self>,
+        scheduler: &Handle,
+        args: Vec<String>,
+    ) -> Result<MutexGuard<'_, Live<U>>, String> {
+        let mut live = self.lock().await;
+        let name = live.name.clone();
+        if live.runs_in_background() {
+            return Err(format!("{name} runs in the background already"));
+        }
+        let Some(running) = &mut live.running else {
+            return Err(format!("{name} is stopped: {}", live.stopped()));
+        };
+        running.run = Run::start(&mut running.store, &running.instance, args.clone())
+            .map_err(|e| format!("{name} is not an app: {}", e.root_cause()))?;
+        live.background = Some(Background {
+            args,
+            scheduler: scheduler.clone(),
+            _callee: self.clone(),
+        });
+        self.queue.start_session(scheduler);
+        Ok(live)
     }
 
     /// The callee, or an error if it is busy with a call.
@@ -398,8 +503,8 @@ impl<U: Send + 'static> Drop for Live<U> {
 }
 
 impl<U: Send + 'static> Live<U> {
-    /// `instance`, in `store`, runs from now on, unless it lacks one of the
-    /// resource types: whether it does.
+    /// `instance`, in `store`, runs from now on, with its `run` if that goes on
+    /// in the background, unless it lacks some export: whether it does.
     fn start(&mut self, mut store: Store<U>, instance: Instance) -> bool {
         let resources = self
             .resource_exports
@@ -409,27 +514,46 @@ impl<U: Send + 'static> Live<U> {
         let Some(resources) = resources else {
             return false;
         };
-        let streams = match self.links {
+        let run = match &self.background {
+            Some(background) => match Run::start(&mut store, &instance, background.args.clone()) {
+                Ok(run) => run,
+                Err(_) => return false,
+            },
+            None => Run::default(),
+        };
+        let (streams, buffers) = match self.links {
             Some(links) => {
                 let links = links(store.data_mut());
                 let (queue, scheduler) = (self.queue.clone(), links.scheduler.clone());
-                links.streams.on_open(Arc::new(move || {
+                let start_session = move || {
                     if let Some(queue) = queue.upgrade() {
                         queue.start_session(&scheduler);
                     }
-                }));
-                links.streams.clone()
+                };
+                links.streams.on_open(Arc::new(start_session));
+                (links.streams.clone(), links.buffers.clone())
             }
             // Only calls to it open any, which a session serves.
-            None => Streams::default(),
+            None => Default::default(),
         };
         self.running = Some(Running {
             store,
             instance,
             resources,
             streams,
+            buffers,
+            run,
         });
+        self.stopped.lock().why = None;
+        if let (Some(background), Some(queue)) = (&self.background, self.queue.upgrade()) {
+            queue.start_session(&background.scheduler);
+        }
         true
+    }
+
+    /// Whether its `run` goes on in the background.
+    pub fn runs_in_background(&self) -> bool {
+        self.background.is_some()
     }
 
     /// Its name, for messages.
@@ -443,10 +567,15 @@ impl<U: Send + 'static> Live<U> {
         Some((&mut running.store, running.instance))
     }
 
-    /// Why it is stopped (meaningful only when [`Live::running`] is
-    /// `None`).
-    pub fn stopped(&self) -> &str {
-        &self.stopped
+    /// When it starts again, by its scheduler's clock, if it is stopped until
+    /// then.
+    pub fn starts_at(&self) -> Option<u64> {
+        self.starts_at
+    }
+
+    /// Why it is stopped (empty unless [`Live::running`] is `None`).
+    pub fn stopped(&self) -> String {
+        self.stopped.lock().why.clone().unwrap_or_default()
     }
 
     /// How many of its instances trapped so far.
@@ -456,41 +585,110 @@ impl<U: Send + 'static> Live<U> {
 
     /// Its instance trapped with `error` (in a call to it, or in a call
     /// made with [`Live::running`]): drop it, and have the supervisor
-    /// decide whether a fresh one takes its place. Returns a message for
-    /// whoever called it.
+    /// decide whether a fresh one takes its place, and when. Returns a
+    /// message for whoever called it.
     pub async fn trapped(&mut self, error: Error) -> String {
         let message = format!("{} trapped: {}", self.name, error.root_cause());
+        let _restarting = Restarting::new(&self.stopped);
+        self.stopped.lock().why = Some(message.clone());
         // The store goes first, and with it what it held (such as a
         // device), so that a fresh instance can have it.
+        let mut end = None;
         if let Some(running) = self.running.take() {
             running.streams.fail(&message);
+            // It may have returned before the trap, with nobody told yet.
+            end = running.run.ended(Waker::noop());
+        }
+        if let Some(end) = end {
+            self.background_ended(end);
         }
         self.generation += 1;
-        self.stopped = message.clone();
-        let Some(supervisor) = &mut self.supervisor else {
-            return message;
+        let next = match &mut self.supervisor {
+            Some(supervisor) => supervisor.trapped(&error),
+            None => Next::Never,
         };
-        if let Some((store, instance, component)) = supervisor.restart(&error).await {
-            // The same WebAssembly, so the same exports, but maybe compiled
-            // again: find them in this component.
-            let found = self
-                .paths
-                .iter()
-                .map(|(interface, name)| {
-                    let interface = component.get_export_index(None, interface)?;
-                    component.get_export_index(Some(&interface), name)
-                })
-                .collect::<Option<Vec<_>>>();
-            let started = found.is_some_and(|mut funcs| {
-                self.resource_exports = funcs.split_off(self.funcs.len());
-                self.funcs = funcs;
-                self.start(store, instance)
-            });
-            if !started {
-                self.stopped = format!("{message}, and its fresh instance lacks its exports");
-            }
+        if !self.restart(next).await {
+            self.background_ended(Err(format!("trapped: {}", error.root_cause())));
         }
         message
+    }
+
+    /// Have a fresh instance take the place of the one that is gone, when
+    /// `next` says: whether one will.
+    async fn restart(&mut self, mut next: Next) -> bool {
+        loop {
+            match next {
+                Next::Never => return false,
+                Next::After(scheduler, wait_ns) => {
+                    self.restart_later(&scheduler, wait_ns);
+                    return true;
+                }
+                Next::Now => {}
+            }
+            let supervisor = self.supervisor.as_mut().expect("it said when");
+            match supervisor.restart().await {
+                Ok((store, instance, component)) => return self.take_place(store, instance, &component),
+                Err(later) => next = later,
+            }
+        }
+    }
+
+    /// [`Live::restart`] in `wait_ns`, unless nobody holds the callee then.
+    fn restart_later(&mut self, scheduler: &Handle, wait_ns: u64) {
+        let queue = self.queue.clone();
+        let starts_at = scheduler.now_ns().saturating_add(wait_ns);
+        let sleep = scheduler.sleep_until(starts_at);
+        self.starts_at = Some(starts_at);
+        let restarting = Restarting::new(&self.stopped);
+        scheduler.spawn(async move {
+            let _restarting = restarting;
+            sleep.await;
+            let Some(queue) = queue.upgrade().filter(|queue| !queue.closed()) else {
+                return;
+            };
+            let live = queue.live();
+            let mut live = live.lock().await;
+            live.starts_at = None;
+            if !live.restart(Next::Now).await {
+                let stopped = live.stopped();
+                live.background_ended(Err(stopped));
+            }
+        });
+    }
+
+    /// `instance` of `component`, in `store`, takes the place of the one that
+    /// is gone: whether it can.
+    fn take_place(&mut self, store: Store<U>, instance: Instance, component: &Component) -> bool {
+        // The same WebAssembly, so the same exports, but maybe compiled
+        // again: find them in this component.
+        let found = self
+            .paths
+            .iter()
+            .map(|(interface, name)| {
+                let interface = component.get_export_index(None, interface)?;
+                component.get_export_index(Some(&interface), name)
+            })
+            .collect::<Option<Vec<_>>>();
+        let started = found.is_some_and(|mut funcs| {
+            self.resource_exports = funcs.split_off(self.funcs.len());
+            self.funcs = funcs;
+            self.start(store, instance)
+        });
+        if !started {
+            let why = format!("{}, and its fresh instance lacks its exports", self.stopped());
+            self.stopped.lock().why = Some(why);
+        }
+        started
+    }
+
+    /// Its `run` in the background, if it has one, is over for good.
+    fn background_ended(&mut self, end: background::End) {
+        // (This may let go of the callee.)
+        if self.background.take().is_some()
+            && let Some(supervisor) = &mut self.supervisor
+        {
+            supervisor.ran(end);
+        }
     }
 
     /// Drop `resource`, of the instance `generation`, if that is the one
@@ -511,8 +709,18 @@ impl<U: Send + 'static> Live<U> {
     fn gone(&self) -> String {
         match self.running {
             Some(_) => format!("the resource was in {} before it trapped", self.name),
-            None => self.stopped.clone(),
+            None => self.stopped(),
         }
+    }
+
+    /// Give what is `passing` to its instance, for the call with `params`.
+    fn pass(&mut self, params: &mut [Val], passing: Vec<Passing>) -> Result<Vec<Loan>> {
+        let Some(running) = &mut self.running else {
+            return Ok(Vec::new());
+        };
+        let store = running.store.as_context_mut();
+        let (streams, buffers) = (&running.streams, &running.buffers);
+        stream::give(store, params, passing, streams, buffers, Side::Callee)
     }
 
     /// Call the function with the number `func` (see [`Export::Func`])
@@ -526,7 +734,7 @@ impl<U: Send + 'static> Live<U> {
         error: Option<ErrorResult>,
     ) -> Result<()> {
         let Some(running) = &mut self.running else {
-            return fail(error, results, self.stopped.clone());
+            return fail(error, results, self.stopped());
         };
         let Some(func) = running.instance.get_func(&mut running.store, self.funcs[func]) else {
             // The supervisor broke its promise of the same component.
@@ -599,6 +807,10 @@ pub struct Links<U: Send + 'static> {
     /// The streams that they hold an end of in the caller's store, and those
     /// that calls to the caller itself opened there, if it is a callee too.
     streams: Streams,
+    /// The shared buffers that the caller has handles to.
+    buffers: SharedBuffers,
+    /// What [`SharedBuffer`] is among the caller's types, if it uses it.
+    shared_buffer: Option<ResourceType>,
     /// Where dropping the caller's leftover resources runs (see `Drop`).
     scheduler: Handle,
     cleanups: Cleanups,
@@ -700,9 +912,10 @@ async fn discard<U: Send + 'static>(
     resource: ResourceAny,
     generation: u64,
 ) {
-    match &callee.queue {
-        Some(queue) => queue.drop_resource(scheduler, resource, generation).await,
-        None => callee.lock().await.drop_resource(resource, generation).await,
+    if callee.serves {
+        callee.queue.drop_resource(scheduler, resource, generation).await;
+    } else {
+        callee.lock().await.drop_resource(resource, generation).await;
     }
 }
 
@@ -717,9 +930,17 @@ impl<U: Send + 'static> Links<U> {
             stand_ins: Vec::new(),
             counts: Arc::default(),
             streams: Streams::default(),
+            buffers: SharedBuffers::default(),
+            shared_buffer: None,
             scheduler,
             cleanups,
         }
+    }
+
+    /// The shared buffers that the store has handles to, for the kernel's
+    /// [`MEMORY`].
+    pub fn shared_buffers(&self) -> &SharedBuffers {
+        &self.buffers
     }
 
     /// Add `callee`, which the caller can then be linked to. Adding the same
@@ -784,6 +1005,7 @@ impl<U: Send + 'static> Links<U> {
         providers: &[ProviderId],
         get: fn(&mut T) -> &mut Links<U>,
     ) -> Result<()> {
+        self.shared_buffer = SharedBuffer::ty_in(component);
         let engine = linker.engine().clone();
         let component_ty = component.component_type();
         let Some(import) = component_ty.get_import(&engine, name) else {
@@ -843,6 +1065,7 @@ impl<U: Send + 'static> Links<U> {
         providers: &[(String, ProviderId)],
         get: fn(&mut T) -> &mut Links<U>,
     ) -> Result<()> {
+        self.shared_buffer = SharedBuffer::ty_in(component);
         let engine = linker.engine().clone();
         let component_ty = component.component_type();
         let Some(ComponentItem::ComponentInstance(import)) =
@@ -934,6 +1157,10 @@ impl<U: Send + 'static> Links<U> {
             let ComponentItem::Resource(ty) = *item else {
                 continue;
             };
+            if Some(ty) == self.shared_buffer {
+                define_shared_buffer(linker, name, get)?;
+                continue;
+            }
             let number = match value {
                 Some((value, stand_in)) if value == name => stand_in,
                 _ => self.stand_in(interface, name, ty, providers)?,
@@ -957,7 +1184,9 @@ impl<U: Send + 'static> Links<U> {
         for &id in providers {
             match self.providers[id.0].callee.export(interface, name)? {
                 Export::Resource(number) => exported.push((id, *number)),
-                Export::Func(..) => bail!("{name} in {interface} is not a resource in the provider"),
+                Export::Func(..) | Export::SharedBuffer => {
+                    bail!("{name} in {interface} is not a resource of the provider's")
+                }
             }
         }
         // Another interface can `use` it (the same type), or the caller can
@@ -1039,6 +1268,9 @@ impl<U: Send + 'static> Links<U> {
                 bail!("{name} in {interface} is not a function in the provider");
             };
             let same_resource = |a: &ResourceType, b: &ResourceType| {
+                if Some(*a) == self.shared_buffer {
+                    return Some(*b) == callee.shared_buffer;
+                }
                 let a = self
                     .stand_ins
                     .iter()
@@ -1082,7 +1314,7 @@ impl<U: Send + 'static> Links<U> {
             ty.params().any(|(_, ty)| has_resources(&ty)) || ty.results().any(|ty| has_resources(&ty));
         if let Route::One(provider, index) = route
             && !resources
-            && self.providers[provider.0].callee.queue.is_none()
+            && !self.providers[provider.0].callee.serves
         {
             // Nothing in these values belongs to a store, so they go
             // straight through (without the copy of them that a queue
@@ -1121,6 +1353,7 @@ impl<U: Send + 'static> Links<U> {
         why: &str,
         get: fn(&mut T) -> &mut Links<U>,
     ) -> Result<()> {
+        self.shared_buffer = SharedBuffer::ty_in(component);
         let engine = linker.engine().clone();
         let component = component.component_type();
         let Some(ComponentItem::ComponentInstance(import)) =
@@ -1132,6 +1365,9 @@ impl<U: Send + 'static> Links<U> {
         for (name, item) in import.exports(&engine) {
             match item.ty {
                 ComponentItem::Type(_) => {}
+                ComponentItem::Resource(ty) if Some(ty) == self.shared_buffer => {
+                    define_shared_buffer(&mut linker, name, get)?;
+                }
                 ComponentItem::Resource(ty) => {
                     let stand_in = self.stand_in(name, name, ty, &[])?;
                     define_resource(&mut linker, name, stand_in, get)?;
@@ -1179,6 +1415,18 @@ fn define_resource<T: Send + 'static, U: Send + 'static>(
             })
         },
     )
+}
+
+/// Define `name` in an interface of a caller's import as [`SharedBuffer`],
+/// which the interface uses.
+fn define_shared_buffer<T: Send + 'static, U: Send + 'static>(
+    linker: &mut LinkerInstance<'_, T>,
+    name: &str,
+    get: fn(&mut T) -> &mut Links<U>,
+) -> Result<()> {
+    linker.resource(name, SharedBuffer::ty(), move |mut store, number| {
+        get(store.data_mut()).buffers.take(number).map(drop)
+    })
 }
 
 /// The callee that `value` stands for (see [`Links::link_every`]), a handle
@@ -1242,11 +1490,19 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         .transpose()
     {
         Ok(counted) => counted,
-        Err(message) => return fail(error, results, message),
+        Err(message) => {
+            // The caller gave up what the call passes.
+            caller.with(|mut store| {
+                let links = get(store.data_mut());
+                let (streams, buffers) = (links.streams.clone(), links.buffers.clone());
+                stream::take_out(store, &mut params.to_vec(), &streams, &buffers, Side::Caller).map(drop)
+            })?;
+            return fail(error, results, message);
+        }
     };
     let mut params = params.to_vec();
     let mut stand_ins = Vec::new();
-    let (provider_id, index, callee, scheduler, streams, passing) = caller.with(|mut store| {
+    let (provider_id, index, callee, scheduler, streams, buffers, passing) = caller.with(|mut store| {
         let of_value = match route {
             Route::OfValue(_) => Some(take_value(&mut store, &params.remove(0), get)?),
             _ => None,
@@ -1270,9 +1526,10 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         };
         let callee = links.providers[provider_id.0].callee.clone();
         let (scheduler, streams) = (links.scheduler.clone(), links.streams.clone());
+        let buffers = links.buffers.clone();
         // (Dropped if the call fails: their writers find the reader gone.)
-        let passing = stream::take_out(store, &mut params, &streams, Side::Caller);
-        Result::<_>::Ok((provider_id, index, callee, scheduler, streams, passing))
+        let passing = stream::take_out(store, &mut params, &streams, &buffers, Side::Caller);
+        Result::<_>::Ok((provider_id, index, callee, scheduler, streams, buffers, passing))
     })?;
     // A resource of another callee has the same type, if both serve it, but
     // this one never made it.
@@ -1296,14 +1553,16 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
     };
 
     // Swap the stand-ins for the provider's resources, and call it.
-    let returned = if let Some(queue) = &callee.queue {
+    let returned = if callee.serves {
         let given = caller.with(|mut store| get(store.data_mut()).give(&stand_ins, &mut params))?;
         let arguments = serve::Arguments {
             values: params,
             given,
             passing,
         };
-        let call = queue.call(&scheduler, index, arguments, results.len(), counted);
+        let call = callee
+            .queue
+            .call(&scheduler, index, arguments, results.len(), counted);
         match call.await {
             Ok(returned) => returned,
             Err(message) => return fail(error, results, message),
@@ -1324,18 +1583,36 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         }
         let mut values = vec![Val::Bool(false); results.len()];
         let generation = live.generation;
+        // (Of these, it can only be shared buffers here: with a function that
+        // passes streams, it would have a queue.)
+        let loans = live.pass(&mut params, passing);
+        let loans = match loans {
+            Ok(loans) => loans,
+            Err(e) => {
+                for given in given.iter().filter(|given| given.owned) {
+                    live.drop_resource(given.resource, given.generation).await;
+                }
+                return fail(error, results, format!("{}", e.root_cause()));
+            }
+        };
         live.call(index, &params, &mut values, error).await?;
-        let types = match &live.running {
-            Some(running) if live.generation == generation => running.resources.clone(),
+        drop(loans);
+        let same = live.generation == generation;
+        let (types, passing) = match &mut live.running {
+            Some(running) if same => {
+                let store = running.store.as_context_mut();
+                let (streams, buffers) = (&running.streams, &running.buffers);
+                let passing = stream::take_out(store, &mut values, streams, buffers, Side::Callee)?;
+                (running.resources.clone(), passing)
+            }
             // It failed, and so returned no resources.
-            _ => Vec::new(),
+            _ => Default::default(),
         };
         Returned {
             values,
             generation,
             types,
-            // (It has no function that passes any.)
-            passing: Vec::new(),
+            passing,
         }
     };
 
@@ -1347,7 +1624,9 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
         types,
         passing,
     } = returned;
-    if let Err(e) = caller.with(|store| stream::give(store, &mut values, passing, &streams, Side::Caller)) {
+    if let Err(e) =
+        caller.with(|store| stream::give(store, &mut values, passing, &streams, &buffers, Side::Caller))
+    {
         let mut resources = Vec::new();
         for_each_resource(&mut values, &mut |resource| {
             resources.push(*resource);
@@ -1403,7 +1682,7 @@ struct Returned {
     /// The instance that ran it, and its resource types, by number.
     generation: u64,
     types: Vec<ResourceType>,
-    /// The streams in `values`.
+    /// The streams and shared buffers in `values`.
     passing: Vec<Passing>,
 }
 
@@ -1684,10 +1963,11 @@ fn size(values: &[Val]) -> usize {
     size_of_val(values) + held.sum::<usize>()
 }
 
-/// Call `f` on every resource in `values`, depth first, in order.
+/// Call `f` on every resource in `values`, depth first, in order, but for
+/// shared buffers, which cross as streams do.
 fn for_each_resource(values: &mut [Val], f: &mut dyn FnMut(&mut ResourceAny) -> Result<()>) -> Result<()> {
     for_each_handle(values, &mut |value, _| match value {
-        Val::Resource(resource) => f(resource),
+        Val::Resource(resource) if !SharedBuffer::is(resource) => f(resource),
         Val::ErrorContext(_) => bail!("kernel links cannot pass error contexts yet"),
         // (See `stream.rs`.)
         _ => Ok(()),

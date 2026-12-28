@@ -21,7 +21,7 @@ fn names_in(source: Str, shared: Bool) -> Result<Str, Str> {
 }
 
 fn texts_of(writer: Writer) -> Set<Str> {
-    let (_, texts, _) = writer.finish()
+    let texts = writer.finish().texts
     Set.from(texts.iter())
 }
 
@@ -332,7 +332,7 @@ test "types with rules" {
         ("type Port = U16 where self != 0 && \"{{self}}\" != \"7\"", "Port U16 Port.new the value self Port needs self != 0 && \"{{self}}\" != \"7\" 7 Port.from Option the checked value Some None"),
         ("class Count {{\n var n: Int = 1\n invariant n > 0,\n invariant n < 9 }}", "Count n Int Count.(rules) self Nil Count needs n > 0 Count needs n < 9"),
         ("resource File {{ invariant: Int, invariant invariant > 0 }}", "File invariant Int File.(rules) self Nil File needs invariant > 0"),
-        ("provide T {{ class C {{ var n: Int, invariant n > 0 }}\n fn f() -> Int {{ 1 }} }}", "T f C n Int C.(rules) self Nil C needs n > 0 T.f"),
+        ("provide T {{ class C {{ var n: Int, invariant n > 0 }}\n fn f() -> Int {{ 1 }} }}", "T f T.C C n Int T.C.(rules) self Nil T.C needs n > 0 T.f"),
         ("let type = 1\ntype + where", "type where"),
     ], shared: false)
 }
@@ -657,35 +657,35 @@ test "what a program serves and needs" {
         ("provide Todos {{ fn add(text: Str) -> Int {{ 5 }} }}", "Todos add Todos.add text Str Int"),
         (
             "provide Todos {{\n /// Adds it.\n ///\n /// Then more.\n fn add(text: Str) {{}}\n\n record Item {{ /// Its text.\n text: Str }}; enum Kind {{ A }}\n}}",
-            "Todos add Item Kind Todos.add Adds it.\n\nThen more. text Str A",
+            "Todos add Todos.Item Todos.Kind Todos.add Adds it.\n\nThen more. Item Kind text Str A",
         ),
         (
             "/// Rolls dice.\nprovide Dice {{ resource Die {{ n: Int }}\n class Cup {{ var n: Int }}\n fn Die.roll(self) -> Int {{ self.n }}\n fn die() -> Die {{ Die {{ n: 5 }} }} }}",
-            "Dice die Die.roll Die Cup Rolls dice. n Int self Dice.die",
+            "Dice die Dice.Die.roll Dice.Die Dice.Cup Rolls dice. Die Cup n Int self Dice.die",
         ),
         (
             "provide squire:hw/Rng@0.1 {{ fn read(n: Int) -> Bytes {{ Bytes.new() }} }}",
             "Rng squire:hw 0.1 read Bytes new Rng.read n Int",
         ),
-        ("provide A {{ use @/b/{{C, D}}\n fn f(c: C) {{}} }}", "b C D A f A.f c"),
-        ("provide squire:hw/Rng {{ resource Rng {{ n: Int }} }}", "Rng squire:hw n Int"),
-        ("provide squire:hw/Rng {{ resource Queue {{ n: Int }} }}", "Rng squire:hw Queue n Int"),
+        ("provide A {{ use @/b/{{C, D}}\n fn f(c: C) {{}} }}", "b C D A f A.C A.D A.f c"),
+        ("provide squire:hw/Rng {{ resource Rng {{ n: Int }} }}", "Rng squire:hw Rng.Rng n Int"),
+        ("provide squire:hw/Rng {{ resource Queue {{ n: Int }} }}", "Rng squire:hw Rng.Queue Queue n Int"),
         ("interface Rng {{ fn read(n: Int) -> Bytes; async fn wait() }}", "Rng read wait Rng.wait Rng.read n Int Bytes Nil"),
         (
             "interface Net {{ resource Socket\n async fn Socket.read(self, n: Int) -> Bytes\n fn open(host: Str) -> Socket\n record Host {{ name: Str }} }}",
-            "Net open Socket.read Socket Host self n Int Bytes read Net.open host Str name",
+            "Net open Net.Socket.read Net.Socket Net.Host Socket Host self n Int Bytes read Net.open host Str name",
         ),
         (
             "interface Net {{ resource Socket }}\nfn f() {{ 5 }}\ninterface Dice {{ fn roll() -> Int }}",
-            "Net Socket Dice roll f Dice.roll Int",
+            "Net Net.Socket Dice roll Socket f Dice.roll Int",
         ),
         ("interface Dice {{ fn roll() -> Int }}\nfn roll() {{ Other.roll() }}", "Dice roll Other Dice.roll Int"),
-        ("interface Net {{ resource Socket }}\nenum Kind {{ Socket, File }}\nfn f() {{ Kind.Socket }}", "Net Socket Kind File f"),
+        ("interface Net {{ resource Socket }}\nenum Kind {{ Socket, File }}\nfn f() {{ Kind.Socket }}", "Net Net.Socket Socket Kind File f"),
         ("provide A {{ fn Str.f(self) {{}} }}", "A Str.f Str self"),
         ("provide A {{ fn List<Int>.f(self) {{}} }}", "A List.f List Int self"),
         ("provide A {{ fn Iter<Option<T>>.f(self) {{}} }}", "A Iter.f Iter Option T self"),
         ("provide A {{ fn List<(K: Ord, List<(V, K)>)>.f<U>(self) {{}} }}", "A List.f List K V Ord U self"),
-        ("interface A {{ resource B }}\ninterface C {{ fn f(b: B) }}", "A B C f C.f b Nil"),
+        ("interface A {{ resource B }}\ninterface C {{ fn f(b: A.B) }}", "A A.B C f B C.f b Nil"),
     ], shared: false)
 }
 
@@ -753,8 +753,8 @@ test "what is wrong with what a program serves" {
             "2:10: A.f is a contract only (interface A): nothing here serves it, so the file cannot call it",
         ),
         (
-            "interface A {{ resource B }}\nfn g(b: B) {{}}",
-            "2:9: B is a resource of a contract only (interface A): nothing here serves it, so only an interface block can name it",
+            "interface A {{ resource B }}\nfn g(b: A.B) {{}}",
+            "2:9: A.B is a resource of a contract only (interface A): nothing here serves it, so only an interface block can name it",
         ),
         ("fn f() {{ provide A {{ fn g() {{}} }} }}", "1:10: provide and interface blocks go at the top level of the file"),
         ("provide A {{ fn b.f(self) {{}} }}", "1:13: a function of A is named plainly, like fn add(...), and called A.add(...)"),

@@ -7,8 +7,8 @@
 //! native aarch64 code, and starts init, which compiles, links and runs
 //! everything else as its composition graph says, compiled on the device.
 //! That is the `squire-runtime` crate (`crates/runtime`); this module gives
-//! Wasmtime what it needs from the kernel, and the runtime and the
-//! scheduler (`squire-sched`) their console and clock.
+//! Wasmtime what it needs from the kernel, and the runtime its console and
+//! clock.
 //!
 //! There is an engine per tier of code (`squire_engine::Tier`): baseline
 //! code from Winch, which components run first, and optimized code from
@@ -24,22 +24,26 @@
 //! unmapped), and Wasmtime expects a signal handler to hand it such faults:
 //! [`redirect_fault`] does that from the exception handler.
 
+use crate::cores::{self, MAX_CORES};
 use crate::exceptions::TrapFrame;
 use crate::gc_heap::Memories;
-use crate::{arch, mmu, timer};
+use crate::{mmu, schedule};
+use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::fmt;
 use core::future::Future;
 use core::ops::Range;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use spin::{Mutex, Once};
 use squire_engine::{DEVICE_TARGET, Tier};
 use squire_kernel::bootimage::BootImage;
 use squire_kernel::console::Untrusted;
 use squire_kernel::paging::PAGE_SIZE;
+use squire_kernel::spinlocks;
 use squire_runtime::{Engines, File, Platform, PowerChange};
-use squire_sched::{Clock, Handle};
+use squire_sched::Handle;
 use wasmtime::{CustomCodeMemory, Engine, Result, format_err};
 
 /// The engines, one per tier of code. The timer interrupt bumps their
@@ -49,21 +53,43 @@ static ENGINES: Once<Engines> = Once::new();
 // Wasmtime's platform interface for `no_std` embedders (declared in
 // wasmtime's `runtime/vm/sys/custom/capi.rs`; the C header is
 // `wasmtime-platform.h`). It needs thread-local storage (slot 0 for the
-// runtime and slot 1 for component-model async state), and for signals-based
-// traps, `wasmtime_init_traps`. The kernel runs WebAssembly on one core and
-// never from an interrupt handler, so plain globals will do. (Tasks switch
-// only where Wasmtime suspends a fiber, and Wasmtime saves and restores
-// both slots there.)
-static TLS: [AtomicPtr<u8>; 2] = [const { AtomicPtr::new(core::ptr::null_mut()) }; 2];
+// runtime and slot 1 for component-model async state), locks, and for
+// signals-based traps, `wasmtime_init_traps`. A core is a thread here, as
+// WebAssembly never runs in an interrupt handler. (Tasks switch, and move to
+// other cores, only where Wasmtime suspends a fiber, and Wasmtime saves and
+// restores both slots there.)
 
 #[unsafe(no_mangle)]
 extern "C" fn wasmtime_tls_get(slot: usize) -> *mut u8 {
-    TLS[slot].load(Ordering::Relaxed)
+    cores::tls(slot).load(Ordering::Relaxed)
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn wasmtime_tls_set(slot: usize, ptr: *mut u8) {
-    TLS[slot].store(ptr, Ordering::Relaxed);
+    cores::tls(slot).store(ptr, Ordering::Relaxed);
+}
+
+/// Defines Wasmtime's functions for its locks, by those in `spinlocks`.
+macro_rules! locks {
+    ($($name:ident: $function:path,)*) => {$(
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn $name(lock: *mut usize) {
+            // SAFETY: Wasmtime passes a word of its own that is only a lock,
+            // and stays one while any core uses it.
+            $function(unsafe { AtomicUsize::from_ptr(lock) });
+        }
+    )*};
+}
+
+locks! {
+    wasmtime_sync_lock_acquire: spinlocks::write,
+    wasmtime_sync_lock_release: spinlocks::write_release,
+    wasmtime_sync_lock_free: spinlocks::free,
+    wasmtime_sync_rwlock_read: spinlocks::read,
+    wasmtime_sync_rwlock_read_release: spinlocks::read_release,
+    wasmtime_sync_rwlock_write: spinlocks::write,
+    wasmtime_sync_rwlock_write_release: spinlocks::write_release,
+    wasmtime_sync_rwlock_free: spinlocks::free,
 }
 
 /// What Wasmtime calls when native code faults (see [`redirect_fault`]):
@@ -142,11 +168,40 @@ pub fn tick() {
 
 /// The stack Wasmtime's trap handler runs on (see [`redirect_fault`]).
 #[repr(C, align(16))]
-struct TrapStack([u8; TRAP_STACK_SIZE]);
+struct TrapStack(UnsafeCell<[u8; TRAP_STACK_SIZE]>);
+
+// SAFETY: only its address is taken, and each core uses its own.
+unsafe impl Sync for TrapStack {}
 
 const TRAP_STACK_SIZE: usize = 64 << 10;
 
-static mut TRAP_STACK: TrapStack = TrapStack([0; TRAP_STACK_SIZE]);
+/// One for each core.
+static TRAP_STACKS: [TrapStack; MAX_CORES] =
+    [const { TrapStack(UnsafeCell::new([0; TRAP_STACK_SIZE])) }; MAX_CORES];
+
+/// How long [`redirect_fault`] waits for [`CODE`], which other cores have
+/// locked for far shorter. If it takes this long, it is this core that has it
+/// locked, and the fault is the kernel's own.
+const CODE_LIMIT_NS: u64 = 1_000_000_000;
+
+/// Whether `pc` is in native code that Wasmtime loaded. For the exception
+/// handler.
+fn is_wasm_code(pc: usize) -> bool {
+    let deadline = schedule::now_ns() + CODE_LIMIT_NS;
+    loop {
+        // Locked only to publish or unpublish code, never by WebAssembly.
+        if let Some(code) = CODE.try_lock() {
+            return code.iter().any(|range| range.contains(&pc));
+        }
+        if schedule::now_ns() >= deadline {
+            return false;
+        }
+        // Interrupts are masked here, and the core that has it may have been
+        // stopped by one that waits for this one to stop.
+        cores::stop_if_asked();
+        core::hint::spin_loop();
+    }
+}
 
 /// Called from the exception handler for a synchronous exception in the
 /// kernel (`frame`): an undefined instruction, or a data abort at
@@ -167,11 +222,7 @@ pub fn redirect_fault(frame: &mut TrapFrame, fault_address: Option<u64>) -> bool
         return false;
     }
     let pc = frame.elr as usize;
-    // Locked only to publish or unpublish code, never by WebAssembly.
-    let Some(code) = CODE.try_lock() else {
-        return false;
-    };
-    if !code.iter().any(|range| range.contains(&pc)) {
+    if !is_wasm_code(pc) {
         return false;
     }
     frame.x[0] = pc as u64;
@@ -179,10 +230,10 @@ pub fn redirect_fault(frame: &mut TrapFrame, fault_address: Option<u64>) -> bool
     frame.x[2] = u64::from(fault_address.is_some());
     frame.x[3] = fault_address.unwrap_or(0);
     frame.elr = wasm_fault as *const () as u64;
-    // The kernel runs on one core, and WebAssembly runs only in the kernel's
-    // tasks, never in interrupt handlers: one fault is handled at a time,
-    // and the handler leaves the stack before the next can happen.
-    let top = (&raw const TRAP_STACK).addr() + TRAP_STACK_SIZE;
+    // WebAssembly runs only in the kernel's tasks, never in interrupt
+    // handlers: a core handles one fault at a time, and the handler leaves
+    // the stack before the next can happen.
+    let top = TRAP_STACKS[cores::number()].0.get().addr() + TRAP_STACK_SIZE;
     // SAFETY: SP_EL0 is the stack the exception returns to. The faulting
     // code does not get it back: the exception returns to `wasm_fault`,
     // on the trap stack, which nothing else uses.
@@ -209,29 +260,14 @@ extern "C" fn wasm_fault(pc: usize, fp: usize, has_faulting_addr: bool, faulting
     }
 }
 
-/// The serial console and the generic timer, for the runtime and the
-/// scheduler.
+/// The kernel, as the runtime sees it.
 struct Kernel;
 
-/// The kernel's clock, to schedule by.
-pub fn clock() -> &'static dyn Clock {
-    &Kernel
-}
-
-impl Clock for Kernel {
-    fn now_ns(&self) -> u64 {
-        let ns = u128::from(timer::counter()) * 1_000_000_000 / u128::from(timer::counter_freq());
-        ns as u64
-    }
-
-    /// Wait for the next interrupt. The timer ticks 100 times a second, so
-    /// that is at most a tick away, which is as precise as timers get.
-    fn idle(&self, _until: Option<u64>) {
-        arch::wait_for_interrupt();
-    }
-}
-
 impl Platform for Kernel {
+    fn now_ns(&self) -> u64 {
+        schedule::now_ns()
+    }
+
     fn log(&self, line: fmt::Arguments<'_>) {
         println!("{line}");
     }
@@ -241,19 +277,21 @@ impl Platform for Kernel {
     }
 
     fn report(&self, prefix: &str, text: &str) {
+        // Printed at once, so that no other core's lines get in between.
         let mut lines = text.lines();
-        println!("{prefix}{}", Untrusted(lines.next().unwrap_or("")));
+        let mut report = format!("{prefix}{}", Untrusted(lines.next().unwrap_or("")));
         for line in lines {
-            println!("    {}", Untrusted(line));
+            report += &format!("\n    {}", Untrusted(line));
         }
+        println!("{report}");
     }
 
     fn unix_time(&self) -> u64 {
-        crate::rtc::unix_time(self.now_ns())
+        crate::rtc::unix_time(schedule::now_ns())
     }
 
     fn set_unix_time(&self, ns: u64) {
-        crate::rtc::set(ns, self.now_ns());
+        crate::rtc::set(ns, schedule::now_ns());
     }
 
     fn change_power(&self, asker: &str, change: PowerChange) -> Result<(), &'static str> {

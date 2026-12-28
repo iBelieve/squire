@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end test: build the kernel and the boot image, boot them in QEMU,
 # type into it and check the serial output. It boots four machines at the
-# same time, all but the last with a disk of its own. On each, init follows
+# same time, all but the last with a disk of its own, and all but the demos'
+# with four cores. On each, init follows
 # system/boot.sqd (the drivers, the store, the network and the shell),
 # and then:
 #
@@ -27,9 +28,10 @@
 #   Then no-console.sqd, the same hello without its console link, which
 #   init cannot start, and cache.sqd, which composes ping with pong again:
 #   the kernel finds it in its compile cache. With init done, both spinners
-#   must keep making progress, which only the timer preempting them allows,
-#   and the shell must answer meanwhile. This machine is apart because the
-#   spinners slow down everything else on it.
+#   must keep making progress, at the same time on this machine's two cores,
+#   and the shell must answer meanwhile, which only the timer preempting them
+#   allows. This machine is apart because the spinners slow down everything
+#   else on it.
 # - tests: virtio.sqd runs a virtio driver that misbehaves on purpose, on
 #   a second entropy device: the kernel refuses everything it tries, and
 #   resets the device before freeing a buffer the device had; it also
@@ -577,7 +579,7 @@ boot() {
     # The serial console is QEMU's stdin and stdout (-nographic): keys from
     # the typist, output to the log. The typist presses the power button
     # through QMP.
-    SQUIRE_CMDLINE="$cmdline" SQUIRE_IMAGE="$boot_image" SQUIRE_DISK="$disk" \
+    SQUIRE_CMDLINE="$cmdline" SQUIRE_IMAGE="$boot_image" SQUIRE_DISK="$disk" SQUIRE_CORES="$cores" \
         run_with_timeout "$timeout_s" "$root/tools/qemu-run.sh" "$kernel" \
         -qmp "unix:$typing/qmp.sock,server=on,wait=off" "$@" <&3 >"$log" 2>"$qemu_stderr" || status=$?
     touch "$typing/qemu-done"
@@ -674,6 +676,7 @@ expected_boot=(
     "[init] started virtio-net (restarts if it traps): console <- kernel, device <- kernel virtio-net"
     "wasm: netstack ("
     "[init] started netstack (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, link <- virtio-net, timer <- kernel"
+    "[init] spawned netstack"
     "wasm: egress ("
     "[init] started terminal-shell-egress: clock <- kernel, console <- kernel, entropy <- virtio-rng, sockets <- netstack, wall-clock <- kernel"
     "[terminal-shell-egress] configured: 4 grants, 0 extra roots, DNS from DHCP"
@@ -685,7 +688,7 @@ expected_boot=(
     "wasm: shell ("
     "[init] started terminal-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- terminal-shell-http, launcher <- kernel, power <- kernel, repl <- lang, todos <- todo, zones <- store"
     "wasm: terminal ("
-    "[init] started terminal: console <- kernel, port <- pl011, shells <- terminal-shell"
+    "[init] started terminal (restarts if it traps): console <- kernel, port <- pl011, shells <- terminal-shell"
     "[init] spawned terminal"
     # Copying files over SSH.
     "wasm: sftp ("
@@ -696,11 +699,11 @@ expected_boot=(
     "[init] started ssh-shell-http (restarts if it traps): clock <- kernel, egress <- ssh-shell-egress, timer <- kernel"
     "[init] started ssh-shell (restarts if it traps): clock <- kernel, compiler <- lang, console <- kernel, entropy <- virtio-rng, files <- store, http <- ssh-shell-http, launcher <- kernel, power <- kernel, repl <- lang, todos <- todo, zones <- store"
     "wasm: ssh ("
-    "[init] started ssh: clock <- kernel, console <- kernel, entropy <- virtio-rng, listen <- netstack, sftp <- sftp, shells <- ssh-shell, timer <- kernel"
+    "[init] started ssh (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, listen <- netstack, sftp <- sftp, shells <- ssh-shell, timer <- kernel"
     "[init] spawned ssh"
     # What sets the clock of a machine that has none.
     "wasm: time ("
-    "[init] started time: clock <- kernel, console <- kernel, entropy <- virtio-rng, set-clock <- kernel, sockets <- netstack, timer <- kernel, wall-clock <- kernel"
+    "[init] started time (restarts if it traps): clock <- kernel, console <- kernel, entropy <- virtio-rng, set-clock <- kernel, sockets <- netstack, timer <- kernel, wall-clock <- kernel"
     "[init] spawned time"
 )
 
@@ -766,7 +769,7 @@ expected_shell=(
     "[pl011] read: error: assert: Ctrl-\\ typed"
     "wasm: pl011 trapped: "
     "[pl011] PL011 driver ready"
-    "wasm: restarted pl011 (1 of at most 5 restarts a minute), running "
+    "wasm: restarted pl011, running "
     "[terminal] lost the serial port, trying again: pl011 trapped: "
     "still here"
     # storage
@@ -820,9 +823,9 @@ expected_demos=(
     "[ping-fused] calls to pong, in ns per call"
     "[init] ping-fused finished"
     "wasm: compiled spinner ("
-    "[init] started spinner-1: console <- kernel, clock <- kernel"
+    "[init] started spinner-1 (restarts if it traps): console <- kernel, clock <- kernel"
     "[init] spawned spinner-1"
-    "[init] started spinner-2: console <- kernel, clock <- kernel"
+    "[init] started spinner-2 (restarts if it traps): console <- kernel, clock <- kernel"
     "[init] spawned spinner-2"
     "wasm: compiled beat ("
     "[init] started beat: console <- kernel, timer <- kernel"
@@ -861,14 +864,16 @@ expected_tests=(
     "[rogue] asking the device to write 4096 bytes into a 16-byte buffer"
     "wasm: reset virtio-rng-2 as its driver went (requests in flight: 0)"
     "wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)"
-    "wasm: restarted rogue (1 of at most 5 restarts a minute)"
+    "wasm: restarted rogue"
     "[rogue] reading a buffer the device has, through its old handle"
     "wasm: reset virtio-rng-2 as its driver went (requests in flight: 1)"
     "wasm: rogue trapped: unknown handle index"
-    "wasm: restarted rogue (2 of at most 5 restarts a minute)"
+    "wasm: rogue starts again in 1 s"
+    "wasm: restarted rogue"
     "[rogue] trapping while the device has a buffer"
     "wasm: reset virtio-rng-2 as its driver went (requests in flight: 1)"
-    "wasm: restarted rogue (3 of at most 5 restarts a minute)"
+    "wasm: rogue starts again in 2 s"
+    "wasm: restarted rogue"
     "[rogue] read 64 bytes of entropy through the queue"
     "[init] cannot start rogue-2: cannot link squire:virtio/device@0.1.0: the device virtio-rng has a driver already"
     "[init] cannot start rogue-3: uart provides squire:hw/device@0.1.0, not squire:virtio/device@0.1.0"
@@ -881,12 +886,12 @@ expected_tests=(
     "[nic-2] virtio-net driver ready: MAC "
     "[init] started nic-2 (restarts if it traps): console <- kernel, device <- kernel virtio-net-2"
     "[init] started net-2 (restarts if it traps): console <- kernel, clock <- kernel, entropy <- rng-3, link <- nic-2, timer <- kernel"
+    "[init] spawned net-2"
     "[init] started test-egress: console <- kernel, clock <- kernel, wall-clock <- kernel, entropy <- rng-3, sockets <- net-2"
     "[test-egress] configured: 2 grants, 1 extra roots, DNS from 10.0.2.2:$dns_port"
     "[init] started test-http (restarts if it traps): clock <- kernel, egress <- test-egress, timer <- kernel"
     "wasm: compiled fetch ("
     "[init] started fetch: console <- kernel, http <- test-http"
-    "[net-2] address 10.0.2.15/24 from DHCP, gateway 10.0.2.2, DNS 10.0.2.3"
     "[test-egress] connected to squire.test (10.0.2.2:$https_port) with TLS 1.3, TLS13_"
     "[fetch] 200 OK (57 bytes)"
     "[fetch] hello from the Squire test server"
@@ -1086,6 +1091,7 @@ first_boot() {
     expect_in_order "${expected_boot[@]}" "$@" \
         "power button: powering off once compiled code is saved" "ran " "test run complete"
     serial=$(tr -d '\r' <"$log")
+    has_line "cores: $cores" || fail "expected the kernel to run on $cores cores"
     grep -qE "^wasm: loaded the compiler component \([0-9]+ KiB of native aarch64 code\)" <<<"$serial" ||
         fail "expected the native compiler"
     check_precompiled
@@ -1142,7 +1148,7 @@ shell_machine() {
         has_line "$shell_line" || fail "expected the shell's line \"$shell_line\" whole"
     done
     # The driver trapped once and was restarted once.
-    [[ $(grep -c "^wasm: restarted pl011 " <<<"$serial") -eq 1 ]] || fail "expected one restart of the driver"
+    [[ $(grep -c "^wasm: restarted pl011," <<<"$serial") -eq 1 ]] || fail "expected one restart of the driver"
     # The shell stopped the spinner it spawned (its line and the kernel's may
     # come in either order).
     has_line "stopping spinner: it stops at the next timer tick it runs in" || fail "expected the shell to stop spinner"
@@ -1237,7 +1243,9 @@ shell_machine() {
 }
 
 demos_machine() {
-    local app row beat spinner rounds lines after_init
+    local app row beat spinner rounds lines after_init busy
+    # As many as there are spinners.
+    cores=2
     first_boot demos "$demos_graphs" "${expected_demos[@]}"
     check_compiled "" "beat hello pong ping ping+pong spinner"
     check_failures "[init] cannot start hello: nothing is linked to its import squire:console/console@0.1.0
@@ -1266,6 +1274,10 @@ wasm: init failed: 1 step failed"
     # up.
     grep -qE "^ran [0-9]+s after init \([0-9]+ timer interrupts, [1-9][0-9]* preemptions\)\$" <<<"$serial" ||
         fail "expected the kernel to count preemptions after init"
+    # They ran at the same time, each on a core of its own.
+    busy=$(sed -nE 's/^cores: busy (.*)$/\1/p' <<<"$serial")
+    [[ "$busy" =~ ^([0-9]+)%\ ([0-9]+)%$ ]] || fail "expected how busy the two cores were after init"
+    ((BASH_REMATCH[1] >= 90 && BASH_REMATCH[2] >= 90)) || fail "expected two busy cores, not $busy"
     after_init=$(sed -n '/^wasm: init failed: /,$p' <<<"$serial")
     for spinner in spinner-1 spinner-2; do
         rounds=$(sed -n "s/^\[$spinner\] [0-9]* s: \([0-9]*\) rounds\$/\1/p" <<<"$after_init")
@@ -1277,11 +1289,20 @@ wasm: init failed: 1 step failed"
 }
 
 tests_machine() {
-    local dns_asked request_line connections
+    local dns_asked request_line connections input
     # On the card that Squire takes for its first, which is QEMU's last.
     ssh_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
     testnet=",hostfwd=tcp:127.0.0.1:$ssh_port-:22"
     first_boot tests "$tests_graphs" "${expected_tests[@]}"
+    # The network stack gets its address from boot on, before anything that
+    # uses the network starts.
+    expect_in_order "[init] started net-2 " \
+        "[net-2] address 10.0.2.15/24 from DHCP, gateway 10.0.2.2, DNS 10.0.2.3" \
+        "[init] started fetch: "
+    # The kernel told the input devices apart by the events they report.
+    for input in keyboard tablet; do
+        grep -qE "^virtio: virtio-input-$input at 0x[0-9a-f]+, interrupt [0-9]+\$" <<<"$serial" || fail "expected the machine's $input"
+    done
     grep "^PASS: " "$net/ssh.log" || fail "the login over SSH: $(<"$net/ssh.log")"
     check_compiled "rogue-driver crash" "fetch gc crash-gc todo-client drive drive-client alarm alarm-client hello spinner"
     check_failures "wasm: rogue trapped: rogue submitted a bad chain: part 0 of the chain uses 4096 bytes of a 16-byte buffer (1 to its size)
@@ -1360,7 +1381,9 @@ bare_machine() {
     disk="" # it has none
     SQUIRE_WITHOUT="net disk" boot "test-exit-after=$seconds -- system/boot.sqd" bare_typist
     serial=$(tr -d '\r' <"$log")
+    # (All cores start again too.)
     for want in \
+        "cores: 4" \
         "[init] left out virtio-blk: the machine has no virtio-blk" \
         "[init] left out disks: it needs squire:block/block-device@0.1.0: virtio-blk is not there: the machine has no virtio-blk" \
         "[init] started store (restarts if it traps): block-device <- disks, console <- kernel, wall-clock <- kernel" \
@@ -1384,6 +1407,7 @@ bare_machine() {
 
 # Boot the machines at the same time, and show what each did when it is done.
 testnet=
+cores=4
 results="$(mktemp -d -t squire-machines.XXXXXX)"
 machines=(shell demos tests bare)
 pids=()

@@ -8,12 +8,12 @@
 # so `cd kernel && cargo run` builds and boots it.
 #
 # The machine has a virtio entropy device, a virtio network card on
-# QEMU's user networking, which reaches the internet through the host, and
-# a virtio disk (virtio-mmio version 2: QEMU's default for `virt` is the
-# legacy version 1, which the kernel does not drive). The disk is
-# target/squire/disk.img, next to the boot image, which keeps what is
-# written to it from one boot to the next; the first boot gets a copy of
-# the fresh disk tools/build-image.sh makes.
+# QEMU's user networking, which reaches the internet through the host, a
+# virtio keyboard and tablet, and a virtio disk (virtio-mmio version 2:
+# QEMU's default for `virt` is the legacy version 1, which the kernel does
+# not drive). The disk is target/squire/disk.img, next to the boot image,
+# which keeps what is written to it from one boot to the next; the first boot
+# gets a copy of the fresh disk tools/build-image.sh makes. It has four cores.
 #
 # The kernel boots as a Linux arm64 Image, made from the ELF with llvm-objcopy
 # (rustup component llvm-tools), so QEMU loads the boot image as its initrd.
@@ -30,6 +30,7 @@
 #                   tools/build-image.sh): ssh -p PORT localhost
 #   SQUIRE_WITHOUT  devices to leave out of the machine: any of rng, net and
 #                   disk, separated by spaces
+#   SQUIRE_CORES    how many cores the machine has (default: 4)
 #   SQUIRE_GDB=1    wait for a debugger on localhost:1234 before booting
 #   SQUIRE_SERIAL   send the serial console here (a file) instead of the terminal
 #   QEMU            QEMU binary to use (default: qemu-system-aarch64)
@@ -83,9 +84,12 @@ fi
 args=(
     -machine "virt,gic-version=2"
     -cpu cortex-a72
+    -smp "${SQUIRE_CORES:-4}"
     -m 1G
     -global virtio-mmio.force-legacy=false
     -nic none
+    -device virtio-keyboard-device
+    -device virtio-tablet-device
     -kernel "$image"
     -initrd "$boot_image"
 )

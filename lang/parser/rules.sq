@@ -26,6 +26,7 @@
 use @/claims/shown_in
 use @/lexer/Pos
 use @/notes/FunctionNote
+use @/scope/method_parts
 use @/tree/{Arg, CaseName, Claim, Expr, ExprKind, FieldValue, Function, Generic, Name, Param, Stmt, StmtKind}
 use @/tree/Type
 
@@ -43,8 +44,8 @@ pub fn crossing(ty: Str) -> Str {
 
 /// The type whose rules `def` checks, if that is what it is for.
 pub fn kept_by(def: Function) -> Option<Str> {
-    let parts = def.name?.means.split(".")
-    if parts.len() == 2 && parts[1] == KEEPER { Some(parts[0]) } else { None }
+    let (of, name) = method_parts(def.name?.means)?
+    if name == KEEPER { Some(of) } else { None }
 }
 
 /// The type that `def` makes a value of one of its base type of, if that is what it is for.

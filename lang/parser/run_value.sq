@@ -5,6 +5,7 @@
 use @/literals/{quoted, quoted_char}
 use @/run_code/{Code, Hidden}
 use @/run_state/{Job, Writer}
+use @/qualified/short_name
 use @/scope/own_name
 use @/types/Width
 
@@ -399,7 +400,7 @@ fn Shown.write(self, value: Value) {
         .Hidden(hidden) => self.out.push(hidden.shown()),
         .List(listed) => self.within("[...]", nests: true, fn() { self.write_items(listed.of.all, open: "[", close: "]") }),
         .Tuple(parts) => self.within("(...)", nests: false, fn() { self.write_items(parts.values, open: "(", close: ")") }),
-        .Record(fields) => self.write_fields(own_name(fields.shape.name), fields, nests: false),
+        .Record(fields) => self.write_fields(short_name(own_name(fields.shape.name)), fields, nests: false),
         .Object(object) => self.write_object(object),
         .Case { kind, holds, .. } => self.write_case(kind.name.split(".").last().unwrap_or(kind.name), holds),
     }
@@ -455,7 +456,7 @@ fn Shown.write_fields(self, shown: Str, fields: Fields, nests: Bool) {
 fn Shown.write_object(self, object: Object) {
     let name = object.shape.name
     let Some(entries) = object.entries() else {
-        return self.write_fields(own_name(name), Fields { shape: object.shape, values: list(object.values), owns: false }, nests: true)
+        return self.write_fields(short_name(own_name(name)), Fields { shape: object.shape, values: list(object.values), owns: false }, nests: true)
     }
     self.within("{name} {{ ... }}", nests: true, fn() {
         self.out.push("{name} {{")

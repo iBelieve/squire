@@ -12,6 +12,7 @@ const KERNEL = [
     "squire:clock/clock@0.1.0",
     "squire:clock/timer@0.1.0",
     "squire:clock/wall-clock@0.1.0",
+    "squire:shared/memory@0.1.0",
 ]
 
 /// What the kernel provides only to a service it is given to.
@@ -141,7 +142,10 @@ fn Linker.started_component(self, name: Str) -> Result<Place, Str> {
     }
     let service = self.services[number]
     let components = service.components
-    let runs = (0..components.len()).iter().filter(fn(c) { components[c].runs && !service.is_per_app(c) }).to_list()
+    let all = (0..components.len()).iter().filter(fn(c) { components[c].runs && !service.is_per_app(c) }).to_list()
+    // One that serves calls too runs because another uses it.
+    let only_run = all.iter().filter(fn(c) { !components[c].serves() }).to_list()
+    let runs = if only_run.len() > 0 { only_run } else { all }
     match runs.len() {
         0 => Err("none of the components of {name} exports run"),
         1 => Ok(Place { service: number, component: runs[0] }),
@@ -200,10 +204,12 @@ fn Linker.instance(self, place: Place, client: List<Int>, keep_compiled: Bool) -
     let run = match start {
         Some(i) => Some(Run { background: true, config: self.starts[i].value.config }),
         None if allow.len() > 0 => Some(Run { args: ["allow"] + allow }),
+        // The `run` of a per-app one is for its configuration.
+        None if component.runs && !self.services[place.service].is_per_app(place.component) => Some(Run { background: true }),
         None => None,
     }
-    // One that was run is not restarted: it would come back without running, or
-    // without its configuration.
+    // What runs in the background restarts without this. One that was configured
+    // does not: it would come back without its configuration.
     let setup = Setup { name, component: component.path, restart: run == None, keep_compiled, links, run }
     self.instances.push(Instance { place, client, setup })
     Ok(name)
@@ -354,9 +360,6 @@ fn Linker.every(self, place: Place, wanted: Str, each: List<Place>, user: List<I
 
 /// The instance at `provider`, for `user` if it is per app.
 fn Linker.provided(self, provider: Place, user: List<Int>, keep_compiled: Bool = false) -> Result<Str, Str> {
-    if self.started.contains(provider) {
-        return Err("{self.component(provider).name()} runs from boot on, so it cannot serve calls")
-    }
     let is_per_app = self.services[provider.service].is_per_app(provider.component)
     self.instance(provider, if is_per_app { user } else { [] }, keep_compiled)
 }
@@ -367,7 +370,7 @@ fn Linker.device(self, component: Component, import: Import) -> Result<Str, Str>
         return Err("only a component in a service's drivers/ folder gets a device")
     }
     let id = import.device.ok_or("the import does not say which device it is for")?
-    let device = device_name(id).ok_or("the kernel has no device for {id}")?
+    let device = device_name(id)?
     if let Some(other) = self.devices.get(device) {
         return Err("the device for {id} is linked to {other} already")
     }

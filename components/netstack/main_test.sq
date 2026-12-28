@@ -33,7 +33,7 @@ fake Link {
     // How many frames the link took.
     var taken = 0
 
-    fn mac() -> Result<Bytes, Str> { Ok(bytes("nearby")) }
+    fn mac() -> Result<Bytes, Str> { if is_broken { Err("it is broken") } else { Ok(bytes("nearby")) } }
 
     fn send(frame: Bytes) -> Result<Bool, Str> {
         if is_broken { return Err("it is broken") }
@@ -94,7 +94,7 @@ fake Link {
     }
 
     // A connection to `port` of the machine that repeats.
-    fn connected(port: Int) -> Result<TcpConnection, Str> {
+    fn connected(port: Int) -> Result<Sockets.TcpConnection, Str> {
         let _ = await Sockets.current_settings()?
         let connection = Sockets.tcp_connect(to_address(FAR), u16(port))?
         while !await connection.established()? {}
@@ -125,13 +125,36 @@ fake Timer {
     }
 }
 
-test "it gets an address when it is first used" {
+test "it gets an address as it starts to run, and answers before anyone calls" {
+    let _running = start run([])
+    await Timer.wait_for(100_000_000)
+    let stack = started.ok_or("there is none")?
+    assert(stack.settings is Some(_), "it has no address")
+    let caller = far.connect(0x0a00_020f, 22, now())?
+    await Timer.wait_for(100_000_000)
+    assert_eq(caller.established(), Err("the connection was refused"))
+}
+
+test "a driver that fails as the stack starts is tried again" {
+    let _running = start run([])
+    is_broken = true
+    await Timer.wait_for(3_000_000_000)
+    assert(started is None, "the driver is broken")
+    assert_eq(await Sockets.current_settings(), Err("it is broken"))
+    is_broken = false
+    await Timer.wait_for(1_100_000_000)
+    assert(started.and_then(fn(stack) { stack.settings }) is Some(_), "it has no address")
+}
+
+test "it tells its address" {
+    let _running = start run([])
     let settings = await Sockets.current_settings()?.ok_or("it has none")?
-    assert_eq((settings.address, settings.prefix_len), (Ipv4Address { a: 10, b: 0, c: 2, d: 15 }, u8(24)))
+    assert_eq((settings.address, settings.prefix_len), (Sockets.Ipv4Address { a: 10, b: 0, c: 2, d: 15 }, u8(24)))
     assert_eq((settings.gateway, settings.dns_servers), (Some(to_address(FAR)), [to_address(FAR + 1)]))
 }
 
 test "without a DHCP server, calls end empty-handed after a second" {
+    let _running = start run([])
     has_dhcp = false
     let start = time
     assert_eq(await Sockets.current_settings()?, None)
@@ -140,6 +163,7 @@ test "without a DHCP server, calls end empty-handed after a second" {
 }
 
 test "a connection carries bytes there and back" {
+    let _running = start run([])
     let connection = await Link.connected(7)?
     assert(await connection.has_room()?, "it is empty")
     assert_eq(connection.send(bytes("hello"))?, u32(5))
@@ -160,11 +184,13 @@ test "a connection carries bytes there and back" {
 }
 
 test "a port that nobody has refuses" {
+    let _running = start run([])
     let _ = await Sockets.current_settings()?
     assert_eq((await Link.connected(8)).map(fn(_) { nil }), Err("the connection was refused"))
 }
 
 test "a connection from outside is accepted, and answers" {
+    let _running = start run([])
     let _ = await Sockets.current_settings()?
     let listener = Listen.tcp_listen(22)?
     assert(await listener.accept()? is None, "nobody called")
@@ -187,6 +213,7 @@ test "a connection from outside is accepted, and answers" {
 }
 
 test "datagrams arrive one at a time" {
+    let _running = start run([])
     let _ = await Sockets.current_settings()?
     let socket = Sockets.udp_bind()?
     let theirs = far.bind()?
@@ -202,6 +229,7 @@ test "datagrams arrive one at a time" {
 }
 
 test "a large datagram goes whole, though the card takes a little at a time" {
+    let _running = start run([])
     let _ = await Sockets.current_settings()?
     let socket = Sockets.udp_bind()?
     let theirs = far.bind()?
@@ -215,6 +243,7 @@ test "a large datagram goes whole, though the card takes a little at a time" {
 }
 
 test "a datagram that the card takes a part of was not sent" {
+    let _running = start run([])
     let _ = await Sockets.current_settings()?
     let socket = Sockets.udp_bind()?
     let theirs = far.bind()?
@@ -230,7 +259,8 @@ test "a datagram that the card takes a part of was not sent" {
 }
 
 test "a connection that others left no room has its turn soon" {
-    var connections: List<TcpConnection> = []
+    let _running = start run([])
+    var connections: List<Sockets.TcpConnection> = []
     for _ in 0..9 { connections.push(await Link.connected(7)?) }
     // They have 10 segments each to send, more than the stack keeps, and
     // nothing that comes in has it look again.
@@ -244,6 +274,7 @@ test "a connection that others left no room has its turn soon" {
 }
 
 test "a call that waits holds up no other" {
+    let _running = start run([])
     let connection = await Link.connected(7)?
     let ends = await at_once([
         fn() {
@@ -266,6 +297,7 @@ test "a call that waits holds up no other" {
 }
 
 test "it sends again what got lost though nobody calls" {
+    let _running = start run([])
     let connection = await Link.connected(7)?
     is_lossy = true
     let _ = connection.send(bytes("hello"))?
@@ -282,6 +314,7 @@ test "it sends again what got lost though nobody calls" {
 }
 
 test "it answers though nobody calls" {
+    let _running = start run([])
     let _ = await Sockets.current_settings()?
     let _listener = Listen.tcp_listen(22)?
     let caller = far.connect(0x0a00_020f, 22, now())?
@@ -290,6 +323,7 @@ test "it answers though nobody calls" {
 }
 
 test "it sleeps when there is nothing to do" {
+    let _running = start run([])
     let _ = await Sockets.current_settings()?
     await Timer.wait_for(2_000_000_000)
     asked = 0
@@ -306,6 +340,7 @@ fn break_soon() {
 }
 
 test "it goes on once the driver works again" {
+    let _running = start run([])
     let connection = await Link.connected(7)?
     let breaking = start break_soon()
     assert_eq(await connection.receive(9), Err("the network driver failed: it is broken"))
@@ -321,6 +356,7 @@ test "it goes on once the driver works again" {
 }
 
 test "a call has what it waits for, though the driver fails with that" {
+    let _running = start run([])
     let _ = await Sockets.current_settings()?
     let breaking = start break_soon()
     await wait(stack()?, fn() { failure is Some(_) })?
@@ -328,6 +364,7 @@ test "a call has what it waits for, though the driver fails with that" {
 }
 
 test "a driver that fails fails the call" {
+    let _running = start run([])
     let connection = await Link.connected(7)?
     is_broken = true
     assert_eq(connection.close(), Err("the network driver failed: it is broken"))
@@ -335,6 +372,7 @@ test "a driver that fails fails the call" {
 }
 
 test "frames wait until the link has room" {
+    let _running = start run([])
     let connection = await Link.connected(7)?
     room = 0
     let _ = connection.send(bytes("x"))?
@@ -344,6 +382,7 @@ test "frames wait until the link has room" {
 }
 
 test "a caller can hold only so many handles" {
+    let _running = start run([])
     handles = MAX_HANDLES
     let _ = await Sockets.current_settings()?
     assert_eq(Sockets.udp_bind().map(fn(_) { nil }), Err("256 connections and sockets are held already"))

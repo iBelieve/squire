@@ -48,7 +48,7 @@ impl Defs {
     fn add_impl(&mut self, def: &ImplDef) {
         // Those it leaves to the trait may have had code of their own.
         for name in self.defaults.keys() {
-            if let Some((of, method)) = name.split_once('.')
+            if let Some((of, method)) = name.rsplit_once('.')
                 && *of == *def.trait_name
             {
                 self.fns.remove(&*format!("{}.{method}", def.target));
@@ -64,7 +64,7 @@ impl Defs {
     /// its type's impl of `owner` left it.
     pub fn get(&self, name: &str, owner: Option<&Rc<str>>) -> Option<&Rc<FnDef>> {
         let default = || {
-            let (_, method) = name.split_once('.')?;
+            let (_, method) = name.rsplit_once('.')?;
             self.defaults.get(&*format!("{}.{method}", owner?))
         };
         self.fns.get(name).or_else(default)

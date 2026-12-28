@@ -1,5 +1,5 @@
 // `within limit { ... } else { ... }`: code that has so many nanoseconds. If they are over while it
-// waits, it is stopped there, what it holds is dropped, and the else runs instead.
+// waits, it is stopped there, what it holds is dropped, and the else runs instead, if it has one.
 //
 // ```text
 // let line = within SECOND { await connection.read_line()? } else { return Err(TOO_SLOW) }

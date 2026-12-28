@@ -1,4 +1,5 @@
-//! Serving many calls at once, for a callee that exports async functions.
+//! Serving many calls at once, for a callee that exports async functions, and
+//! running what goes on in any callee between calls.
 //!
 //! What callers ask of it goes in its [`Queue`]. While anything is there, a
 //! task of the kernel's scheduler (a session) has the instance locked, and
@@ -20,12 +21,16 @@
 //!
 //! A session also lasts while a stream has an end in the instance's store
 //! (see `stream.rs`), since what is at that end may be a task that goes on
-//! after its call returned. With nothing else to do, it lets those have the
+//! after its call returned; and while any task of the instance is left, or its
+//! `run` goes on in the background (see `background.rs`). So does
+//! the session of a callee that has no async functions, whose calls are all
+//! direct. With nothing else to do, it lets those have the
 //! instance who wait to call it directly: they run its event loop too.
 //!
 //! Once nobody holds the callee, the session ends, whatever it is serving,
 //! and the instance with it.
 
+use crate::shared::Loan;
 use crate::stream::{self, Passing, Side, Streams};
 use crate::{Cleanup, Cleanups, Given, Live, Returned, Running, for_each_resource, size};
 use alloc::boxed::Box;
@@ -135,8 +140,8 @@ struct State<U: Send + 'static> {
     waiting: usize,
     /// Wakes the session, if it waits for requests.
     waker: Option<Waker>,
-    /// Counts the instance, from when nobody holds the callee until the
-    /// session has let go of it. (Dropped after `live`.)
+    /// Counts the instance, from when nobody holds the callee until
+    /// whoever still has the queue has let go of it. (Dropped after `live`.)
     closing: Option<Cleanup>,
 }
 
@@ -150,7 +155,7 @@ pub(crate) struct Arguments {
     pub(crate) values: Vec<Val>,
     /// The resources in `values`.
     pub(crate) given: Vec<Given>,
-    /// The streams in `values`.
+    /// The streams and shared buffers in `values`.
     pub(crate) passing: Vec<Passing>,
 }
 
@@ -232,7 +237,7 @@ impl<U: Send + 'static> Queue<U> {
     }
 
     /// Someone waits to call the callee directly, until this is dropped: a
-    /// session that only has streams to run gives way.
+    /// session that only has streams or tasks to run gives way.
     pub(crate) fn wait_for_lock(self: &Arc<Self>) -> WaitsForLock<'_, U> {
         let mut state = self.state.lock();
         state.waiting += 1;
@@ -325,9 +330,9 @@ impl<U: Send + 'static> Queue<U> {
     pub(crate) fn close(&self, cleanups: Option<&Cleanups>) {
         let mut state = self.state.lock();
         state.closed = true;
-        if state.session {
-            state.closing = cleanups.map(Cleanup::new);
-        }
+        // (Also without a session: one that just ended may still have the
+        // queue, and so may a task that restarts the instance.)
+        state.closing = cleanups.map(Cleanup::new);
         let waker = state.waker.take();
         let requests = take(&mut state.requests);
         drop(state);
@@ -337,7 +342,7 @@ impl<U: Send + 'static> Queue<U> {
         }
     }
 
-    fn closed(&self) -> bool {
+    pub(crate) fn closed(&self) -> bool {
         self.state.lock().closed
     }
 
@@ -354,32 +359,40 @@ impl<U: Send + 'static> Queue<U> {
         request
     }
 
-    /// End the session, unless there are requests, or any of `streams` is
-    /// open. (One that opens later starts another.)
-    fn end(&self, streams: Option<Streams>) -> bool {
+    /// End the session, unless there are requests, or tasks (`has_tasks`), or
+    /// any of `streams` is open. (One that opens later starts another.)
+    fn end(&self, has_tasks: bool, streams: Option<&Streams>) -> bool {
         let mut state = self.state.lock();
-        let open = streams.is_some_and(|streams| streams.any_open());
-        state.session = !state.closed && (open || !state.requests.is_empty());
+        let goes_on = has_tasks || streams.is_some_and(Streams::any_open);
+        state.session = !state.closed && (goes_on || !state.requests.is_empty());
         state.waker = None;
         !state.session
     }
 }
 
-/// Do what is in `queue`, until it is empty.
+/// Do what is in `queue`, until it is empty, and the instance has nothing
+/// left to do.
 async fn session<U: Send + 'static>(queue: Arc<Queue<U>>, scheduler: Handle) {
     loop {
         // Unlocked between, for those who wait to call it directly.
         let mut live = queue.live.lock().await;
         let mut open = BTreeMap::new();
-        if let Err(trap) = run(&queue, &scheduler, &mut live, &mut open).await {
-            let message = live.trapped(trap).await;
-            for reply in open.into_values() {
-                let _ = reply.send(Err(message.clone()));
+        let has_tasks = match run(&queue, &scheduler, &mut live, &mut open).await {
+            Ok(has_tasks) => has_tasks,
+            Err(trap) => {
+                let message = live.trapped(trap).await;
+                for reply in open.into_values() {
+                    let _ = reply.send(Err(message.clone()));
+                }
+                // The one that takes its place may have started some.
+                live.running.is_some()
             }
-        }
-        let streams = live.running.as_ref().map(|running| running.streams.clone());
+        };
+        // (Still locked, so that an instance that another call starts later
+        // gets a session of its own.)
+        let ended = queue.end(has_tasks, live.running.as_ref().map(|running| &running.streams));
         drop(live);
-        if queue.end(streams) {
+        if ended {
             return;
         }
         // Whoever waits for the lock may be in a task that does not ask for
@@ -398,30 +411,41 @@ type Reply<U> = oneshot::Sender<Result<Unclaimed<U>, String>>;
 type Work<'a> = Pin<Box<dyn Future<Output = Result<(u64, Vec<Val>)>> + Send + 'a>>;
 
 /// Do what is in `queue` with the instance running now, until nothing is
-/// left to do, nobody holds the callee, or it traps. The calls that were `open` then stay there.
+/// left to do, someone waits to call it directly, nobody holds the callee, or
+/// it traps. The calls that were `open` then stay there. Gives whether the
+/// instance has tasks left, its `run` in the background included.
 async fn run<U: Send + 'static>(
     queue: &Arc<Queue<U>>,
     scheduler: &Handle,
     live: &mut Live<U>,
     open: &mut Open<U>,
-) -> Result<()> {
+) -> Result<bool> {
     let gone = live.gone();
     let generation = live.generation;
-    let Some(running) = &mut live.running else {
+    let Live {
+        running,
+        funcs,
+        supervisor,
+        background,
+        ..
+    } = live;
+    let Some(running) = running else {
         while let Some(request) = queue.next(Waker::noop()) {
             if let Request::Call(call) = request {
                 let _ = call.reply.send(Err(gone.clone()));
             }
         }
-        return Ok(());
+        return Ok(false);
     };
     let Running {
         store,
         instance,
         resources: types,
         streams,
+        buffers,
+        run,
     } = running;
-    let (instance, funcs) = (*instance, &live.funcs);
+    let instance = *instance;
     store
         .run_concurrent(async |accessor| {
             let mut work = FuturesUnordered::<Work<'_>>::new();
@@ -430,9 +454,18 @@ async fn run<U: Send + 'static>(
             // held, while its calls go on.)
             let mut lent: BTreeMap<u64, Vec<ResourceAny>> = BTreeMap::new();
             let mut later: Vec<Dropping> = Vec::new();
+            // The shared buffers lent to each.
+            let mut loans: BTreeMap<u64, Vec<Loan>> = BTreeMap::new();
             let mut counts: BTreeMap<u64, Counted> = BTreeMap::new();
             let mut last = 0;
             let mut step = |cx: &mut Context<'_>| loop {
+                if let Some(end) = run.ended(cx.waker()) {
+                    // (This may let go of the callee.)
+                    *background = None;
+                    if let Some(supervisor) = supervisor {
+                        supervisor.ran(end);
+                    }
+                }
                 while let Some(request) = queue.next(cx.waker()) {
                     last += 1;
                     let number = last;
@@ -452,6 +485,7 @@ async fn run<U: Send + 'static>(
                     };
                     // A caller can give away what a call it cancelled still
                     // borrows.
+                    let mut lent_buffers = Vec::new();
                     let refused = if call.reply.is_canceled() {
                         Some("cancelled".into())
                     } else if call
@@ -471,12 +505,17 @@ async fn run<U: Send + 'static>(
                     } else {
                         let passing = take(&mut call.arguments.passing);
                         let values = &mut call.arguments.values;
-                        accessor
-                            .with(|mut access| {
-                                stream::give(access.as_context_mut(), values, passing, streams, Side::Callee)
-                            })
-                            .err()
-                            .map(|e| format!("{}", e.root_cause()))
+                        let passed = accessor.with(|mut access| {
+                            let store = access.as_context_mut();
+                            stream::give(store, values, passing, streams, buffers, Side::Callee)
+                        });
+                        match passed {
+                            Ok(loans) => {
+                                lent_buffers = loans;
+                                None
+                            }
+                            Err(e) => Some(format!("{}", e.root_cause())),
+                        }
                     };
                     if let Some(message) = refused {
                         // Those that are still here go, as the caller gave
@@ -489,6 +528,7 @@ async fn run<U: Send + 'static>(
                     }
                     let borrowed = call.arguments.given.iter().filter(|given| !given.owned);
                     lent.insert(number, borrowed.map(|given| given.resource).collect());
+                    loans.insert(number, lent_buffers);
                     open.insert(number, call.reply);
                     if let Some(counted) = call.counted {
                         counts.insert(number, counted);
@@ -507,16 +547,20 @@ async fn run<U: Send + 'static>(
                 }
                 // (Asked once there is a waker for it.)
                 if queue.closed() {
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(false));
                 }
                 let (number, mut values) = match work.poll_next_unpin(cx) {
                     Poll::Ready(Some(Ok(done))) => done,
                     Poll::Ready(Some(Err(trap))) => return Poll::Ready(Err(trap)),
-                    // (Asked once there are wakers for both.)
-                    Poll::Ready(None) if streams.wait(cx.waker()) && !queue.is_waited_for() => {
-                        return Poll::Pending;
+                    Poll::Ready(None) => {
+                        let has_open = streams.wait(cx.waker());
+                        let has_tasks = accessor.poll_no_interesting_tasks(cx).is_pending() || run.is_going();
+                        // (Asked once there are wakers for all four.)
+                        return match (has_open || has_tasks) && !queue.is_waited_for() {
+                            true => Poll::Pending,
+                            false => Poll::Ready(Ok(has_tasks)),
+                        };
                     }
-                    Poll::Ready(None) => return Poll::Ready(Ok(())),
                     Poll::Pending => return Poll::Pending,
                 };
                 // Of a resource, dropped: nobody waits for more.
@@ -524,9 +568,11 @@ async fn run<U: Send + 'static>(
                     continue;
                 };
                 let passing = accessor.with(|mut access| {
-                    stream::take_out(access.as_context_mut(), &mut values, streams, Side::Callee)
+                    let store = access.as_context_mut();
+                    stream::take_out(store, &mut values, streams, buffers, Side::Callee)
                 });
                 lent.remove(&number);
+                loans.remove(&number);
                 for dropping in take(&mut later) {
                     match is_lent(&lent, dropping.resource) {
                         true => later.push(dropping),

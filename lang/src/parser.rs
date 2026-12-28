@@ -236,7 +236,7 @@ impl<'a> Reader<'a> {
                 .list(named)
                 .into_iter()
                 .map(|(full, line)| {
-                    let (of, name) = full.split_once('.').expect("a type's function");
+                    let (of, name) = full.rsplit_once('.').expect("a type's function");
                     (of.to_string(), name.to_string(), line)
                 })
                 .collect(),

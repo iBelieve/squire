@@ -46,8 +46,8 @@
 //! and the component exports the `provide` blocks. A type a contract
 //! uses lives in its block; one outside every block is the file's own.
 //! In a package, a block can take a record or an enum from a module or a
-//! library instead, and the other blocks and the file's code can then name it
-//! too:
+//! library instead. It is the interface's then, like one that the block
+//! defines, `Syntax.Problem` outside it:
 //!
 //! ```text
 //! provide Syntax {
@@ -57,15 +57,19 @@
 //! }
 //! ```
 //!
+//! A contract can also pass a resource of an interface that the file uses:
+//! after `use squire:shared/Memory`, that is `pixels: Memory.SharedBuffer`.
+//!
 //! The parser (`lang/parser/parser.sq`) gives what a block defines as code
 //! that the language already knows: a block becomes a type of its
-//! name (`record Todos {}`), its types top-level types, and its functions
-//! static functions of that type (`fn Todos.add`), so the file calls them
-//! as its clients do, `Todos.add(text)`. A class or resource in a
-//! `provide` block, or a resource in an `interface`, is a WIT resource, its
-//! functions (`fn List.add`, which keep their names) the resource's: `new`
-//! its constructor, one with `self` a method, any other a static function;
-//! a resource's own `drop` is not the contract's. A signature in an
+//! name (`record Todos {}`), its types top-level types named after it
+//! (`record Todos.Item`), and its functions static functions of that type
+//! (`fn Todos.add`), so the file calls and names them as its clients do,
+//! `Todos.add(text)`. Inside the block, its types have short names, `Item`. A
+//! class or resource in a `provide` block, or a resource in an `interface`,
+//! is a WIT resource, its functions (`fn Todos.List.add`) the resource's:
+//! `new` its constructor, one with `self` a method, any other a static
+//! function; a resource's own `drop` is not the contract's. A signature in an
 //! `interface` gets a body that is never run, so the checker reads its
 //! types, and a resource there gets no fields: whoever serves it has them.
 
@@ -73,7 +77,7 @@ use crate::ast::{
     Args, At, Block, CaseName, Constant, Expr, FnDef, Holds, Maker, StmtKind, TypeBody, TypeDef, TypeExpr,
 };
 use crate::module::{Package, Use, field_name, type_name};
-use crate::package::own_name;
+use crate::package::{own_name, short_name};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -84,8 +88,8 @@ pub struct Exports {
     /// The blocks, in the file's order.
     pub interfaces: Vec<Interface>,
     /// Each `///` comment's text, by what it documents: a block
-    /// (`Todos`), a function (`Todos.add`), a type (`Item`), a field or
-    /// case (`Item.id`) or a case's field (`Shape.Rect.width`).
+    /// (`Todos`), a function (`Todos.add`), a type (`Todos.Item`), a field or
+    /// case (`Todos.Item.id`) or a case's field (`Todos.Shape.Rect.width`).
     pub docs: HashMap<String, String>,
 }
 
@@ -119,7 +123,7 @@ pub struct Interface {
     pub kind: Kind,
     pub fns: Vec<(String, u32)>,
     /// The functions of its classes and resources (WIT resources), in the
-    /// file's order: type, name (`Counter`, `add`) and line. `new` is the
+    /// file's order: type, name (`Todos.Counter`, `add`) and line. `new` is the
     /// constructor, a function with `self` a method, any other a static
     /// function, and a resource's `drop` its own, not the contract's.
     pub methods: Vec<(String, String, u32)>,
@@ -223,17 +227,39 @@ pub fn wit_name(name: &str) -> Result<String, String> {
     })
 }
 
+/// The resources of the interfaces that a file's `use` lines name, which its
+/// contracts can pass: by name (`Memory.SharedBuffer`), the interface that has
+/// each, such as `squire:shared/memory@0.1.0`.
+pub type Used = HashMap<String, String>;
+
+/// The WIT name of the type `Todos.Item` of an interface: `item`.
+fn type_wit_name(name: &str) -> Result<String, String> {
+    wit_name(short_name(name))
+}
+
 /// The file's exports, read from its parsed code for [`wit`].
 struct Contract<'a> {
     exports: &'a Exports,
+    used: &'a Used,
     types: HashMap<&'a str, &'a TypeDef>,
     fns: HashMap<&'a str, &'a FnDef>,
     /// Every type the file defines, exported or not.
     defined: BTreeSet<&'a str>,
+    /// What the interface that is being written calls types of others, where that is
+    /// not their own name, as it has something of that name itself.
+    renamed: HashMap<String, String>,
 }
 
 impl<'a> Contract<'a> {
-    fn new(exports: &'a Exports, program: &'a Block) -> Contract<'a> {
+    /// What the interface that is being written calls the type `name`, in WIT.
+    fn type_name(&self, name: &str) -> Result<String, String> {
+        match self.renamed.get(name) {
+            Some(here) => Ok(here.clone()),
+            None => type_wit_name(name),
+        }
+    }
+
+    fn new(exports: &'a Exports, used: &'a Used, program: &'a Block) -> Contract<'a> {
         let mut types = HashMap::new();
         let mut fns = HashMap::new();
         let mut defined = BTreeSet::new();
@@ -255,9 +281,36 @@ impl<'a> Contract<'a> {
         }
         Contract {
             exports,
+            used,
             types,
             fns,
             defined,
+            renamed: HashMap::new(),
+        }
+    }
+
+    /// The interface that has the resource `name`, if it is not the file's own
+    /// but one of an interface that the file uses.
+    fn used(&self, name: &str) -> Option<&'a str> {
+        let own = self.defined.contains(name);
+        self.used.get(name).filter(|_| !own).map(String::as_str)
+    }
+
+    /// The resources of the interfaces that the file uses that `ty` names.
+    fn names_used(&self, ty: &TypeExpr, out: &mut BTreeSet<String>) {
+        match ty {
+            TypeExpr::Named(name, args) => {
+                if self.used(name).is_some() {
+                    out.insert(name.to_string());
+                }
+                args.iter().for_each(|a| self.names_used(a, out));
+            }
+            TypeExpr::Fn(params, ret, _) => {
+                let parts = params.iter().chain(ret.as_deref());
+                parts.for_each(|p| self.names_used(p, out));
+            }
+            TypeExpr::Tuple(parts) => parts.iter().for_each(|p| self.names_used(p, out)),
+            TypeExpr::Lent(ty) => self.names_used(ty, out),
         }
     }
 
@@ -322,15 +375,18 @@ impl<'a> Contract<'a> {
     /// The types each exported type's fields or cases hold.
     fn holds(&self, def: &TypeDef) -> Vec<String> {
         let mut out = Vec::new();
-        match &def.body {
-            TypeBody::Record(fields) => fields.iter().for_each(|(_, t)| self.named(t, &mut out)),
-            TypeBody::Enum(cases) => cases
-                .iter()
-                .flat_map(|(_, holds)| holds.types())
-                .for_each(|t| self.named(t, &mut out)),
+        self.members(&def.name, &mut |t| self.named(t, &mut out));
+        out
+    }
+
+    /// Call `f` on the type of each field, or of what each case holds, of the
+    /// exported type `name`.
+    fn members(&self, name: &str, f: &mut dyn FnMut(&TypeExpr)) {
+        match &self.types[name].body {
+            TypeBody::Record(fields) => fields.iter().for_each(|(_, t)| f(t)),
+            TypeBody::Enum(cases) => cases.iter().flat_map(|(_, holds)| holds.types()).for_each(f),
             TypeBody::Class(_) | TypeBody::Resource(_) | TypeBody::Refined(_) => {}
         }
-        out
     }
 
     /// `ty` in WIT, for what `context` says.
@@ -404,7 +460,9 @@ impl<'a> Contract<'a> {
                             "a Secret cannot cross a component boundary, as nothing says what is on the other side: x.reveal() is what can",
                         );
                     }
-                    (name, 0) if self.types.contains_key(name) => wit_name(name)?,
+                    (name, 0) if self.types.contains_key(name) || self.used(name).is_some() => {
+                        self.type_name(name)?
+                    }
                     (name, 0) if self.defined.contains(name) && name.contains('/') => {
                         let own = own_name(name);
                         let line = match name.contains(':') {
@@ -420,7 +478,22 @@ impl<'a> Contract<'a> {
                             "{name} is the file's own type, outside every block: a type a contract uses goes inside its interface or provide block"
                         ));
                     }
-                    (name, _) => return wrong(&format!("{name} is not a type a component can pass")),
+                    (name, _) => {
+                        let mut whole: Vec<&str> = self
+                            .types
+                            .keys()
+                            .copied()
+                            .filter(|t| short_name(t) == name)
+                            .collect();
+                        whole.sort();
+                        let hint = match whole.is_empty() {
+                            true => String::new(),
+                            false => {
+                                format!(": an interface's type goes by both names, {}", whole.join(" or "))
+                            }
+                        };
+                        return wrong(&format!("{name} is not a type a component can pass{hint}"));
+                    }
                 })
             }
         }
@@ -487,7 +560,7 @@ impl<'a> Contract<'a> {
                 if fields.is_empty() {
                     return Err(format!("record {name}: a WIT record needs a field"));
                 }
-                _ = writeln!(out, "{indent}record {} {{", wit_name(name)?);
+                _ = writeln!(out, "{indent}record {} {{", type_wit_name(name)?);
                 self.fields(out, name, fields, &inner).map_err(placed)?;
             }
             TypeBody::Enum(cases) => {
@@ -506,10 +579,10 @@ impl<'a> Contract<'a> {
                             _ = writeln!(
                                 records,
                                 "\n{indent}/// The fields of `{}`'s `{}`.",
-                                wit_name(name)?,
+                                type_wit_name(name)?,
                                 wit_name(case)?
                             );
-                            _ = writeln!(records, "{indent}record {} {{", wit_name(&record)?);
+                            _ = writeln!(records, "{indent}record {} {{", type_wit_name(&record)?);
                             self.fields(&mut records, &member(case), fields, &inner)
                                 .map_err(placed)?;
                             _ = writeln!(records, "{indent}}}");
@@ -525,7 +598,7 @@ impl<'a> Contract<'a> {
                 }
                 let plain = cases.iter().all(|(_, holds)| *holds == Holds::Nothing);
                 let kind = if plain { "enum" } else { "variant" };
-                _ = writeln!(out, "{indent}{kind} {} {{", wit_name(name)?);
+                _ = writeln!(out, "{indent}{kind} {} {{", type_wit_name(name)?);
                 for (case, holds) in cases {
                     self.doc(out, &member(case), &inner);
                     match holds {
@@ -534,7 +607,7 @@ impl<'a> Contract<'a> {
                             _ = writeln!(out, "{inner}{}({ty}),", wit_name(case)?);
                         }
                         Holds::Fields(_) => {
-                            let record = wit_name(&format!("{name}{case}"))?;
+                            let record = type_wit_name(&format!("{name}{case}"))?;
                             _ = writeln!(out, "{inner}{}({record}),", wit_name(case)?);
                         }
                         Holds::Nothing => _ = writeln!(out, "{inner}{},", wit_name(case)?),
@@ -543,7 +616,7 @@ impl<'a> Contract<'a> {
             }
             TypeBody::Class(_) | TypeBody::Resource(_) => {
                 let resource = matches!(def.body, TypeBody::Resource(_));
-                _ = writeln!(out, "{indent}resource {} {{", wit_name(name)?);
+                _ = writeln!(out, "{indent}resource {} {{", type_wit_name(name)?);
                 for (ty, f, line) in methods.iter().filter(|(t, ..)| t == name) {
                     let full = format!("{ty}.{f}");
                     let def = self
@@ -594,11 +667,14 @@ impl<'a> Contract<'a> {
     /// package's.
     fn resource(&self, ty: &TypeExpr) -> Option<String> {
         match ty {
+            TypeExpr::Named(name, args) if args.is_empty() && self.used(name).is_some() => {
+                self.type_name(name).ok()
+            }
             TypeExpr::Named(name, args) if args.is_empty() => self
                 .types
                 .get(&**name)
                 .filter(|def| matches!(def.body, TypeBody::Class(_) | TypeBody::Resource(_)))
-                .and_then(|_| wit_name(name).ok()),
+                .and_then(|_| self.type_name(name).ok()),
             _ => None,
         }
     }
@@ -620,9 +696,16 @@ impl<'a> Contract<'a> {
     /// Whether `ty` is or holds a resource (not a class) of the
     /// package's: what a call takes for good.
     fn holds_resource(&self, ty: &TypeExpr) -> bool {
-        self.reaches(ty)
+        let mut used = BTreeSet::new();
+        self.names_used(ty, &mut used);
+        let reached = self.reaches(ty);
+        reached
             .iter()
-            .any(|name| matches!(self.types[name.as_str()].body, TypeBody::Resource(_)))
+            .for_each(|name| self.members(name, &mut |t| self.names_used(t, &mut used)));
+        !used.is_empty()
+            || reached
+                .iter()
+                .any(|name| matches!(self.types[name.as_str()].body, TypeBody::Resource(_)))
     }
 
     /// The first resource the exported type `name` is or holds that is a
@@ -703,7 +786,8 @@ impl<'a> Contract<'a> {
     }
 
     /// The constant `value` as the contract's importers know it: with its
-    /// names as they come back from WIT, and every field of its records, as
+    /// names as they come back from WIT, those of records without the
+    /// interface's, which each importer calls something of its own, and every field of its records, as
     /// WIT has no defaults for those.
     fn wit_constant(&self, value: &Expr) -> Result<Expr, String> {
         let name = |name: &str| -> Result<Rc<str>, String> { Ok(type_name(&wit_name(name)?).into()) };
@@ -742,7 +826,7 @@ impl<'a> Contract<'a> {
                     .map(|(field, value)| Ok((field_name(&wit_name(field)?).into(), at(value)?)));
                 Expr::Record(
                     match record {
-                        Maker::Record(record) => Maker::Record(name(record)?),
+                        Maker::Record(record) => Maker::Record(name(short_name(record))?),
                         Maker::Case(case) => Maker::Case(wit_case(case)?),
                     },
                     fields.collect::<Result<_, String>>()?,
@@ -826,10 +910,12 @@ impl<'a> Contract<'a> {
 /// parsed, `suspends` whether the function of this
 /// global name (`Todos.add`) can suspend, and `source` the file's path,
 /// for the header. Each block's types go in its interface, and another
-/// interface that uses one has a `use` line for it.
+/// interface that uses one has a `use` line for it, as one has for each of the
+/// resources `used` that it passes.
 pub fn wit(
     package: &Package,
     exports: &Exports,
+    used: &Used,
     program: &Block,
     suspends: &dyn Fn(&str) -> bool,
     source: &str,
@@ -843,7 +929,7 @@ pub fn wit(
     if !exports.interfaces.iter().any(Interface::generated) {
         return Ok(None);
     }
-    let contract = Contract::new(exports, program);
+    let mut contract = Contract::new(exports, used, program);
     let owner: HashMap<&str, usize> = exports
         .interfaces
         .iter()
@@ -884,32 +970,22 @@ pub fn wit(
         }
         // The types its functions and its own types name.
         let mut needed = Vec::new();
-        for (f, _) in &iface.fns {
-            if let Some(def) = contract.fns.get(format!("{}.{f}", iface.name).as_str()) {
-                for p in &def.params {
-                    if let Some(t) = &p.ty {
-                        contract.named(t, &mut needed);
-                    }
-                }
-                if let Some(t) = &def.ret {
-                    contract.named(t, &mut needed);
-                }
-            }
-        }
-        for (ty, f, _) in &iface.methods {
-            if let Some(def) = contract.fns.get(format!("{ty}.{f}").as_str()) {
-                for p in &def.params {
-                    if let Some(t) = &p.ty {
-                        contract.named(t, &mut needed);
-                    }
-                }
-                if let Some(t) = &def.ret {
-                    contract.named(t, &mut needed);
-                }
-            }
+        let mut used = BTreeSet::new();
+        let mut names = |t: &TypeExpr| {
+            contract.named(t, &mut needed);
+            contract.names_used(t, &mut used);
+        };
+        let fns = iface.fns.iter().map(|(f, _)| format!("{}.{f}", iface.name));
+        let methods = iface.methods.iter().map(|(ty, f, _)| format!("{ty}.{f}"));
+        for def in fns.chain(methods).filter_map(|f| contract.fns.get(f.as_str())) {
+            def.params
+                .iter()
+                .filter_map(|p| p.ty.as_ref())
+                .chain(&def.ret)
+                .for_each(&mut names);
         }
         for ty in &own {
-            needed.extend(contract.holds(contract.types[ty.as_str()]));
+            contract.members(ty, &mut names);
         }
         if iface.served() {
             for ty in &needed {
@@ -925,8 +1001,8 @@ pub fn wit(
                 }
             }
         }
-        // Another block's types, by that block.
-        let mut uses: std::collections::BTreeMap<usize, BTreeSet<String>> = Default::default();
+        // Other interfaces' types, by what WIT calls the interface here.
+        let mut uses: std::collections::BTreeMap<String, BTreeSet<&str>> = Default::default();
         for ty in &needed {
             if let Some(&o) = owner.get(ty.as_str())
                 && o != index
@@ -937,23 +1013,56 @@ pub fn wit(
                         iface.line, iface.name
                     ));
                 }
-                uses.entry(o).or_default().insert(wit_name(ty)?);
+                let from = wit_name(&exports.interfaces[o].name)?;
+                uses.entry(from).or_default().insert(ty);
             }
+        }
+        for resource in &used {
+            // (The version comes after the interface: `a:b/c@0.1.0.{d}`.)
+            let from = contract.used(resource).expect("it is named as one that is used");
+            uses.entry(from.to_string()).or_default().insert(resource);
+        }
+        // WIT names an interface's types and functions alike.
+        let mut types: Vec<String> = own.iter().map(|t| type_wit_name(t)).collect::<Result<_, _>>()?;
+        for ty in &own {
+            if let TypeBody::Enum(cases) = &contract.types[ty.as_str()].body {
+                for (case, _) in cases.iter().filter(|(_, h)| matches!(h, Holds::Fields(_))) {
+                    types.push(type_wit_name(&format!("{ty}{case}"))?);
+                }
+            }
+        }
+        let functions = iface.fns.iter().map(|(f, _)| wit_name(f).unwrap_or_default());
+        let mut taken: BTreeSet<String> = types.iter().cloned().chain(functions).collect();
+        contract.renamed.clear();
+        let mut lines = String::new();
+        for (from, others) in &uses {
+            let mut names = Vec::new();
+            for ty in others {
+                let name = type_wit_name(ty)?;
+                if taken.insert(name.clone()) {
+                    names.push(name);
+                    continue;
+                }
+                let bare = |name: &str| name.trim_start_matches('%').to_string();
+                let interface = from.rsplit('/').next().and_then(|name| name.split('@').next());
+                let base = format!("{}-{}", bare(interface.unwrap_or_default()), bare(&name));
+                let mut here = base.clone();
+                let mut count = 1;
+                // Two packages can each have an interface of one name.
+                while !taken.insert(here.clone()) {
+                    count += 1;
+                    here = format!("{base}{count}");
+                }
+                names.push(format!("{name} as {here}"));
+                contract.renamed.insert(ty.to_string(), here);
+            }
+            _ = writeln!(lines, "  use {from}.{{{}}};", names.join(", "));
         }
         out.push('\n');
         contract.doc(&mut out, &iface.name, "");
         _ = writeln!(out, "interface {} {{", wit_name(&iface.name)?);
-        let mut first = true;
-        for (o, types) in &uses {
-            let types: Vec<&str> = types.iter().map(String::as_str).collect();
-            _ = writeln!(
-                out,
-                "  use {}.{{{}}};",
-                wit_name(&exports.interfaces[*o].name)?,
-                types.join(", ")
-            );
-            first = false;
-        }
+        out.push_str(&lines);
+        let mut first = lines.is_empty();
         // Whether the function `f` waits, so that it is async in WIT.
         let suspending = |f: &str| {
             let waits = match iface.served() {
@@ -969,16 +1078,6 @@ pub fn wit(
             contract.type_def(&mut out, ty, "  ", &iface.methods, &suspending)?;
             first = false;
         }
-        // WIT names an interface's types and functions alike.
-        let mut types: Vec<String> = own.iter().map(|t| wit_name(t)).collect::<Result<_, _>>()?;
-        for ty in &own {
-            if let TypeBody::Enum(cases) = &contract.types[ty.as_str()].body {
-                for (case, _) in cases.iter().filter(|(_, h)| matches!(h, Holds::Fields(_))) {
-                    types.push(wit_name(&format!("{ty}{case}"))?);
-                }
-            }
-        }
-        types.extend(uses.values().flatten().cloned());
         for (f, line) in &iface.fns {
             if let Some(ty) = types.iter().find(|t| **t == wit_name(f).unwrap_or_default()) {
                 return Err(format!(

@@ -199,14 +199,14 @@ fn first() {
 // The host uses the ticket until its call is over, which nobody waits for.
 fn left() {
     print(await limited(5, fn() {
-        let ticket = Ticket(u32(7))
+        let ticket = Tickets.Ticket(u32(7))
         print("number {await ticket.number(after: u32(3))}")
         defer { print("the work is over") }
         await ticket.number(after: u32(9))
     }))
     await Waiter.rest(u32(10))
     // As much if that is of the code around the work, which goes on.
-    let ticket = Ticket(u32(8))
+    let ticket = Tickets.Ticket(u32(8))
     let number = within 5 { await ticket.number(after: u32(9)) } else { u32(0) }
     print("number {number}")
     print("number {await ticket.number(after: u32(1))}")

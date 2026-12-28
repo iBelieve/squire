@@ -197,7 +197,7 @@ fn long_code(kind: ExprKind, depth: Int) -> Str {
         .If { cond, then, otherwise } => "if {cond.head(depth)} {block(then, depth)}{match otherwise { Some(value) => " else {value.code(depth)}", None => "" }}",
         .IfAll { all: Expr { kind: .Timed { limit, cleanup, body }, .. }, otherwise } => {
             let rest = match cleanup { Some(time) => ", cleanup: {time.head(depth)}", None => "" }
-            "within {limit.head(depth)}{rest} {block(body, depth)} else {otherwise.code(depth)}"
+            "within {limit.head(depth)}{rest} {block(body, depth)}{if otherwise.is_empty() { "" } else { " else {otherwise.code(depth)}" }}"
         }
         .IfAll { all, otherwise } => {
             let (asked, then) = conditions(all, depth).unwrap_or(([], [Stmt { at: all.at, end: all.at.line, public: false, kind: .Expr(all) }]))

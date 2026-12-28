@@ -53,7 +53,7 @@ extern "C" fn handle_exception(kind: u64, frame: &mut TrapFrame) {
             let esr = read_sysreg!(esr_el1);
             let far = read_sysreg!(far_el1);
             let ec = (esr >> 26) & 0x3f;
-            if crate::mmu::is_stack_guard(far as usize) && matches!(ec, 0x24 | 0x25) {
+            if crate::cores::is_stack_guard(far as usize) && matches!(ec, 0x24 | 0x25) {
                 panic!("kernel stack overflow at {:#x} (FAR {far:#x})", frame.elr);
             }
             // Native code raises WebAssembly traps with undefined

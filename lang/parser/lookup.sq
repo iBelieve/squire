@@ -6,6 +6,7 @@ use @/generic/Use
 use @/known/{Body, TypeInfo}
 use @/literals/UnknownResult
 use @/own/{collection, moved_error}
+use @/qualified/interface_type
 use @/scope/{Local, own_name}
 use @/tree/{Arg, CaseName}
 use @/types/{NEVER, Scheme, Ty}
@@ -229,12 +230,19 @@ fn Checker.with_fresh_types(self, scheme: Scheme, name: Str, how: Use) -> Ty {
 
 // Enums' cases.
 
-/// If an enum has a case named `name`, which is not defined, how to write that.
+/// If an enum has a case named `name`, which is not defined, or an interface a type, how to
+/// write that.
 pub fn Checker.as_a_case(self, name: Str) -> Str {
     match self.enums_with(name).first() {
         Some(owner) => ": the case of {own_name(owner)} is .{name}, or {own_name(owner)}.{name} where nothing says its type",
-        None => "",
+        None => self.as_a_type(name).unwrap_or(""),
     }
+}
+
+/// If interfaces have a type named `name`, how to write that.
+pub fn Checker.as_a_type(self, name: Str) -> Option<Str> {
+    let of = self.known.types.iter().filter(fn(ty) { interface_type(ty.0).map(fn(parts) { parts.1 }) == Some(name) }).map(fn(ty) { ty.0 }).to_list().sort()
+    if of.len() == 0 { None } else { Some(": an interface's type goes by both names, {of.join(" or ")}") }
 }
 
 /// The enums that have a case named `name`, by name.

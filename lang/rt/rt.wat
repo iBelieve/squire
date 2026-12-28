@@ -218,12 +218,13 @@
   (tag $fail (param (ref null $bytes)))
 
   ;; What the program owes a drop to later (`../parser/dropping.sq`,
-  ;; `Owed`): each list and its length. Fields a call replaced (the running
-  ;; task's: each task keeps its own), what globals held before, with
-  ;; fields replaced while other calls wait, and what a drop has left to
-  ;; drop; and the first failure of that drop.
+  ;; `OwedList`): each list and its length. What its owner is done with
+  ;; while something still uses it, and what a drop has left to drop; and
+  ;; the first failure of that drop.
   (global $owed_unowned (mut (ref null $owed_list)) (ref.null $owed_list))
   (global $owed_unowned_len (mut i32) (i32.const 0))
+  ;; Only the seed (`../parser/seed.wasm`) uses these two: it is from when
+  ;; what globals held dropped at the end. They go with the next seed.
   (global $owed_retired (mut (ref null $owed_list)) (ref.null $owed_list))
   (global $owed_retired_len (mut i32) (i32.const 0))
   (global $owed_work (mut (ref null $owed_list)) (ref.null $owed_list))
@@ -247,7 +248,7 @@
   (data $d_reading "this Stream is being read")
   (data $d_writer_failed "this Stream's writer failed")
   (data $d_waiting "every task is waiting, and nothing will wake them")
-  (data $d_no_start "a task cannot start here: tasks run only while a call of an async export does")
+  (data $d_no_start "a task cannot start here: only a call of an async export can start one")
   (data $d_limit "a time limit is 0 or more")
   (data $d_in " in ")
   (data $d_div0 "division by zero")
@@ -2141,7 +2142,7 @@
   ;; running one waits.
   (func $start (param $f anyref) (param $run funcref) (result (ref null $task))
     (if (ref.is_null (global.get $current))
-      (then (throw $fail (array.new_data $bytes $d_no_start (i32.const 0) (i32.const 77)))))
+      (then (throw $fail (array.new_data $bytes $d_no_start (i32.const 0) (i32.const 70)))))
     (call $start_in (global.get $call) (local.get $f) (local.get $run)))
 
   ;; `$start`, as a task of the call `c`.

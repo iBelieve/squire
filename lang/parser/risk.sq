@@ -13,10 +13,17 @@
 // a function count as its code. A `while true` is no choice, and what a `requires` or an
 // `ensures` asks is none either: no test takes the way where one is false.
 //
-// Its branches are its complexity, but with each `match` as 1, whatever its arms. (CRAP
-// proper adds the complexity there too.) A match on an enum names each of its cases, so a
-// flat one over a large enum can have 40 arms and be as simple as code gets: nothing would be
-// better for splitting it. Each arm still needs a test, as it counts in the complexity.
+// A match that only says what each case is, such as one from the cases of one enum to those
+// of another, is a table: a test of each arm would only say the table again. Its arms have
+// no guards, and each gives a literal, a name, a field, or a case, record, tuple, list or
+// string made of these, maybe with its numbers converted. So it is 1 in the complexity,
+// whatever its arms, and goes one way, which a test takes with any of them.
+//
+// A function's branches are its complexity, but with every `match` as 1. (CRAP proper adds
+// the complexity there too.) A match on an enum names each of its cases, so a flat one over a
+// large enum can have 40 arms and be as simple as code gets: nothing would be better for
+// splitting it. Where its arms do something, each still needs a test, as it counts in the
+// complexity.
 //
 // A function with comptime parameters is its copies together: a way is taken if it is in any
 // of them, whatever types and values that one is for, and what a `comptime for` gives each
@@ -31,6 +38,7 @@ use @/rules/is_check
 use @/run_code/{FITS, FITS_NOT, IN, PAST, arm_taken, guard_fails}
 use @/run_session/Went
 use @/scope/own_name
+use @/tables/is_plain
 use @/tree/{Expr, ExprKind, Function, Stmt}
 use @/walk/{Node, stmts}
 
@@ -68,7 +76,12 @@ record Choice {
     /// Whether it is one of the function's branches: not a match's arm after its first.
     is_branch: Bool,
     ways: List<Way>,
+    /// If it is an arm of a match: which match's.
+    arm: Option<OfMatch>,
 }
+
+/// The match that an arm is of, and whether the arm only says what its case is.
+record OfMatch { at: Pos, is_plain: Bool }
 
 /// One of the ways it can go.
 record Way {
@@ -141,7 +154,7 @@ fn Function.only_fails(self) -> Bool {
 /// Its choices: for each in any of its copies, one.
 fn Written.choices(self) -> List<Choice> {
     if !self.def.is_comptime() || self.runs.len() == 0 {
-        return choices_in(stmts(self.def.body))
+        return plain_as_one(choices_in(stmts(self.def.body)))
     }
     var found: List<Choice> = []
     var places: Map<(Pos, Str), Int> = Map()
@@ -156,13 +169,41 @@ fn Written.choices(self) -> List<Choice> {
             }
         }
     }
+    plain_as_one(found)
+}
+
+/// The choices, but with the arms of each match that only says what each case is as one. In a
+/// function with comptime parameters, it has to in every copy.
+fn plain_as_one(choices: List<Choice>) -> List<Choice> {
+    var others: Set<Pos> = Set()
+    for choice in choices {
+        if let Some(OfMatch { at, is_plain: false }) = choice.arm {
+            others.insert(at)
+        }
+    }
+    var found: List<Choice> = []
+    var places: Map<Pos, Int> = Map()
+    for choice in choices {
+        let of = match choice.arm { Some(arm) if !others.contains(arm.at) => arm.at, _ => { found.push(choice); continue } }
+        let taken = choice.ways[0].taken
+        if let Some(i) = places.get(of) {
+            found[i] = found[i].with(choice)
+        } else {
+            places.insert(of, found.len())
+            found.push(Choice { at: of, is_branch: true, ways: [Way { taken, what: "the match" }], arm: None })
+        }
+    }
     found
 }
 
 /// It and the same choice in another copy.
 fn Choice.with(self, other: Choice) -> Choice {
     let ways = self.ways.iter().zip(other.ways).map(fn(both) { Way { taken: both.0.taken + both.1.taken, ..both.0 } }).to_list()
-    Choice { ways, ..self }
+    let arm = match (self.arm, other.arm) {
+        (Some(one), Some(two)) => Some(OfMatch { at: one.at, is_plain: one.is_plain && two.is_plain }),
+        _ => None,
+    }
+    Choice { ways, arm, ..self }
 }
 
 fn risk_of(written: Written, went: Went) -> Risk {
@@ -234,7 +275,7 @@ fn choices_in(nodes: List<Node>) -> List<Choice> {
 }
 
 fn Expr.choice(self, at: Pos, ways: List<(Int, Str)>) -> Choice {
-    Choice { at, is_branch: true, ways: ways.iter().map(fn(way) { Way { taken: [(self.note.number, way.0)], what: way.1 } }).to_list() }
+    Choice { at, is_branch: true, arm: None, ways: ways.iter().map(fn(way) { Way { taken: [(self.note.number, way.0)], what: way.1 } }).to_list() }
 }
 
 /// Those of the expression itself.
@@ -243,7 +284,8 @@ fn Expr.choices(self) -> List<Choice> {
     if let .Match { arms, form: .Match, .. } = kind {
         var found: List<Choice> = []
         for (i, arm) in arms.iter().enumerate() {
-            found.push(Choice { is_branch: i == 0, ..self.choice(arm.at, [(arm_taken(i), "the arm")]) })
+            let of = Some(OfMatch { at: self.at, is_plain: is_plain(arm) })
+            found.push(Choice { is_branch: i == 0, arm: of, ..self.choice(arm.at, [(arm_taken(i), "the arm")]) })
             if let Some(guard) = arm.guard {
                 found.push(self.choice(guard.at, [(guard_fails(i), "the arm's guard being false")]))
             }

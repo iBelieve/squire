@@ -58,7 +58,7 @@ print(limited(-1, fn() { 1 }))
 fn __wait(ns: Int) {
     for _ in 0..ns { await yield_now() }
 }
-within 5, cleanup: -1 { await yield_now() } else {}
+within 5, cleanup: -1 { await yield_now() }
 ---
 // Its limit and the time that its cleanup may take are worked out first, and can wait themselves.
 fn __wait(ns: Int) {
@@ -81,3 +81,21 @@ fn cleans() {
 for time in [9, 0] {
     within await soon(3), cleanup: await soon(time) { await cleans() } else { print("over") }
 }
+---
+// Without an else, it goes on after the code, done or not.
+fn __wait(ns: Int) {
+    for _ in 0..ns { await yield_now() }
+}
+
+fn counts(to: Int) -> Int {
+    var n = 0
+    within 5 {
+        while n < to {
+            await yield_now()
+            n += 1
+        }
+        print("done")
+    }
+    n
+}
+print(await counts(3), await counts(1000) < 1000)

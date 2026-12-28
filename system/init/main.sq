@@ -111,7 +111,7 @@ fn count(step: Result<Nil, Str>) -> Int {
 // The components init has. Each is loaded or fused (and compiled) once,
 // however many instances and graphs use it.
 resource Components {
-    var all: List<Component>,
+    var all: List<Kernel.Component>,
     // Where each is in `all`, by its file and those of its plugs.
     var made: Map<Str, Int>,
 }
@@ -134,20 +134,20 @@ fn Components.get(self, path: Str, plugs: List<Str>) -> Result<Int, Str> {
     }
 }
 
-fn load(path: Str) -> Result<Component, Str> {
-    match Component.load(path) {
+fn load(path: Str) -> Result<Kernel.Component, Str> {
+    match Kernel.Component.load(path) {
         Ok(component) => Ok(component),
         Err(e) => Err("cannot load {path}: {e}"),
     }
 }
 
-fn Components.fuse(self, path: Str, plugs: List<Str>) -> Result<Component, Str> {
+fn Components.fuse(self, path: Str, plugs: List<Str>) -> Result<Kernel.Component, Str> {
     let socket = self.get(path, [])?
     var parts = []
     for plug in plugs {
         parts.push(self.all[self.get(plug, [])?].share()?)
     }
-    match Component.compose(self.all[socket], parts) {
+    match Kernel.Component.compose(self.all[socket], parts) {
         Ok(fused) => Ok(fused),
         Err(e) => Err("cannot compose: {e}"),
     }
@@ -161,7 +161,7 @@ resource System {
 // An instance the graph started, or its empty place.
 resource Place {
     name: Str,
-    instance: Instance,
+    instance: Kernel.Instance,
 }
 
 // Start the instance that `setup` describes: whether it is there, and not
@@ -178,10 +178,10 @@ fn System.start(self, setup: Setup, components: Components) -> Result<Bool, Str>
             Ok(provider) => provider,
             Err(e) => return Err("{why}: {e}"),
         }
-        linked.push(Link { name: import_name, provider })
+        linked.push(Kernel.Link { name: import_name, provider })
     }
-    let on_trap = if setup.restart { OnTrap.Restart } else { OnTrap.Stop }
-    let (instance, started) = match Instance.start(name, components.all[index], linked, on_trap) {
+    let on_trap = if setup.restarts() { Kernel.OnTrap.Restart } else { Kernel.OnTrap.Stop }
+    let (instance, started) = match Kernel.Instance.start(name, components.all[index], linked, on_trap) {
         Ok(made) => made,
         Err(e) => return Err("{why}: {e}"),
     }
@@ -233,7 +233,7 @@ fn System.run(self, call: Run) -> Result<Nil, Str> {
 }
 
 // Who provides what `link` links, for the kernel.
-fn System.provider(self, link: Wire) -> Result<Provider, Str> {
+fn System.provider(self, link: Wire) -> Result<Kernel.Provider, Str> {
     match link.from {
         .Kernel => Ok(.BuiltIn),
         .Device(device) => Ok(.Device(device)),
@@ -265,7 +265,7 @@ fn System.place(self, name: Str) -> Result<Int, Str> {
 }
 
 fn started_line(setup: Setup) -> Str {
-    let restarts = if setup.restart { " (restarts if it traps)" } else { "" }
+    let restarts = if setup.restarts() { " (restarts if it traps)" } else { "" }
     if setup.link.len() == 0 {
         return "started {setup.name}{restarts}, with no links"
     }
@@ -404,7 +404,8 @@ test "init does what the graph says, in order" {
         "load b.wasm",
         "compose a.wasm+b.wasm",
         "imports a.wasm+b.wasm",
-        "start y = a.wasm+b.wasm, test:a/device <- x, squire:console/console@0.1.0 <- nothing",
+        // It runs in the background, so it restarts.
+        "start y = a.wasm+b.wasm, test:a/device <- x, squire:console/console@0.1.0 <- nothing, restart",
         "spawn y a key\nanother",
         "run y",
     ])

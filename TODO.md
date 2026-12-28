@@ -184,7 +184,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Stop the work that another component does for a call once its caller is stopped. The caller does not wait for it, but it carries on, for nobody: a request that `squire:net/Http` gave up on can have a socket for a while after its place is free.
 - Tell a component with `use every` when a provider comes or goes. It asks again with `providers()` for now, and the providers it can have are those of the graph.
 - Let `use every` have a provider in a closure, and two of one list in one call: each is a resource, so a closure cannot use `disks[0]`, and `copy(disks[0], disks[1])` is an error.
-- Let a component use an interface that hands out resources and serve it too. Squire cannot tell the two types of one name apart, so no component can stand between a file system and the programs that use it.
+- Let a component use an interface that hands out resources and serve it too. In WIT, both sides' types are the same ones, and Squire takes them for one, so no component can stand between a file system and the programs that use it.
 - Read data files with `from_sqd` in the REPL, too. Only files and packages can.
 - Hold the prelude and the reader of data files (`lang/src/sqd.sq`) to the limits on CRAP scores and repeats, as `squire test` and `squire check` hold other code. Rust's tests cover them, and they do not measure which ways they go.
 - Give a program's code outside functions a CRAP score. Tests do not run it, so nothing says that it is risky.
@@ -198,7 +198,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a type keep fields to its own file. Every field is for all to use now, so `squire api` shows a class's inner state too.
 - Make reading and writing a list's items cheaper. Each time, Wasmtime works out how big the whole array is, with three checks for overflow. That needs a patch in our fork.
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
-- Drop what a global held as soon as it gets a new value. Now a resource waits for the call that replaced it to end, so a call that never ends keeps them all. A field's old value drops at once. The REPL has to keep it until its input is done, to put it back if that fails.
 - Wait with giving a resource away to another component until nothing uses it. When one task passes on a handle that another uses in a call, or that a call still uses which `within` or `first_of` stopped waiting for, the component model ends the program.
 - Notice code that takes a second lock in a function it was passed as a value or gets from a field. The checker follows only calls it knows by name. Two tasks that do this can wait for each other forever.
 - Refuse a condition of `await until` that changes something. Other tasks that wait do not hear of the change.
@@ -207,6 +206,9 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Say why a variable of a `fake` cannot use a top-level `let` of the file: it is set before them, since they can call the fake. The error only says that the `let` is not defined, or has no value yet.
 - Give `U8x16` more to do, each once some code needs it: writing 16 bytes into Bytes, arithmetic, picking bytes by a table, comparing with another `U8x16`, and wider parts such as four U32s. Checksums, ciphers and drawing need those. It only searches now.
 - Use `U8x16` where the prelude and the compiler's lexer search text one byte at a time (`byte_find`, comments, names), once the seed knows the type. Measure it on a Raspberry Pi too: the numbers so far are from x86.
+- Let a contract pass a record or an enum of another package's interface, as it can a resource. It has to define its own now.
+- Let a call lend a resource inside a list or a record.
+- End the loan of a shared buffer when its caller cancels the call. The callee can use it until its call ends now, even if the caller gave the buffer to another component since.
 
 ## System
 
@@ -216,11 +218,14 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Keep the last known time on the disk, and start from it on a machine without a real-time clock, as Linux does. Until a time server answers, files have no dates and certificates cannot be checked.
 - Correct a clock that is a little off by running it slower or faster for a while, as Linux does. It jumps now, maybe back.
 - Show times in the user's time zone. `ls` shows UTC.
+- Egress: start it again if it traps. It would come back without the hosts it was allowed, which init tells it once, in a `run` before anything uses it, so it stays stopped now.
 - Egress: check the labels of the data a program sends, once there are any. It only checks the host now.
 - TLS (`lib/tls`): take up earlier sessions again (tickets). Every connection does a whole handshake now.
 - TLS (`lib/x509`): ask whether a certificate was revoked. Nothing does now, so one that its owner reported as stolen counts until it expires.
 - Secrets: measure on a Raspberry Pi 4 whether `squire test --timing` misses something: Valgrind sees branches and addresses, but not an instruction that takes longer for some numbers. ARM promises that for multiplication only where the processor has a mode for it (DIT), and the Pi's Cortex-A72 has none.
 - Ciphers (`lib/crypto`): use the processor's own AES instructions. AES-GCM takes 20 to 40 ms for 1 MiB on a PC, four times as long as ChaCha20-Poly1305, and WebAssembly has no way to reach them.
+- Use the Raspberry Pi 4's other three cores. Its firmware has no PSCI: they wait in a loop for an address to start at (`spin-table` in the device tree). The kernel runs on one there.
+- Use more than 8 cores. The kernel drives a GICv2, which has no more; machines with more have a GICv3, which needs a driver of its own (`kernel/src/gic.rs`).
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
 - Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.
@@ -231,12 +236,10 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## The network stack (`components/netstack`)
 
-- Run between calls in the kernel too. The stack has tasks of its own for that, but the kernel runs a component only while a call to it is open (`crates/link/src/serve.rs`), such as the SSH server's, which waits for connections. Without one, what got lost is sent again, and a ping answered, only at the next call.
 - Speak IPv6.
 
 ## The shell and SSH
 
-- Restart the SSH server if it traps. It stays stopped now.
 - Copy files from and to the apps' zones with `scp` and `sftp`. They reach only the user's and the system's.
 - Keep the times and permissions of copied files (`scp -p`). The store cannot be told a time, and has no permissions.
 - Compile a program that one login runs without holding up the shells of the others.

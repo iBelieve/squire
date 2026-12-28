@@ -8,8 +8,8 @@ var count: U32 = u32(0)
 Console.print("started")
 Host.nothing()
 
-fn make_all() -> All {
-    All {
+fn make_all() -> Types.All {
+    Types.All {
         yes: true,
         tiny: s8(-5),
         byte: u8(200),
@@ -30,35 +30,35 @@ fn make_all() -> All {
         color: .Green,
         shapes: [.Circle(0.5), .Square(u64(1) << u64(40)), .Named("tri"), .Dot, .Slab { wide: u32(9), tall: u8(2), note: None, area: 18.0 }, .Small { side: u16(3) }],
         nested: [[s16(1), s16(-2)], [], [s16(3)]],
-        smalls: [Small { byte: u8(1), short: s16(-1) }, Small { byte: u8(255), short: s16(32767) }],
+        smalls: [Types.Small { byte: u8(1), short: s16(-1) }, Types.Small { byte: u8(255), short: s16(32767) }],
         deep: Some(None),
         unit: Ok(nil),
         pair: (u8(250), -0.25),
         pairs: [("a", Some(-1)), ("", None)],
-        either: Ok(('ß', Small { byte: u8(4), short: s16(-4) })),
+        either: Ok(('ß', Types.Small { byte: u8(4), short: s16(-4) })),
     }
 }
 
-fn take_all(x: All) -> All {
+fn take_all(x: Types.All) -> Types.All {
     count += u32(1)
     print("take_all got {x}")
     let back = Host.echo_all(x)
     print("the host gave back {back}")
     print("the same: {back == x}")
-    let other = All { maybe: None, outcome: Ok("fine"), deep: Some(Some(u8(9))), unit: Err(nil), either: Err((true, false)), ..back }
+    let other = Types.All { maybe: None, outcome: Ok("fine"), deep: Some(Some(u8(9))), unit: Err(nil), either: Err((true, false)), ..back }
     print("another {Host.echo_all(other)}")
     // The compiled glue copies eight bytes at a time, then the rest.
     let letters = "abcdefghijklmnopqrs"
     var longer = bytes(0)
     for n in 0..20 {
-        let raw = Host.echo_all(All { raw: longer, ..x }).raw
+        let raw = Host.echo_all(Types.All { raw: longer, ..x }).raw
         print("{n} bytes: {raw} {Host.echo_names([letters.byte_slice(start: 0, end: n)])}")
         longer = longer + bytes([u8(200 + n)])
     }
     back
 }
 
-fn make_shape(i: U8) -> Shape {
+fn make_shape(i: U8) -> Types.Shape {
     match int(i) {
         0 => .Circle(-1.5),
         1 => .Square(u64(0xffff_ffff_ffff_ffff)),
@@ -70,23 +70,23 @@ fn make_shape(i: U8) -> Shape {
     }
 }
 
-fn take_shape(s: Shape) -> Shape {
+fn take_shape(s: Types.Shape) -> Types.Shape {
     count += u32(1)
     let back = Host.echo_shape(s)
     print("take_shape {s} -> {back}")
     back
 }
 
-fn take_many(a: U8, b: Float, c: Option<Float>, d: Shape, e: Char, f: Bool) -> U32 {
+fn take_many(a: U8, b: Float, c: Option<Float>, d: Types.Shape, e: Char, f: Bool) -> U32 {
     count += u32(1)
     let n = Host.many(a, b, c, d, e, f)
     print("take_many {a} {b} {c} {d} {e} {f} -> {n}")
     n
 }
 
-fn take_color(c: Color) -> Color {
+fn take_color(c: Types.Color) -> Types.Color {
     let back = Host.echo_color(c)
-    print("take_color {c} -> {back}, {back.index()} of {Color.cases()}")
+    print("take_color {c} -> {back}, {back.index()} of {Types.Color.cases()}")
     back
 }
 
@@ -107,7 +107,7 @@ fn take_s8(x: S8) -> S8 {
     print("take_s8 {x} -> {back}")
     // Many items at a time, then the rest, of each size.
     for n in 0..20 {
-        let sent = Numbers {
+        let sent = Types.Numbers {
             s8s: (0..n).iter().map(fn(i) { s8(i * 13 - 128) }).to_list(),
             u16s: (0..n).iter().map(fn(i) { u16(65535 - i * 257) }).to_list(),
             s16s: (0..n).iter().map(fn(i) { s16(i * 3000 - 32768) }).to_list(),
