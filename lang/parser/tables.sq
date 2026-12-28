@@ -1,0 +1,120 @@
+// Matches that only say what each case is, such as one from the cases of one enum to those of
+// another: a table. No arm has a guard, and each gives a value that is only put together.
+//
+// Tests need not take each arm of one (risk.sq), so what is likely to be wrong in it is an
+// error here: an arm that was copied, and whose result was not changed. So two arms with the
+// same result have to be one, `.A | .B => 1`, which says that it is meant. That is asked only
+// where they can be one: they bind the same names, of the same types, and no arm between them
+// takes a value that the one that moves would. A `_` arm is for what the others leave out, so
+// one before it may say the same.
+use @/consts/CONVERSIONS
+use @/items/{Item, Items}
+use @/package/Problem
+use @/tree/{Arm, Expr, FieldPattern, Pattern, Stmt}
+use @/types/Ty
+use @/walk/{each_node, stmts}
+
+/// Whether the arm only says what its case is.
+pub fn is_plain(arm: Arm) -> Bool { arm.guard is None && arm.body.is_plain() }
+
+/// Whether it is only a value, put together from others: nothing in it is worked out but
+/// conversions.
+fn Expr.is_plain(self) -> Bool {
+    match self.runs() {
+        .Nil | .Bool(_) | .Int(_) | .Float(_) | .Char(_) | .Str(_) | .Case(_) | .Var(_) | .Argument(_) => true,
+        .Negative(inner) => inner.kind is .Int(_) | .Float(_),
+        .Field { base, .. } => base.is_plain(),
+        .List(items) | .Tuple(items) => items.iter().all(Expr.is_plain),
+        .Interp(parts) => parts.iter().all(fn(part) { match part { .Text(_) => true, .Code(code) => code.is_plain() } }),
+        .Record { fields, base, .. } => {
+            let from_plain = match base { Some(from) => from.is_plain(), None => true }
+            from_plain && fields.iter().all(fn(field) { field.value.is_plain() })
+        }
+        .Call { callee, args } => {
+            let makes = match callee.kind {
+                .Case(_) => true,
+                .Var(name) => !name.is_local && CONVERSIONS.contains(name.means),
+                _ => false,
+            }
+            makes && args.iter().all(fn(arg) { arg.value.is_plain() })
+        }
+        .Block(body) => body.len() == 1 && match body[0].kind { .Expr(only) => only.is_plain(), _ => false },
+        _ => false,
+    }
+}
+
+/// The error for each arm of a table in `program` that could be one with an arm before it. Of
+/// a function with comptime parameters, that goes by how it is written, not by its copies: two
+/// arms may give the same in only some of those.
+pub fn same_arms(program: List<Stmt>) -> List<Problem> {
+    var found: List<Problem> = []
+    let written = program.iter().filter(fn(stmt) { match stmt.kind { .Fn(def) => !def.is_copy(), _ => true } }).to_list()
+    each_node(stmts(written), into_functions: true, fn(node) {
+        if let .Expr(expr) = node and let .Match { arms, form: .Match, .. } = expr.runs() and arms.iter().all(is_plain) {
+            found.push_all(same_in(arms))
+        }
+    })
+    found
+}
+
+fn same_in(arms: List<Arm>) -> List<Problem> {
+    let results = arms.iter().map(fn(arm) { Gives.of(arm) }).to_list()
+    var found: List<Problem> = []
+    for (i, arm) in arms.iter().enumerate() {
+        if let Some(same) = (0..i).iter().find(fn(k) { results[k].is_same(results[i]) && can_join(arms, first: k, second: i) }) {
+            let one = "{arms[same].pattern.code()} | {arm.pattern.code()}"
+            let message = "this arm gives the same as the one on line {arms[same].at.line}: change the one that is wrong, or if both are right, make them one arm, {one} => ..."
+            found.push(Problem { at: arm.at, message, is_syntax: false })
+        }
+    }
+    found
+}
+
+/// What an arm gives: its code, and the names that its pattern binds and the types of the
+/// variables it uses, as two arms can be one only if these are the same.
+record Gives { names: List<Str>, code: List<Item>, types: List<Option<Ty>> }
+
+/// Whether it is plain that both arms give the same. (Code that is not checked, as it has
+/// comptime parameters, does not have its types.)
+fn Gives.is_same(self, other: Gives) -> Bool { self == other && (self.names.len() == 0 || !self.types.contains(None)) }
+
+fn Gives.of(arm: Arm) -> Gives {
+    let items = Items.new(Map())
+    items.stmt(.Expr(arm.body))
+    var types: List<Option<Ty>> = []
+    each_node([.Expr(arm.body)], into_functions: false, fn(node) {
+        if let .Expr(expr) = node and (expr.kind is .Var(_) | .Argument(_)) {
+            types.push(expr.note.ty)
+        }
+    })
+    Gives { names: arm.pattern.texts().sort(), code: list(items.all), types }
+}
+
+/// Whether two arms can be one, where the first is or where the second is: neither is for any
+/// value, and one of them takes no value that an arm between them does.
+fn can_join(arms: List<Arm>, first: Int, second: Int) -> Bool {
+    let moves = fn(i: Int) { (first + 1..second).iter().all(fn(k) { arms[i].pattern.is_apart(arms[k].pattern) }) }
+    !arms[first].pattern.is_any() && !arms[second].pattern.is_any() && (moves(first) || moves(second))
+}
+
+fn Pattern.is_any(self) -> Bool { self is .Any | .Bind(_) }
+
+/// Whether it is plain that no value fits both.
+fn Pattern.is_apart(self, other: Pattern) -> Bool {
+    match (self, other) {
+        (.Or(either), _) => either.iter().all(fn(one) { one.is_apart(other) }),
+        (_, .Or(either)) => either.iter().all(fn(one) { self.is_apart(one) }),
+        (.Str(a), .Str(b)) => a != b,
+        (.Bool(a), .Bool(b)) => a != b,
+        (.Tuple(a), .Tuple(b)) => a.iter().zip(b).any(fn(both) { both.0.is_apart(both.1) }),
+        (.Case { case: a, inner: Some(x) }, .Case { case: b, inner: Some(y) }) => a.name != b.name || x.is_apart(y),
+        (.Case { case: a, .. }, .Case { case: b, .. }) => a.name != b.name,
+        (.Fields { maker: a, fields, .. }, .Fields { maker: b, fields: others, .. }) => a.own_name() != b.own_name() || fields_apart(some: fields, others),
+        (.Case { case, .. }, .Fields { maker, .. }) | (.Fields { maker, .. }, .Case { case, .. }) => case.name != maker.own_name(),
+        _ => match (self.numbers(), other.numbers()) { (Some(a), Some(b)) => a.is_apart(b), _ => false },
+    }
+}
+
+fn fields_apart(some: List<FieldPattern>, others: List<FieldPattern>) -> Bool {
+    some.iter().any(fn(a) { others.iter().any(fn(b) { a.name == b.name && a.pattern.is_apart(b.pattern) }) })
+}

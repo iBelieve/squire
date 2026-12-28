@@ -662,6 +662,20 @@ const CODES: List<Code> = [
         ],
     },
     Code {
+        name: "same-arms",
+        title: "two arms of a match that give the same",
+        patterns: ["this arm gives the same as the one on line"],
+        explain: [
+            "In a match that only says what each case is, with no guards and nothing worked out in its",
+            "arms, two arms that give the same are likely a copy whose result was not changed. Change",
+            "the one that is wrong, or if both are right, make them one arm, which says so. An arm may",
+            "give the same as a last _ arm, and as one that it cannot join: one that binds other names,",
+            "or values of another type.",
+            "",
+            r"match kind { .Row | .Line => 1, .Text(_) => 2 }   // not: .Row => 1, .Line => 1",
+        ],
+    },
+    Code {
         name: "frozen-list",
         title: "a list changed through a name that cannot change it",
         patterns: ["in it cannot change", "so neither does the"],
