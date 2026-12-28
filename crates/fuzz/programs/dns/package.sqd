@@ -1,0 +1,5 @@
+// Reads the answers of DNS and time servers, and host names (lib/dns and
+// components/time).
+package: "squire:fuzz-dns@0.1.0"
+
+library dns { path: "../../../../lib/dns" }

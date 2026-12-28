@@ -1,0 +1,121 @@
+// A server that has the right keys, as anyone's has, but sends what the input says.
+// The first byte says how far all is well before that:
+//
+//  0  not at all: the input is what comes over the network
+//  1  the ServerHello is good, and one of the messages after that is changed
+//  2  the handshake is done
+//
+// In the last two, more records follow, each with its kind and data.
+use @/feed/Feed
+use dns/Host
+use tls/{Cipher, Server, Session, toy_crypto}
+use x509/toy_trust
+
+const NOW = 1_800_000_000
+
+const HANDSHAKE = 22
+const DATA = 23
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    let feed = Feed(args[0])
+    let how = feed.byte()
+    let cipher = Cipher.cases()[how / 4 % 3]
+    let random = bytes((0..256).iter().map(fn(i) { u8(i) }).to_list())
+    let session = Session.start(Host.parse("a.test")?, NOW, random, toy_crypto(), toy_trust())?
+    let server = Server("a.test", cipher)
+    server.asks = how >= 128
+    match how % 4 {
+        0 => {
+            let sent = feed.rest()
+            let size = how / 4 + 1
+            for part in sent.chunks(size) { if !take_in(session, part) { break } }
+            assert(!session.is_open(), "a handshake without the server's keys")
+        }
+        1 => {
+            server.incoming = session.outgoing()
+            let Some((_, hello)) = server.next_record() else { return Err("no ClientHello") }
+            let is_changed = hand_shake(session, server, hello, feed)
+            assert(!is_changed || !session.is_open(), "a changed handshake")
+            send_records(session, server, feed)
+        }
+        _ => {
+            session.take_in(server.answer(session.outgoing()).ok_or("no answer")?)?
+            assert(session.is_open(), "the handshake is done")
+            let _ = server.answer(session.outgoing())
+            send_records(session, server, feed)
+        }
+    }
+    Ok(nil)
+}
+
+/// Whether the session goes on after `part`.
+fn take_in(session: Session, part: Bytes) -> Bool {
+    let result = session.take_in(part)
+    let answer = session.outgoing()
+    // An alert, new keys and the like: a server cannot make it send much.
+    assert(answer.len() <= 2000 + part.len() * 16, "{answer.len()} bytes in answer to {part.len()}")
+    if result is Err(_) {
+        assert(session.take_in(bytes("more")) is Err(_), "it is over")
+        return false
+    }
+    let _ = session.read()
+    true
+}
+
+/// The server's messages from the ServerHello on, one of them changed. The server
+/// counts the change as said, so that what comes after fits. Gives whether there
+/// was one.
+fn hand_shake(session: Session, server: Server, hello: Bytes, feed: Feed) -> Bool {
+    let which = feed.byte() % 6
+    let first = server.hello(hello)
+    let good = plain(first)
+    if !take_in(session, if which == 0 { changed(good, feed) } else { good }) { return true }
+    let steps: List<sync fn() -> Bytes> = [
+        fn() { server.extensions() },
+        fn() { if server.asks { server.request() } else { bytes(0) } },
+        fn() { server.certificate() },
+        fn() { server.proof() },
+        fn() { server.finished() },
+    ]
+    var is_changed = false
+    for (i, step) in steps.iter().enumerate() {
+        let before = bytes(server.messages)
+        let message = step()
+        var said = message
+        if i + 1 == which {
+            said = changed(message, feed)
+            is_changed = said != message
+            server.messages = before + said
+        }
+        for part in said.chunks(16384) {
+            if !take_in(session, server.seal(HANDSHAKE, part)) { return true }
+        }
+    }
+    server.open()
+    let _ = server.answer(session.outgoing())
+    // What the server signs and how it ends the handshake can only be one thing. Another
+    // message may say more than usual.
+    is_changed && which >= 4
+}
+
+fn plain(message: Bytes) -> Bytes {
+    bytes([u8(HANDSHAKE), 3, 3, u8(message.len() >> 8), u8(message.len() & 255)]) + message
+}
+
+fn send_records(session: Session, server: Server, feed: Feed) {
+    while !feed.is_over() {
+        let kind = feed.byte()
+        let data = feed.part()
+        let count = if kind >= 128 { feed.byte() + 1 } else { 1 }
+        for _ in 0..count {
+            if !take_in(session, server.seal(max(kind % 128, 1), data)) { return nil }
+        }
+    }
+}
+
+/// `data` with some bytes of it replaced.
+fn changed(data: Bytes, feed: Feed) -> Bytes {
+    let at = min(feed.number(2), data.len())
+    let end = min(at + feed.byte(), data.len())
+    data[0..at] + feed.part() + data[end..data.len()]
+}

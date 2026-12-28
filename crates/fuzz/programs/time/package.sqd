@@ -1,0 +1,5 @@
+// What a time server answers (components/time, whose modules are copied here).
+package: "squire:fuzz-time@0.1.0"
+
+library dates { path: "../../../../lib/dates" }
+library dns { path: "../../../../lib/dns" }

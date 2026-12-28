@@ -1,0 +1,25 @@
+// The small messages that anyone can send who guesses a port: answers of DNS
+// servers.
+use @/feed/Feed
+use dns/{Host, answer, query}
+
+const ID = u16(0x1234)
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    let feed = Feed(args[0])
+    let reply = feed.rest()
+    for name in ["a.test", "www.example.com"] {
+        assert(query(ID, name) is Ok(_), "{name} can be asked for")
+        if let Ok(Some(found)) = answer(reply, ID, name) {
+            let count = found.addresses.len()
+            assert(count > 0 && count <= 16, "{count} addresses")
+            assert(found.addresses.iter().all(fn(one) { one.len() == 4 }), "each has 4 bytes")
+            assert(found.keep >= 0, "it is kept for {found.keep} s")
+        }
+    }
+    if let Some(text) = reply.utf8() and let Ok(host) = Host.parse(text) {
+        // It is the same host when it is read again.
+        assert_eq(Host.parse(host.show()), Ok(host))
+    }
+    Ok(nil)
+}

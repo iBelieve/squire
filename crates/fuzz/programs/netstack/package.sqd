@@ -1,0 +1,5 @@
+// The network stack (components/netstack, whose modules are copied here) on a network
+// where anyone sends what they want.
+package: "squire:fuzz-netstack@0.1.0"
+
+library sha256 { path: "../../../../lib/sha256" }

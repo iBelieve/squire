@@ -1,0 +1,49 @@
+// Takes a program's input apart. An input that ends too soon goes on with zeros,
+// so that every one means something.
+
+pub class Feed {
+    data: Bytes,
+    var at: Int,
+    invariant 0 <= at && at <= data.len()
+}
+
+/// The input as `run` gets it, in hexadecimal.
+pub fn Feed.new(text: Str) -> Feed {
+    let digit = fn(at: Int) {
+        let c = int(text.byte_at(at))
+        if c < 58 { c - 48 } else { c - 87 }
+    }
+    let data = (0..text.byte_len() / 2).iter().map(fn(i) { u8(digit(2 * i) * 16 + digit(2 * i + 1)) })
+    Feed { data: bytes(data.to_list()), at: 0 }
+}
+
+pub fn Feed.is_over(self) -> Bool { self.at == self.data.len() }
+
+pub fn Feed.byte(self) -> Int
+    ensures result >= 0 && result < 256
+{
+    if self.is_over() { return 0 }
+    self.at += 1
+    int(self.data[self.at - 1])
+}
+
+/// A number of `count` bytes.
+pub fn Feed.number(self, count: Int) -> Int
+    requires count >= 0 && count <= 4
+{
+    var number = 0
+    for _ in 0..count { number = number * 256 + self.byte() }
+    number
+}
+
+/// The next bytes: how many, in two bytes, and then those, or as many as there are.
+pub fn Feed.part(self) -> Bytes { self.take(self.number(2)) }
+
+pub fn Feed.take(self, count: Int) -> Bytes {
+    let start = self.at
+    self.at = min(start + max(count, 0), self.data.len())
+    self.data[start..self.at]
+}
+
+/// All that is left.
+pub fn Feed.rest(self) -> Bytes { self.take(self.data.len()) }

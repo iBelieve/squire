@@ -1,0 +1,63 @@
+// Certificates that a server sends. The first byte of the input says how:
+//
+//  0  one certificate, as it is
+//  1  good ones, with changes: they may only be believed if what they say of the
+//     server is as it was
+//  2  the same if every signature counts as good, to get to what is behind that
+use @/feed/Feed
+use dns/Host
+use x509/{Certificate, Draft, Trust, check_server, toy_key, toy_trust}
+
+const NOW = 1_800_000_000
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    let feed = Feed(args[0])
+    match feed.byte() % 3 {
+        0 => read(feed.rest()),
+        1 => check(feed, toy_trust(), is_strict: true)?,
+        _ => check(feed, Trust { is_signed: fn(_, _key, _message, _signature) { true }, ..toy_trust() }, is_strict: false)?,
+    }
+    Ok(nil)
+}
+
+fn read(der: Bytes) {
+    if let Some(found) = Certificate.parse(der) {
+        assert(found.body.len() < der.len(), "it is no longer than what it is in")
+        let host = Host.Name("a.test")
+        let _ = check_server([bytes(der), bytes(der)], host, NOW, toy_trust())
+    }
+}
+
+fn check(feed: Feed, trust: Trust, is_strict: Bool) -> Result<Nil, Str> {
+    let host = Host.parse("a.test")?
+    let good = [
+        Draft.server(host, issuer: "ca").to_der(),
+        Draft.authority(subject: "ca", issuer: "middle").to_der(),
+        Draft.authority(subject: "middle", issuer: "root").to_der(),
+    ]
+    assert_eq(check_server(good, host, NOW, trust).map(fn(key) { key.bits }), Ok(toy_key("a.test")))
+    var sent = list(good)
+    while !feed.is_over() {
+        let which = feed.byte()
+        if which >= 0xf0 {
+            // One more, or one again.
+            if sent.len() < 64 { sent.push(if which == 0xff { feed.part() } else { bytes(sent[which % sent.len()]) }) }
+        } else {
+            let one = which % sent.len()
+            sent[one] = changed(sent[one], feed)
+        }
+    }
+    let result = check_server(sent, host, NOW, trust)
+    if is_strict && result is Ok(_) {
+        // What was signed is the same. All of it is, as nothing else is in there.
+        assert(sent[0] == good[0], "a changed certificate is believed")
+    }
+    Ok(nil)
+}
+
+/// `data` with some bytes of it replaced.
+fn changed(data: Bytes, feed: Feed) -> Bytes {
+    let at = min(feed.number(2), data.len())
+    let end = min(at + feed.byte(), data.len())
+    data[0..at] + feed.take(feed.byte()) + data[end..data.len()]
+}

@@ -75,6 +75,8 @@ pub class Session {
     /// Received, and not whole yet: a record, and a handshake message.
     var incoming: Bytes,
     var part: Bytes,
+    /// How many bytes of `part` are taken in.
+    var taken: Int,
     /// Records to send.
     var to_send: Bytes,
     /// Data from the server that nobody has read yet.
@@ -97,8 +99,8 @@ pub fn Session.start(host: Host, now: Int, random: Bytes, crypto: Crypto, trust:
         crypto, trust, host, now, random: secret(random),
         step: .Hello, group: .X25519, private_key: secret(random[PRIVATE..PRIVATE + KEY_SIZE]),
         is_second: false, cipher: None, messages: bytes(0), latest: secret(bytes(0)), key: None, is_asked: false,
-        theirs: None, ours: None, incoming: bytes(0), part: bytes(0), to_send: bytes(0), arrived: bytes(0),
-        has_ended: false, is_closed: false, passed: 0, failure: None,
+        theirs: None, ours: None, incoming: bytes(0), part: bytes(0), taken: 0, to_send: bytes(0),
+        arrived: bytes(0), has_ended: false, is_closed: false, passed: 0, failure: None,
     }
     session.say_hello(None).map_err(fn(fault) { fault.why })?
     Ok(session)
@@ -265,15 +267,21 @@ fn Session.take_alert(self, code: Int) -> Result<Nil, Fault> {
 
 /// Take in all whole messages of `part`.
 fn Session.take_messages(self) -> Result<Nil, Fault> {
-    while self.part.len() >= 4 {
-        let size = int(self.part.u32_be(0)) & 0xff_ffff
+    while self.part.len() - self.taken >= 4 {
+        let size = int(self.part.u32_be(self.taken)) & 0xff_ffff
         if size > MAX_MESSAGE {
             return Err(malformed("message: it is too long"))
         }
-        if self.part.len() < 4 + size { break }
-        let whole = self.part[0..4 + size]
-        self.part = self.part[4 + size..self.part.len()]
+        let end = self.taken + 4 + size
+        if self.part.len() < end { break }
+        let whole = self.part[self.taken..end]
+        self.taken = end
         self.take_message(int(whole[0]), whole)?
+    }
+    // Once for all of them: thousands can come in one record.
+    if self.taken > 0 {
+        self.part = self.part[self.taken..self.part.len()]
+        self.taken = 0
     }
     Ok(nil)
 }
@@ -301,7 +309,7 @@ fn Session.take_message(self, kind: Int, whole: Bytes) -> Result<Nil, Fault> {
 /// An error if more came with the last message before new keys: it would have
 /// the wrong ones.
 fn Session.is_last(self) -> Result<Nil, Fault> {
-    if self.part.len() == 0 { Ok(nil) } else { Err(unexpected("a message with old keys")) }
+    if self.taken == self.part.len() { Ok(nil) } else { Err(unexpected("a message with old keys")) }
 }
 
 /// Send a ClientHello, with the server's cookie if this is the second.
