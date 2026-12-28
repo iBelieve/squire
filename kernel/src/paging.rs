@@ -309,7 +309,7 @@ impl<A: TableAllocator> AddressSpace<A> {
             .map_err(|(_, e)| e)
     }
 
-    /// [`Space::protect`], but an error says where it stopped as well: the
+    /// [`AddressSpace::protect`], but an error says where it stopped as well: the
     /// part of the range before that address changed, and nothing after.
     pub fn protect_as_far_as_it_can(
         &mut self,
