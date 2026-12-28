@@ -15,7 +15,12 @@ test "an interface has versions" {
 }
 
 test "devices have the kernel's names" {
-    assert_eq(device_name("dt:arm,pl011"), Some("uart"))
-    assert_eq(device_name("virtio:net"), Some("virtio-net"))
-    assert_eq(device_name("pci:8086,100e"), None)
+    assert_eq(device_name("dt:arm,pl011"), Ok("uart"))
+    assert_eq(device_name("virtio:net"), Ok("virtio-net"))
+    assert_eq(device_name("virtio:input/tablet"), Ok("virtio-input-tablet"))
+    assert_eq(device_name("pci:8086,100e"), Err("the kernel has no device for pci:8086,100e"))
+    assert_eq(device_name("virtio:net/fast"), Err("the kernel has no device for virtio:net/fast"))
+    let known = "it is one of virtio:input/keyboard, virtio:input/tablet, virtio:input/mouse"
+    assert_eq(device_name("virtio:input"), Err("virtio:input does not say which input device: {known}"))
+    assert_eq(device_name("virtio:input/pen"), Err("virtio:input/pen does not say which input device: {known}"))
 }

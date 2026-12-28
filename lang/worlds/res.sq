@@ -35,14 +35,14 @@ fn File.drop(self) {
     print("closing {self.name}")
 }
 
-var kept: Option<Tally> = None
+var kept: Option<Host.Tally> = None
 
 fn run() {
-    let t = Tally(u32(5))
+    let t = Host.Tally(u32(5))
     print("added: {t.add(u32(2))}")
-    let other = Tally(u32(10))
+    let other = Host.Tally(u32(10))
     print("absorbed: {t.absorb(other)}")
-    print("peeked: {Tally.peek(t)}")
+    print("peeked: {Host.Tally.peek(t)}")
     let ts = Host.tallies(u32(3))
     for x in ts {
         let _ = x.add(u32(1))
@@ -56,28 +56,28 @@ fn run() {
             None => print("none"),
         }
     }
-    let (name, back) = Host.flip((Tally(u32(20)), "t"))
+    let (name, back) = Host.flip((Host.Tally(u32(20)), "t"))
     print("{name}: {back.add(u32(1))}")
     print("run ends")
 }
 
-fn peek(t: Tally) -> U32 {
+fn peek(t: Host.Tally) -> U32 {
     t.add(u32(0))
 }
 
-fn peek_later(t: Tally) -> U32 {
+fn peek_later(t: Host.Tally) -> U32 {
     await yield_now()
     t.add(u32(0))
 }
 
-fn keep(own t: Tally) -> U32 {
+fn keep(own t: Host.Tally) -> U32 {
     let total = t.add(u32(100))
     kept = Some(t)
     total
 }
 
-fn make_tally(start: U32) -> Tally {
-    Tally(start)
+fn make_tally(start: U32) -> Host.Tally {
+    Host.Tally(start)
 }
 
 fn total(c: Counter) -> U64 {

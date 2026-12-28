@@ -23,8 +23,11 @@
 //! was preempted halfway, waits its turn instead of failing; other tasks run
 //! meanwhile. A callee that exports an async function serves many calls at
 //! once (see `serve.rs`): each starts right away, and goes on as the others
-//! wait. Callers can only link to instances started before them, so calls
-//! cannot go round in a cycle and wait for each other forever.
+//! wait. The tasks that an instance started in a call that is over go on between
+//! calls, and so does its `run`, if it has one that goes on in the background
+//! ([`Callee::run_in_background`]). Callers can only link to instances started
+//! before them, so calls cannot go round in a cycle and wait for each other
+//! forever.
 //!
 //! While a call of a function that is not async runs, its caller waits as a
 //! whole. An async function (`async func` in WIT) is called as the
@@ -36,11 +39,11 @@
 //! a `result` whose error is a `string` or nothing (like the functions of
 //! `squire:serial/port`), and traps too otherwise, since there is no value
 //! to give it. The callee's [`Supervisor`] then decides whether a fresh
-//! instance of the same component takes its place; calls after that reach
-//! the fresh instance, and those before it fail the same way as the call
-//! that trapped. Resources the caller held in the instance that trapped
-//! are gone with it: using one fails the call, and dropping one does
-//! nothing.
+//! instance of the same component takes its place, and when; calls after that
+//! reach the fresh instance, and those before it fail the same way as the call
+//! that trapped. A `run` in the background is called again there. Resources
+//! the caller held in the instance that trapped are gone with it: using one
+//! fails the call, and dropping one does nothing.
 //!
 //! A link is to a callee's place, which can be empty from the start
 //! ([`Callee::empty`]): the machine lacks the device it drives, say. Calls
@@ -79,6 +82,7 @@
 
 extern crate alloc;
 
+mod background;
 mod serve;
 mod stream;
 
@@ -91,9 +95,11 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
+use background::{Background, Run};
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use core::task::Waker;
 use squire_sched::{Handle, MutexGuard, OwnedMutexGuard};
 use stream::{Passing, Side, Streams};
 use wasmtime::component::types::{ComponentFunc, ComponentItem, Type};
@@ -114,10 +120,12 @@ pub const MAX_HANDLES: usize = 1 << 16;
 pub struct Callee<U: Send + 'static> {
     live: Arc<squire_sched::Mutex<Live<U>>>,
     stopped: Arc<spin::Mutex<Stopped>>,
-    /// What it is asked to do, if it exports async functions, or if streams
-    /// can go through its links: then it serves many calls at once.
-    /// Otherwise, each call locks `live`.
-    queue: Option<Arc<serve::Queue<U>>>,
+    /// What it is asked to do, and what runs its tasks between calls.
+    queue: Arc<serve::Queue<U>>,
+    /// Whether it exports async functions, or streams can go through its
+    /// links: then it serves many calls at once, from `queue`. Otherwise,
+    /// each call locks `live`.
+    serves: bool,
     /// What it exports, by interface: functions and resources by name.
     /// The same for every instance of the component.
     exports: Vec<(String, Vec<(String, Export)>)>,
@@ -140,20 +148,37 @@ enum Export {
 }
 
 /// What a [`Supervisor`] restarts a callee with: a fresh store, and an
-/// instance in it of the component it was instantiated from, or nothing.
+/// instance in it of the component it was instantiated from; or if that
+/// failed, when to try again.
 pub type Restarted<'a, U> =
-    Pin<Box<dyn Future<Output = Option<(Store<U>, Instance, Component)>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<(Store<U>, Instance, Component), Next>> + Send + 'a>>;
+
+/// When a fresh instance takes the place of one that trapped.
+pub enum Next {
+    Now,
+    /// This many nanoseconds from now, by this scheduler's clock. Until then,
+    /// calls to it fail.
+    After(Handle, u64),
+    /// It stays stopped.
+    Never,
+}
 
 /// Decides what happens when a callee traps (see [`Live::trapped`]).
 pub trait Supervisor<U>: Send {
     /// The instance trapped with `error`, and is gone: its store is
-    /// dropped, with whatever it held. Return a fresh store and instance
-    /// to take its place, with the [`Component`] it is an instance of, or
-    /// `None` to leave it stopped. The component has to be the same
+    /// dropped, with whatever it held. Reporting that is up to the supervisor
+    /// too.
+    fn trapped(&mut self, error: &Error) -> Next;
+
+    /// The time has come: make a fresh store and instance, with the
+    /// [`Component`] it is an instance of. That has to be the same
     /// WebAssembly component, but it may be compiled again (to faster
-    /// code, say): exports are found by name. Reporting the trap is up to
-    /// the supervisor too.
-    fn restart<'a>(&'a mut self, error: &'a Error) -> Restarted<'a, U>;
+    /// code, say): exports are found by name.
+    fn restart(&mut self) -> Restarted<'_, U>;
+
+    /// Its `run` in the background (see [`Callee::run_in_background`]) is
+    /// over for good: it returned `end`, or it trapped and stays stopped.
+    fn ran(&mut self, end: Result<(), String>);
 }
 
 /// The instance behind a [`Callee`], locked for one call at a time: the
@@ -178,8 +203,13 @@ pub struct Live<U: Send + 'static> {
     paths: Vec<(String, String)>,
     /// Finds its own links, in which it is the caller (see [`Callee::new`]).
     links: Option<GetLinks<U>>,
-    /// What it is asked to do (see [`Callee`]), if anything.
+    /// What it is asked to do (see [`Callee`]).
     queue: Weak<serve::Queue<U>>,
+    /// Its `run` in the background, until that is over for good.
+    background: Option<Background<U>>,
+    /// When a fresh instance takes the place of the one that trapped, if one
+    /// does later: by the scheduler's clock.
+    starts_at: Option<u64>,
 }
 
 /// Whether nothing runs in a callee, for whoever asks while it is locked: on
@@ -218,15 +248,15 @@ struct Running<U: 'static> {
     resources: Vec<ResourceType>,
     /// The streams that its links hold an end of in the store.
     streams: Streams,
+    /// Its `run` in the background.
+    run: Run,
 }
 
 impl<U: Send + 'static> Drop for Callee<U> {
     /// It ends, with the calls it is serving: their callers are gone, for
     /// they held it.
     fn drop(&mut self) {
-        if let Some(queue) = &self.queue {
-            queue.close(self.cleanups.as_ref());
-        }
+        self.queue.close(self.cleanups.as_ref());
     }
 }
 
@@ -246,13 +276,9 @@ impl<U: Send + 'static> Callee<U> {
         let cleanups = links.map(|links| links(store.data_mut()).cleanups.clone());
         let stopped = format!("{name} lacks its component's exports");
         let callee = Callee::with(name, component, supervisor, links, cleanups, stopped);
-        // (Not before there is a queue: streams that are open already need a
-        // session.)
-        callee
-            .live
-            .try_lock()
-            .expect("nobody else has it yet")
-            .start(store, instance);
+        let mut live = callee.live.try_lock().expect("nobody else has it yet");
+        live.start(store, instance);
+        drop(live);
         callee
     }
 
@@ -276,7 +302,7 @@ impl<U: Send + 'static> Callee<U> {
         stopped: String,
     ) -> Arc<Self> {
         let engine = component.engine();
-        let mut exports = Vec::new();
+        let mut exports: Vec<(String, Vec<(String, Export)>)> = Vec::new();
         let mut resource_exports = Vec::new();
         let mut resource_paths = Vec::new();
         let mut resource_types: Vec<ResourceType> = Vec::new();
@@ -341,19 +367,17 @@ impl<U: Send + 'static> Callee<U> {
                 paths,
                 links,
                 queue,
+                background: None,
+                starts_at: None,
             };
             Arc::new(squire_sched::Mutex::new(live))
         };
-        let (live, queue) = if serves {
-            let queue = serve::Queue::new(live);
-            (queue.live(), Some(queue))
-        } else {
-            (live(Weak::new()), None)
-        };
+        let queue = serve::Queue::new(live);
         Arc::new(Callee {
+            live: queue.live(),
             queue,
-            live,
             stopped,
+            serves,
             exports,
             resource_types,
             cleanups,
@@ -395,10 +419,10 @@ impl<U: Send + 'static> Callee<U> {
     /// The callee, to call it directly, once its current call (and any
     /// others waiting before this one) is done. If it serves many calls at
     /// once, that is once none is left: it takes new ones meanwhile, as
-    /// those it is serving may wait for them. (Streams that are open do not
-    /// hold it up.)
+    /// those it is serving may wait for them. (Streams that are open and
+    /// tasks that go on between calls do not hold it up.)
     pub async fn lock(&self) -> MutexGuard<'_, Live<U>> {
-        let _waiting = self.queue.as_ref().map(serve::Queue::wait_for_lock);
+        let _waiting = self.queue.wait_for_lock();
         self.live.lock().await
     }
 
@@ -408,9 +432,39 @@ impl<U: Send + 'static> Callee<U> {
         let queue = self.queue.clone();
         let lock = self.live.lock_owned();
         async move {
-            let _waiting = queue.as_ref().map(serve::Queue::wait_for_lock);
+            let _waiting = queue.wait_for_lock();
             lock.await
         }
+    }
+
+    /// Call its `run` export with `args`, in the background: it goes on beside
+    /// the calls that it serves, and keeps the callee until it is over. If the
+    /// instance traps, the one that takes its place has it called again. How it
+    /// ends, its supervisor hears, once what this returns is dropped: the
+    /// callee, still locked. An error if it is not an app, is stopped, or runs
+    /// in the background already.
+    pub async fn run_in_background(
+        self: &Arc<Self>,
+        scheduler: &Handle,
+        args: Vec<String>,
+    ) -> Result<MutexGuard<'_, Live<U>>, String> {
+        let mut live = self.lock().await;
+        let name = live.name.clone();
+        if live.runs_in_background() {
+            return Err(format!("{name} runs in the background already"));
+        }
+        let Some(running) = &mut live.running else {
+            return Err(format!("{name} is stopped: {}", live.stopped()));
+        };
+        running.run = Run::start(&mut running.store, &running.instance, args.clone())
+            .map_err(|e| format!("{name} is not an app: {}", e.root_cause()))?;
+        live.background = Some(Background {
+            args,
+            scheduler: scheduler.clone(),
+            _callee: self.clone(),
+        });
+        self.queue.start_session(scheduler);
+        Ok(live)
     }
 
     /// The callee, or an error if it is busy with a call.
@@ -431,8 +485,8 @@ impl<U: Send + 'static> Drop for Live<U> {
 }
 
 impl<U: Send + 'static> Live<U> {
-    /// `instance`, in `store`, runs from now on, unless it lacks one of the
-    /// resource types: whether it does.
+    /// `instance`, in `store`, runs from now on, with its `run` if that goes on
+    /// in the background, unless it lacks some export: whether it does.
     fn start(&mut self, mut store: Store<U>, instance: Instance) -> bool {
         let resources = self
             .resource_exports
@@ -442,15 +496,23 @@ impl<U: Send + 'static> Live<U> {
         let Some(resources) = resources else {
             return false;
         };
+        let run = match &self.background {
+            Some(background) => match Run::start(&mut store, &instance, background.args.clone()) {
+                Ok(run) => run,
+                Err(_) => return false,
+            },
+            None => Run::default(),
+        };
         let streams = match self.links {
             Some(links) => {
                 let links = links(store.data_mut());
                 let (queue, scheduler) = (self.queue.clone(), links.scheduler.clone());
-                links.streams.on_open(Arc::new(move || {
+                let start_session = move || {
                     if let Some(queue) = queue.upgrade() {
                         queue.start_session(&scheduler);
                     }
-                }));
+                };
+                links.streams.on_open(Arc::new(start_session));
                 links.streams.clone()
             }
             // Only calls to it open any, which a session serves.
@@ -461,9 +523,18 @@ impl<U: Send + 'static> Live<U> {
             instance,
             resources,
             streams,
+            run,
         });
         self.stopped.lock().why = None;
+        if let (Some(background), Some(queue)) = (&self.background, self.queue.upgrade()) {
+            queue.start_session(&background.scheduler);
+        }
         true
+    }
+
+    /// Whether its `run` goes on in the background.
+    pub fn runs_in_background(&self) -> bool {
+        self.background.is_some()
     }
 
     /// Its name, for messages.
@@ -475,6 +546,12 @@ impl<U: Send + 'static> Live<U> {
     pub fn running(&mut self) -> Option<(&mut Store<U>, Instance)> {
         let running = self.running.as_mut()?;
         Some((&mut running.store, running.instance))
+    }
+
+    /// When it starts again, by its scheduler's clock, if it is stopped until
+    /// then.
+    pub fn starts_at(&self) -> Option<u64> {
+        self.starts_at
     }
 
     /// Why it is stopped (empty unless [`Live::running`] is `None`).
@@ -489,43 +566,109 @@ impl<U: Send + 'static> Live<U> {
 
     /// Its instance trapped with `error` (in a call to it, or in a call
     /// made with [`Live::running`]): drop it, and have the supervisor
-    /// decide whether a fresh one takes its place. Returns a message for
-    /// whoever called it.
+    /// decide whether a fresh one takes its place, and when. Returns a
+    /// message for whoever called it.
     pub async fn trapped(&mut self, error: Error) -> String {
         let message = format!("{} trapped: {}", self.name, error.root_cause());
         let _restarting = Restarting::new(&self.stopped);
         self.stopped.lock().why = Some(message.clone());
         // The store goes first, and with it what it held (such as a
         // device), so that a fresh instance can have it.
+        let mut end = None;
         if let Some(running) = self.running.take() {
             running.streams.fail(&message);
+            // It may have returned before the trap, with nobody told yet.
+            end = running.run.ended(Waker::noop());
+        }
+        if let Some(end) = end {
+            self.background_ended(end);
         }
         self.generation += 1;
-        let Some(supervisor) = &mut self.supervisor else {
-            return message;
+        let next = match &mut self.supervisor {
+            Some(supervisor) => supervisor.trapped(&error),
+            None => Next::Never,
         };
-        if let Some((store, instance, component)) = supervisor.restart(&error).await {
-            // The same WebAssembly, so the same exports, but maybe compiled
-            // again: find them in this component.
-            let found = self
-                .paths
-                .iter()
-                .map(|(interface, name)| {
-                    let interface = component.get_export_index(None, interface)?;
-                    component.get_export_index(Some(&interface), name)
-                })
-                .collect::<Option<Vec<_>>>();
-            let started = found.is_some_and(|mut funcs| {
-                self.resource_exports = funcs.split_off(self.funcs.len());
-                self.funcs = funcs;
-                self.start(store, instance)
-            });
-            if !started {
-                let why = format!("{message}, and its fresh instance lacks its exports");
-                self.stopped.lock().why = Some(why);
-            }
+        if !self.restart(next).await {
+            self.background_ended(Err(format!("trapped: {}", error.root_cause())));
         }
         message
+    }
+
+    /// Have a fresh instance take the place of the one that is gone, when
+    /// `next` says: whether one will.
+    async fn restart(&mut self, mut next: Next) -> bool {
+        loop {
+            match next {
+                Next::Never => return false,
+                Next::After(scheduler, wait_ns) => {
+                    self.restart_later(&scheduler, wait_ns);
+                    return true;
+                }
+                Next::Now => {}
+            }
+            let supervisor = self.supervisor.as_mut().expect("it said when");
+            match supervisor.restart().await {
+                Ok((store, instance, component)) => return self.take_place(store, instance, &component),
+                Err(later) => next = later,
+            }
+        }
+    }
+
+    /// [`Live::restart`] in `wait_ns`, unless nobody holds the callee then.
+    fn restart_later(&mut self, scheduler: &Handle, wait_ns: u64) {
+        let queue = self.queue.clone();
+        let starts_at = scheduler.now_ns().saturating_add(wait_ns);
+        let sleep = scheduler.sleep_until(starts_at);
+        self.starts_at = Some(starts_at);
+        scheduler.spawn(async move {
+            sleep.await;
+            let Some(queue) = queue.upgrade().filter(|queue| !queue.closed()) else {
+                return;
+            };
+            let live = queue.live();
+            let mut live = live.lock().await;
+            live.starts_at = None;
+            let _restarting = Restarting::new(&live.stopped);
+            if !live.restart(Next::Now).await {
+                let stopped = live.stopped();
+                live.background_ended(Err(stopped));
+            }
+        });
+    }
+
+    /// `instance` of `component`, in `store`, takes the place of the one that
+    /// is gone: whether it can.
+    fn take_place(&mut self, store: Store<U>, instance: Instance, component: &Component) -> bool {
+        // The same WebAssembly, so the same exports, but maybe compiled
+        // again: find them in this component.
+        let found = self
+            .paths
+            .iter()
+            .map(|(interface, name)| {
+                let interface = component.get_export_index(None, interface)?;
+                component.get_export_index(Some(&interface), name)
+            })
+            .collect::<Option<Vec<_>>>();
+        let started = found.is_some_and(|mut funcs| {
+            self.resource_exports = funcs.split_off(self.funcs.len());
+            self.funcs = funcs;
+            self.start(store, instance)
+        });
+        if !started {
+            let why = format!("{}, and its fresh instance lacks its exports", self.stopped());
+            self.stopped.lock().why = Some(why);
+        }
+        started
+    }
+
+    /// Its `run` in the background, if it has one, is over for good.
+    fn background_ended(&mut self, end: background::End) {
+        // (This may let go of the callee.)
+        if self.background.take().is_some()
+            && let Some(supervisor) = &mut self.supervisor
+        {
+            supervisor.ran(end);
+        }
     }
 
     /// Drop `resource`, of the instance `generation`, if that is the one
@@ -735,9 +878,10 @@ async fn discard<U: Send + 'static>(
     resource: ResourceAny,
     generation: u64,
 ) {
-    match &callee.queue {
-        Some(queue) => queue.drop_resource(scheduler, resource, generation).await,
-        None => callee.lock().await.drop_resource(resource, generation).await,
+    if callee.serves {
+        callee.queue.drop_resource(scheduler, resource, generation).await;
+    } else {
+        callee.lock().await.drop_resource(resource, generation).await;
     }
 }
 
@@ -1117,7 +1261,7 @@ impl<U: Send + 'static> Links<U> {
             ty.params().any(|(_, ty)| has_resources(&ty)) || ty.results().any(|ty| has_resources(&ty));
         if let Route::One(provider, index) = route
             && !resources
-            && self.providers[provider.0].callee.queue.is_none()
+            && !self.providers[provider.0].callee.serves
         {
             // Nothing in these values belongs to a store, so they go
             // straight through (without the copy of them that a queue
@@ -1331,14 +1475,16 @@ async fn call_with_resources<T: 'static, U: Send + 'static, C: Caller<T>>(
     };
 
     // Swap the stand-ins for the provider's resources, and call it.
-    let returned = if let Some(queue) = &callee.queue {
+    let returned = if callee.serves {
         let given = caller.with(|mut store| get(store.data_mut()).give(&stand_ins, &mut params))?;
         let arguments = serve::Arguments {
             values: params,
             given,
             passing,
         };
-        let call = queue.call(&scheduler, index, arguments, results.len(), counted);
+        let call = callee
+            .queue
+            .call(&scheduler, index, arguments, results.len(), counted);
         match call.await {
             Ok(returned) => returned,
             Err(message) => return fail(error, results, message),

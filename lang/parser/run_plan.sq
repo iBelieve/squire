@@ -12,6 +12,7 @@ use @/own/map_types
 use @/rules/KEEPER
 use @/run_builtins/{Known as Builtin, all_builtins}
 use @/run_code/{Code, FITS, FITS_NOT, Gives, Global, Held, Owning, Place, Step, Way}
+use @/scope/owner_of
 use @/run_value/{ERR, Kind, NONE, OK, SOME, Shape}
 use @/tree/{Claim, Expr, Function, Maker, Name, Op as Sign, Pattern, Stmt, StmtKind}
 use @/types/Ty
@@ -61,7 +62,7 @@ pub fn Program.global(self, name: Str) -> Global {
     if let Some(known) = self.globals.get(name) {
         return known
     }
-    let made = Global { name, value: None }
+    let made = Global { name, value: None, has_ended: false }
     self.globals[name] = made
     made
 }
@@ -203,9 +204,6 @@ pub fn Program.statement(self, stmt: Stmt) -> Result<Code, Str> {
     plan.finish()
     Ok(code)
 }
-
-/// The type whose method this is.
-fn owner_of(method: Str) -> Str { method.split(".")[0] }
 
 fn Plan.finish(self) { self.code.is_made = true }
 
@@ -483,8 +481,9 @@ fn Plan.let_name(self, name: Name, value: Expr, is_var: Bool) -> Result<Nil, Str
     Ok(nil)
 }
 
-/// The global `name` is the value at the place. What it was before drops as the program ends.
-fn Plan.define_global(self, name: Name, at: Int) { self.emit(.Change(.Global { global: self.program.global(name.means), from: at, retires: true })) }
+/// The global `name` is the value at the place. What it was before drops; that of another
+/// `let _` as the program ends.
+fn Plan.define_global(self, name: Name, at: Int) { self.emit(.Change(.Global { global: self.program.global(name.means), from: at, old: if name.means == "_" { .Stays } else { .Drops } })) }
 
 /// `let (a, b) = value`: its names are the block's.
 fn Plan.unpack(self, pattern: Pattern, value: Expr) -> Result<Nil, Str> {
@@ -654,15 +653,17 @@ fn Plan.assign_name(self, name: Str, ty: Ty, op: Option<Sign>, value: Expr) -> R
                 self.emit(.Read { global, to: old })
                 self.assign_op(sign, ty, old, new)
             }
-            self.emit(.Change(.Global { global, from: new, retires: owns }))
+            self.emit(.Change(.Global { global, from: new, old: if owns { .Drops } else { .Taken } }))
         }
     }
     Ok(nil)
 }
 
 fn Plan.assign_field(self, object: Expr, field: Str, op: Option<Sign>, value: Expr) -> Result<Nil, Str> {
+    let holds = self.held.len()
     let of = self.place()
     self.into(object, of)?
+    self.uses_place(object, at: of, [value])
     let new = self.place()
     self.take(value, new)?
     let (at, ty) = self.field_of(object.ty(), field)?
@@ -679,6 +680,7 @@ fn Plan.assign_field(self, object: Expr, field: Str, op: Option<Sign>, value: Ex
     if object.variable() != Some("self") {
         self.keep_rules(type_name(object.ty()), at: of)
     }
+    self.end_held(from: holds)
     Ok(nil)
 }
 
@@ -686,6 +688,7 @@ fn type_name(ty: Ty) -> Str { match ty { .Named { name, .. } => name, _ => "" } 
 
 fn Plan.assign_item(self, list: Expr, index: Expr, item: Ty, op: Option<Sign>, value: Expr) -> Result<Nil, Str> {
     let ty = list.ty()
+    let holds = self.held.len()
     let (at, i, new) = self.item_to_change(list, index, Some(value))?
     if let Some(sign) = op {
         let old = self.place()
@@ -695,9 +698,10 @@ fn Plan.assign_item(self, list: Expr, index: Expr, item: Ty, op: Option<Sign>, v
     if map_types(ty) is Some(_) {
         // The three are side by side.
         self.emit_call(.Call { f: self.program.global("Map.insert"), first: at, count: 3, to: new })
-        return Ok(nil)
+    } else {
+        self.emit(.Change(.Item { list: at, index: i, from: new }))
+        self.drop_made(value, new)
     }
-    self.emit(.Change(.Item { list: at, index: i, from: new }))
-    self.drop_made(value, new)
+    self.end_held(from: holds)
     Ok(nil)
 }

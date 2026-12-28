@@ -17,16 +17,16 @@ const NESTED_GRAPH = embed_text("graphs/nested.sqd")
 const DISK = "squire:virtio/device@0.1.0 for virtio:blk"
 
 /// A service: its data file and its components.
-record Parts { file: DataFile, components: List<Component> }
+record Parts { file: Wiring.DataFile, components: List<Wiring.Component> }
 
-fn service(name: Str, components: List<Component>, provides: Str = "") -> Parts {
-    Parts { file: DataFile { path: "services/{name}/service.sqd", text: provides }, components }
+fn service(name: Str, components: List<Wiring.Component>, provides: Str = "") -> Parts {
+    Parts { file: Wiring.DataFile { path: "services/{name}/service.sqd", text: provides }, components }
 }
 
 /// A component at `path` in `services/`, with these imports (see `import_of`)
 /// and these exports, of which `run` is the function.
-fn component(path: Str, imports: List<Str> = [], exports: List<Str> = []) -> Component {
-    Component {
+fn component(path: Str, imports: List<Str> = [], exports: List<Str> = []) -> Wiring.Component {
+    Wiring.Component {
         path: "services/{path}.wasm",
         imports: imports.iter().map(import_of).to_list(),
         exports: exports.iter().filter(fn(e) { e != "run" }).to_list(),
@@ -37,15 +37,15 @@ fn component(path: Str, imports: List<Str> = [], exports: List<Str> = []) -> Com
 /// `INTERFACE`, `INTERFACE for ID`, `optional INTERFACE`, `every INTERFACE`, or
 /// `INTERFACE with every INTERFACE` for one it has types from. More can follow,
 /// after `with`.
-fn import_of(text: Str) -> Import {
+fn import_of(text: Str) -> Wiring.Import {
     let parts = text.split(" with every ")
     let optional = parts[0].starts_with("optional ")
     let every = parts[0].starts_with("every ")
     let named = parts[0].strip_prefix("optional ").unwrap_or(parts[0].strip_prefix("every ").unwrap_or(parts[0]))
     let types_of = parts[1..parts.len()]
     match named.split_once(" for ") {
-        Some((full, id)) => Import { name: full, interface: full, every, types_of, optional, device: Some(id) },
-        None => Import { name: named, interface: named, every, types_of, optional },
+        Some((full, id)) => Wiring.Import { name: full, interface: full, every, types_of, optional, device: Some(id) },
+        None => Wiring.Import { name: named, interface: named, every, types_of, optional },
     }
 }
 
@@ -67,10 +67,10 @@ fn app(name: Str, imports: List<Str>) -> Parts {
 
 /// The graph, or the error.
 fn graph(services: List<Parts>, init: Str) -> Result<Str, Str> {
-    var components: List<Component> = []
+    var components: List<Wiring.Component> = []
     for s in services { components.push_all(s.components) }
     let files = services.iter().map(fn(s) { s.file }).to_list()
-    Wiring.wire(DataFile { path: "init.sqd", text: init }, files, components)
+    Wiring.wire(Wiring.DataFile { path: "init.sqd", text: init }, files, components)
 }
 
 /// The error, without what it was linking.
@@ -249,10 +249,17 @@ test "gives may be used by a component started later" {
     }
 }
 
-test "a component that could run, but serves calls instead, is restarted" {
-    let graph = graph([system("search", ["run", SEARCH], provides: "provide Search"), app("shell", [SEARCH])], "start shell")?
-    assert(graph.contains("search.wasm\"\n    restart: true\n"), graph)
-    assert(graph.contains("shell.wasm\"\n    link"), graph)
+// The kernel restarts what runs in the background, so the graph does not say it.
+test "a component that serves calls runs in the background too, if it can" {
+    let services = [system("search", ["run", SEARCH], provides: "provide Search"), app("shell", [SEARCH])]
+    let in_background = "search.wasm\"\n    run {{ background: true }}\n"
+    let started_by_use = graph(services, "start shell")?
+    assert(started_by_use.contains(in_background), started_by_use)
+    // Started itself, it can have a configuration.
+    let configured = graph(services, "start shell\nstart search {{ config: \"search.sqd\" }}")?
+    assert(configured.contains("background: true\n        config: \"search.sqd\""), configured)
+    let one_that_serves = graph([system("search", [SEARCH], provides: "provide Search"), app("shell", [SEARCH])], "start shell")?
+    assert(one_that_serves.contains("search.wasm\"\n    restart: true\n"), one_that_serves)
 }
 
 test "a provider is there, and the only one" {
@@ -292,6 +299,11 @@ test "the init file starts what runs" {
     assert_eq(error([storage()], "start storage"), "init.sqd: line 1: none of the components of storage exports run")
     let two = service("two", [component("two/a", exports: ["run"]), component("two/b", exports: ["run"])])
     assert_eq(error([two], "\nstart two"), "init.sqd: line 2: a and b of two both export run")
+    // Not one that others use.
+    let lifecycle = "squire:lifecycle/lifecycle@0.1.0"
+    let clock = service("clock", [component("clock/net", exports: ["run", NET, lifecycle]), component("clock/clock", exports: ["run", lifecycle])])
+    let graph = graph([clock], "start clock")?
+    assert(graph.contains("instance clock {{") && !graph.contains("net.wasm"), graph)
 }
 
 /// A service whose driver has this import.
@@ -331,12 +343,6 @@ test "components do not use each other in a circle" {
         app("shell", [x]),
     ]
     assert_eq(error(services, "start shell"), "components use each other in a circle, so none can start first: a uses b uses a")
-}
-
-// A component the graph runs in the background serves no calls (wit/init.wit).
-test "nothing links to what runs from boot on" {
-    let services = [system("server", ["run", SEARCH], provides: "provide Search"), app("shell", [SEARCH])]
-    assert_eq(error(services, "start shell\nstart server"), "server runs from boot on, so it cannot serve calls")
 }
 
 test "names are clear" {

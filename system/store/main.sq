@@ -37,7 +37,7 @@ use @/trash/{deleted_from, restore}
 use @/unversioned/{create_unversioned, unversioned_size, flush, read_at, resize, write_at}
 
 /// What a file is like that nothing was saved to.
-const NOTHING = FileInfo { size: 0, version: 0, unversioned: false }
+const NOTHING = Files.FileInfo { size: 0, version: 0, unversioned: false }
 
 /// The store, opened when it is first used.
 var opened: Option<Store<Device>> = None
@@ -229,34 +229,34 @@ provide squire:storage/Files {
 /// `at` as an Int, or one that is past the end of any file.
 fn place_of(at: U64) -> Int { int(min(at, 1 << 62)) }
 
-fn info(found: Found) -> Option<FileInfo> {
+fn info(found: Found) -> Option<Files.FileInfo> {
     match found {
         .Folder => None,
-        .File { size, version } => Some(FileInfo { size: u64(size), version: u32(version), unversioned: false }),
-        .Unversioned(size) => Some(FileInfo { size: u64(size), version: 0, unversioned: true }),
+        .File { size, version } => Some(Files.FileInfo { size: u64(size), version: u32(version), unversioned: false }),
+        .Unversioned(size) => Some(Files.FileInfo { size: u64(size), version: 0, unversioned: true }),
     }
 }
 
 provide squire:storage/Zones {
-    fn system() -> Result<Folder, Str> {
+    fn system() -> Result<Files.Folder, Str> {
         zone(.System)
     }
 
-    fn user() -> Result<Folder, Str> {
+    fn user() -> Result<Files.Folder, Str> {
         zone(.User)
     }
 
-    fn app(name: Str) -> Result<Folder, Str> {
+    fn app(name: Str) -> Result<Files.Folder, Str> {
         zone(.App(name))
     }
 }
 
-fn zone(zone: Zone) -> Result<Folder, Str> {
+fn zone(zone: Zone) -> Result<Files.Folder, Str> {
     let place = Place.of(zone)?
     if look(store()?, place)? is None {
         create_folder(store()?, place)?
     }
-    Ok(Folder { place })
+    Ok(Files.Folder { place })
 }
 
 provide squire:storage/CompileCache {

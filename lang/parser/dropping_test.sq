@@ -13,10 +13,10 @@ test "a resource and what holds one drop" {
     assert_eq((c.drop(.Bool), c.drop(function([], ret: .Nil))), (Err("a Bool is not a reference"), Err("a fn() holds no resource")))
 }
 
-test "what is owed is kept in lists" {
+test "what is owed is kept in a list" {
     let c = small_gen().c
-    let both = [c.owe(.Unowned), c.owe(.Retired), c.settle(.Unowned), c.settle(.Retired)]
-    assert_eq([c.owe(.Unowned), c.owe(.Retired), c.settle(.Unowned), c.settle(.Retired)], both)
+    let both = [c.owe(), c.settle()]
+    assert_eq([c.owe(), c.settle()], both)
 }
 
 test "a failure waits until the rest is done" {

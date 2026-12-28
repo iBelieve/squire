@@ -101,7 +101,7 @@ within await soon(3), cleanup: await soon(9) { while true { await yield_now() } 
 fn stops(own task: Task<Int>) { await yield_now(); await task.stop(); print("stopped") }
 fn waits() -> Int { within 9 { let _ = await soon(1); while true { await yield_now() } } else { 1 } }
 await stops(start waits())
-within 1 - 2 { await yield_now() } else {}
+within 1 - 2 { await yield_now() }
 > -1
 > 1
 > 2

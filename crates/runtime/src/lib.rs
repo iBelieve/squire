@@ -35,20 +35,21 @@
 //! device it is for, and gets no other. And it says what happens when an
 //! instance traps: the instance is gone, the call that trapped fails (its
 //! caller gets an error where the function has one), and the instance stays
-//! stopped or a fresh one takes its place, up to [`MAX_RESTARTS`] times a
-//! minute.
+//! stopped or a fresh one takes its place: at once, or if it keeps trapping,
+//! after a while (see `backoff.rs`).
 //!
 //! All of it runs as tasks on the kernel's scheduler. Every call into
 //! WebAssembly is async: a guest gives the CPU back when it waits (for a
 //! timer, or for a busy component it calls) and when the timer interrupt
 //! advances the engine's epoch, so guests that never wait share the CPU
-//! too. Init can spawn an instance's `run` as a task of its own, which
-//! keeps running after init is done.
+//! too. Init can have an instance's `run` go on in the background, which
+//! keeps running after init is done, beside the calls the instance serves.
 
 #![no_std]
 
 extern crate alloc;
 
+mod backoff;
 pub mod cache;
 pub mod compiler;
 pub mod devices;
@@ -247,14 +248,6 @@ pub const VIRTIO_DEVICE: &str = "squire:virtio/device@0.1.0";
 pub const VIRTIO_TYPES: [&str; 2] = [DMA, VIRTQUEUE];
 const DMA: &str = "squire:virtio/dma@0.1.0";
 const VIRTQUEUE: &str = "squire:virtio/virtqueue@0.1.0";
-
-/// The most times an instance restarts within [`RESTART_WINDOW_NS`]. After
-/// that it stays stopped: a component that traps whenever it starts would
-/// otherwise keep the CPU busy restarting.
-pub const MAX_RESTARTS: usize = 5;
-
-/// See [`MAX_RESTARTS`]: a minute.
-pub const RESTART_WINDOW_NS: u64 = 60_000_000_000;
 
 /// Where init is in the boot image.
 pub const INIT: &str = "system/init.wasm";

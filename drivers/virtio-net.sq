@@ -21,6 +21,7 @@
 package squire:virtio-net@0.1.0
 use squire:virtio/Device for "virtio:net"
 use squire:virtio/Dma
+use squire:virtio/Virtqueue
 
 // Feature bit: the card has a MAC address in its configuration.
 const F_MAC = u64(1) << 5
@@ -84,7 +85,7 @@ provide squire:ethernet/Link {
                 // The kernel made the buffer all zeros and nothing writes
                 // its first bytes, so the header is there already.
                 buffer.write(u32(HEADER), frame)
-                let _ = transmitting.submit([Part { buffer: buffer, len: u32(HEADER + size), device_writes: false }])
+                let _ = transmitting.submit([Virtqueue.Part { buffer: buffer, len: u32(HEADER + size), device_writes: false }])
                 Ok(true)
             }
             None => Ok(false),
@@ -106,7 +107,7 @@ provide squire:ethernet/Link {
 }
 
 // Start the card, with a receive and a transmit queue.
-fn start() -> Result<List<Queue>, Str> {
+fn start() -> Result<List<Virtqueue.Queue>, Str> {
     if Device.features() & F_MAC == u64(0) {
         return Err("the network card has no MAC address")
     }
@@ -131,7 +132,7 @@ fn mac_text() -> Str {
 
 // A buffer to send a frame in: one the card is done with, or a new one, or
 // none if the card has all there may be.
-fn free_buffer() -> Result<Option<Buffer>, Str> {
+fn free_buffer() -> Result<Option<Dma.Buffer>, Str> {
     if let Some(used) = transmitting.poll() {
         return Ok(Some(buffer_of(used)))
     }
@@ -144,7 +145,7 @@ fn free_buffer() -> Result<Option<Buffer>, Str> {
 }
 
 // The buffer of a chain: the driver submits them one buffer long.
-fn buffer_of(own used: Used) -> Buffer {
+fn buffer_of(own used: Virtqueue.Used) -> Dma.Buffer {
     var buffers = used.buffers
     assert(buffers.len() == 1, "the card gave back a chain it was not given")
     buffers.pop()
@@ -162,7 +163,7 @@ fn arrived() -> List<Bytes> {
 }
 
 // The receive buffers the card has filled, as long as there are any.
-fn filled() -> Iter<Used> {
+fn filled() -> Iter<Virtqueue.Used> {
     while let Some(used) = receiving.poll() {
         yield used
     }
@@ -170,7 +171,7 @@ fn filled() -> Iter<Used> {
 
 // The frame in a receive buffer the card filled, if it holds one, and the
 // buffer back on the queue.
-fn frame_in(own used: Used) -> List<Bytes> {
+fn frame_in(own used: Virtqueue.Used) -> List<Bytes> {
     let size = int(used.written) - HEADER
     let buffer = buffer_of(used)
     let frames = if size >= MIN_FRAME && size <= MAX_FRAME {
@@ -183,6 +184,6 @@ fn frame_in(own used: Used) -> List<Bytes> {
 }
 
 // Hand `buffer` to the card to receive a frame into.
-fn give_for_receiving(own buffer: Buffer) {
-    let _ = receiving.submit([Part { buffer: buffer, len: BUFFER, device_writes: true }])
+fn give_for_receiving(own buffer: Dma.Buffer) {
+    let _ = receiving.submit([Virtqueue.Part { buffer: buffer, len: BUFFER, device_writes: true }])
 }

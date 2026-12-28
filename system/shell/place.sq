@@ -1,10 +1,11 @@
 // Where in storage the shell is: a stack of folder handles, starting at a
 // zone. A folder handle cannot name its parent, so `cd ..` goes back to the
 // handle below on the stack.
+use squire:storage/Files
 use squire:storage/Zones
 
 record Step {
-    folder: Folder,
+    folder: Files.Folder,
     // Its name, kept so that the prompt needs no call to the store, which
     // may have restarted.
     name: Str,
@@ -86,24 +87,24 @@ pub fn Place.check(self) -> List<Str> {
 }
 
 /// What is in this folder.
-pub fn Place.entries(self) -> Result<List<Entry>, Str> {
+pub fn Place.entries(self) -> Result<List<Files.Entry>, Str> {
     let top = self.top()?
     self.steps[top].folder.entries()
 }
 
 // These do what the handle's own methods do, in this folder.
 
-pub fn Place.open_folder(self, path: Str) -> Result<Folder, Str> {
+pub fn Place.open_folder(self, path: Str) -> Result<Files.Folder, Str> {
     let top = self.top()?
     self.steps[top].folder.open_folder(path)
 }
 
-pub fn Place.create_folder(self, path: Str) -> Result<Folder, Str> {
+pub fn Place.create_folder(self, path: Str) -> Result<Files.Folder, Str> {
     let top = self.top()?
     self.steps[top].folder.create_folder(path)
 }
 
-pub fn Place.open_file(self, path: Str, create: Bool) -> Result<File, Str> {
+pub fn Place.open_file(self, path: Str, create: Bool) -> Result<Files.File, Str> {
     let top = self.top()?
     self.steps[top].folder.open_file(path, create)
 }
@@ -118,12 +119,12 @@ pub fn Place.rename(self, from: Str, to: Str, replace: Bool) -> Result<Nil, Str>
     self.steps[top].folder.rename(old_path: from, new_path: to, replace)
 }
 
-pub fn Place.deleted(self) -> Result<List<Deleted>, Str> {
+pub fn Place.deleted(self) -> Result<List<Files.Deleted>, Str> {
     let top = self.top()?
     self.steps[top].folder.deleted()
 }
 
-pub fn Place.restore(self, path: Str) -> Result<File, Str> {
+pub fn Place.restore(self, path: Str) -> Result<Files.File, Str> {
     let top = self.top()?
     self.steps[top].folder.restore(path)
 }
@@ -161,17 +162,13 @@ fake Zones {
     var restarts = 0
     var is_lost = false
 
-    resource Folder { path: Str, since: Int }
-    resource File { path: Str, since: Int }
-    resource History { file: File }
-
-    fn zone(path: Str) -> Result<Folder, Str> {
-        if is_lost { Err("no disk") } else { Ok(Folder { path: path, since: restarts }) }
+    fn zone(path: Str) -> Result<Files.Folder, Str> {
+        if is_lost { Err("no disk") } else { Ok(Files.Folder { path: path, since: restarts }) }
     }
 
-    fn system() -> Result<Folder, Str> { Zones.zone("System") }
-    fn user() -> Result<Folder, Str> { Zones.zone("Files") }
-    fn app(name: Str) -> Result<Folder, Str> { Zones.zone(name) }
+    fn system() -> Result<Files.Folder, Str> { Zones.zone("System") }
+    fn user() -> Result<Files.Folder, Str> { Zones.zone("Files") }
+    fn app(name: Str) -> Result<Files.Folder, Str> { Zones.zone(name) }
 
     fn check(since: Int) -> Result<Nil, Str> {
         if since == restarts { Ok(nil) } else { Err("the store restarted") }
@@ -181,6 +178,19 @@ fake Zones {
         let names = path.split("/")
         names[names.len() - 1]
     }
+
+    // Comes in two parts.
+    fn stream(own data: Bytes) -> Stream<Bytes, Str> {
+        let half = data.len() / 2
+        yield data[0..half]
+        yield data[half..data.len()]
+    }
+}
+
+fake Files {
+    resource Folder { path: Str, since: Int }
+    resource File { path: Str, since: Int }
+    resource History { file: File }
 
     fn Folder.name(self) -> Result<Str, Str> {
         Zones.check(self.since)?
@@ -250,13 +260,6 @@ fake Zones {
     fn File.kept(self) -> List<Bytes> { list(saved[self.path]) }
 
     fn File.read(self) -> Result<Stream<Bytes, Str>, Str> { Ok(Zones.stream(self.read_all()?)) }
-
-    // Comes in two parts.
-    fn stream(own data: Bytes) -> Stream<Bytes, Str> {
-        let half = data.len() / 2
-        yield data[0..half]
-        yield data[half..data.len()]
-    }
 
     fn File.read_all(self) -> Result<Bytes, Str> {
         let versions = self.kept()

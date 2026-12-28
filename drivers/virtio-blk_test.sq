@@ -8,14 +8,12 @@ fake Device {
     var fails = 0
     var flushes = 0
 
-    resource Queue { var chain: List<Part> }
-
     fn features() -> U64 { offers }
 
-    fn start(features: U64, queue_sizes: List<U16>) -> Result<List<Queue>, Str> {
+    fn start(features: U64, queue_sizes: List<U16>) -> Result<List<Virtqueue.Queue>, Str> {
         assert_eq(features & offers, features)
         assert_eq(queue_sizes, [QUEUE_SIZE])
-        Ok([Queue { chain: [] }])
+        Ok([Virtqueue.Queue { chain: [] }])
     }
 
     fn config_generation() -> U32 { u32(0) }
@@ -23,6 +21,28 @@ fake Device {
     fn read_config(offset: U32, _width: U8) -> U32 {
         if offset == 0 { u32(stored.len() / SECTOR) } else { u32(0) }
     }
+
+    // Do the request in `buffers` (the status first, the header last) with
+    // `size` bytes of data, and return its status.
+    fn request(buffers: List<Dma.Buffer>, size: Int) -> Int {
+        let head = buffers[buffers.len() - 1].read(offset: u32(0), len: u32(Header.size()))
+        let at = int(head.u64_le(8)) * SECTOR
+        let kind = int(head.u32_le(0))
+        match kind {
+            READ => buffers[1].write(u32(0), stored[at..at + size]),
+            WRITE => {
+                let data = buffers[1].bytes[0..size]
+                stored = stored[0..at] + data + stored[at + size..stored.len()]
+            }
+            FLUSH => { flushes += 1 }
+            _ => return 2,
+        }
+        0
+    }
+}
+
+fake Virtqueue {
+    resource Queue { var chain: List<Part> }
 
     fn Queue.submit(self, own chain: List<Part>) -> U32 {
         self.chain = chain
@@ -46,27 +66,9 @@ fake Device {
         let status = if fails != 0 { fails } else { Device.request(buffers, size) }
         buffers[0].write(u32(0), bytes([u8(status)]))
         // In the chain's order.
-        var back: List<Buffer> = []
+        var back: List<Dma.Buffer> = []
         while buffers.len() > 0 { back.push(buffers.pop()) }
         Used { token: u32(1), written: u32(1), buffers: back }
-    }
-
-    // Do the request in `buffers` (the status first, the header last) with
-    // `size` bytes of data, and return its status.
-    fn request(buffers: List<Buffer>, size: Int) -> Int {
-        let head = buffers[buffers.len() - 1].read(offset: u32(0), len: u32(Header.size()))
-        let at = int(head.u64_le(8)) * SECTOR
-        let kind = int(head.u32_le(0))
-        match kind {
-            READ => buffers[1].write(u32(0), stored[at..at + size]),
-            WRITE => {
-                let data = buffers[1].bytes[0..size]
-                stored = stored[0..at] + data + stored[at + size..stored.len()]
-            }
-            FLUSH => { flushes += 1 }
-            _ => return 2,
-        }
-        0
     }
 }
 

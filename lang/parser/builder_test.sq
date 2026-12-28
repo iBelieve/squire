@@ -17,7 +17,7 @@ pub fn small_runtime() -> Runtime {
         globals: 1,
         func_names: SMALL_FUNCS.split(" ").iter().map(fn(name) { (name, u32(1)) }).to_list(),
         type_names: [("bytes", 1)] + SMALL_TYPES.split(" ").iter().map(fn(name) { (name, u32(2)) }).to_list(),
-        global_names: ["mode", "owed_unowned", "owed_unowned_len", "owed_retired", "owed_retired_len", "owed_work", "owed_work_len", "drop_error", "lent_len", "may_drop", "call", "copied", "current", "main_part", "returned"].iter().map(fn(name) { (name, u32(0)) }).to_list(),
+        global_names: ["mode", "owed_unowned", "owed_unowned_len", "owed_work", "owed_work_len", "drop_error", "lent_len", "may_drop", "call", "copied", "current", "main_part", "returned"].iter().map(fn(name) { (name, u32(0)) }).to_list(),
         tag_names: [("fail", 0)],
         names: Names { funcs: [(1, "rt.fail")], locals: [], types: [(1, "rt.bytes")], globals: [], datas: [], fields: [(1, [(0, "a")])], tags: [] },
     }

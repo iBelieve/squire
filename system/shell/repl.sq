@@ -9,7 +9,7 @@ use optional squire:lang/Repl
 
 /// A REPL session, and what has been typed of unfinished code.
 pub resource Conversation {
-    var session: Session,
+    var session: Repl.Session,
     var pending: Str,
 }
 
@@ -25,7 +25,7 @@ pub fn Conversation.open() -> Result<Conversation, Str> {
     Ok(Conversation { session: new_session()?, pending: "" })
 }
 
-fn new_session() -> Result<Session, Str> {
+fn new_session() -> Result<Repl.Session, Str> {
     if available Repl { Repl.open() } else { Err("no Squire language: {Repl.why_missing().message()}") }
 }
 

@@ -112,7 +112,7 @@ fn body_of(own exchange: Exchange) -> Stream<Bytes, Str> {
     }
 }
 
-fn sent(request: Request) -> Result<Sent, Str> {
+fn sent(request: Http.Request) -> Result<Sent, Str> {
     Ok(Sent {
         method: method_name(request.method),
         url: Url.parse(request.url)?,
@@ -121,7 +121,7 @@ fn sent(request: Request) -> Result<Sent, Str> {
     })
 }
 
-fn method_name(method: Method) -> Str {
+fn method_name(method: Http.Method) -> Str {
     match method {
         .Get => "GET",
         .Head => "HEAD",
@@ -139,7 +139,7 @@ record Kept {
     port: U16,
     /// When not to use it any more.
     until: U64,
-    connection: Connection,
+    connection: Egress.Connection,
 }
 
 /// The connections kept, the latest last.
@@ -150,7 +150,7 @@ resource Pool {
 
 /// The connection of a response that comes in, and its place among those the
 /// app may have.
-record Line { connection: Connection, place: Place }
+record Line { connection: Egress.Connection, place: Place }
 
 /// How many responses are coming in.
 class Places {
@@ -172,7 +172,7 @@ fn Places.take(self) -> Result<Place, Str> {
 /// Wait a moment for a place, if all are taken. A body that the app has just
 /// left gives up its place as this component runs next, not at once.
 fn Places.wait(self) {
-    within SECOND / 10 { await until self.taken < MAX_OPEN } else {}
+    within SECOND / 10 { await until self.taken < MAX_OPEN }
 }
 
 fn Place.drop(self) {
@@ -180,7 +180,7 @@ fn Place.drop(self) {
 }
 
 /// Send `request` and read the whole response, or as much as `MAX_BODY`.
-fn whole(request: Sent) -> Result<Response, Str> {
+fn whole(request: Sent) -> Result<Http.Response, Str> {
     let (head, exchange) = await begin(request)?
     var body = bytes(0)
     var truncated = false
@@ -194,12 +194,12 @@ fn whole(request: Sent) -> Result<Response, Str> {
             break
         }
     }
-    Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: body, truncated: truncated })
+    Ok(Http.Response { status: head.status, reason: head.reason, headers: head.headers, body: body, truncated: truncated })
 }
 
 /// Send `request`, on a connection kept from before if there is one, and
 /// read the response's head.
-fn begin(request: Sent) -> Result<(Head, Exchange), Str> {
+fn begin(request: Sent) -> Result<(Http.Head, Exchange), Str> {
     // First, so that a bad request goes nowhere.
     let asked = request.head()?
     let url = request.url
@@ -237,7 +237,7 @@ fn Exchange.new(method: Str, url: Url, own line: Line) -> Exchange {
 }
 
 /// Send the request's `head` and `body`, and read the response's head.
-fn Exchange.start(self, head: Bytes, body: Bytes) -> Result<Head, Str> {
+fn Exchange.start(self, head: Bytes, body: Bytes) -> Result<Http.Head, Str> {
     let sent = await write(self.line[0].connection, head, body)
     self.is_sent = sent == Ok(nil)
     // A server may refuse a request before it has all of it, and stop
@@ -251,11 +251,11 @@ fn Exchange.start(self, head: Bytes, body: Bytes) -> Result<Head, Str> {
     }
 }
 
-fn Exchange.read_head(self) -> Result<Head, Str> {
+fn Exchange.read_head(self) -> Result<Http.Head, Str> {
     await self.receive()?
     while true {
         if let Some(head) = self.reader.head() {
-            return Ok(Head { status: u16(head.status), reason: head.reason, headers: head.headers })
+            return Ok(Http.Head { status: u16(head.status), reason: head.reason, headers: head.headers })
         }
         await self.receive()?
     }
@@ -308,7 +308,7 @@ fn Exchange.receive(self) -> Result<Nil, Str> {
 
 /// Keep `connection` to `url`'s host after the response in `reader`, but not
 /// until the server closes it: a request sent just then would be lost.
-fn keep(own connection: Connection, url: Url, reader: ResponseReader) {
+fn keep(own connection: Egress.Connection, url: Url, reader: ResponseReader) {
     let seconds = min(MAX_IDLE, reader.stays_open_for().unwrap_or(MAX_IDLE) - 1)
     if seconds > 0 {
         pool.keep(Kept { host: url.host, port: url.port, until: after(seconds), connection: connection })
@@ -317,8 +317,8 @@ fn keep(own connection: Connection, url: Url, reader: ResponseReader) {
 
 /// Take out a connection to `url`'s host that still works, if there is one.
 /// Those that do not work any more, to any host, are dropped.
-fn Pool.take(self, url: Url) -> Option<Connection> {
-    var found: Option<Connection> = None
+fn Pool.take(self, url: Url) -> Option<Egress.Connection> {
+    var found: Option<Egress.Connection> = None
     var is_found = false
     var all = take(self.kept)
     var rest: List<Kept> = []
@@ -359,7 +359,7 @@ fn reversed(own kept: List<Kept>) -> List<Kept>
 }
 
 /// Write a request's `head` and `body`.
-fn write(connection: Connection, head: Bytes, body: Bytes) -> Result<Nil, Str> {
+fn write(connection: Egress.Connection, head: Bytes, body: Bytes) -> Result<Nil, Str> {
     // The start of the body goes with the head: most requests are one write.
     var at = min(PIECE, body.len())
     await connection.write(head + body[0..at])?

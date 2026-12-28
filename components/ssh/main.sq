@@ -44,7 +44,7 @@ const RETRY_TIME = u64(SECOND)
 const MAX_RECEIVE = u32(16 * 1024)
 
 /// The connections. Two tasks use each at once.
-let connections: Places<Accepted> = Places.new()
+let connections: Places<Listen.Accepted> = Places.new()
 
 /// The task of the connection in each place. It goes on if the port does not.
 let clients: Places<Task<Nil>> = Places.new()
@@ -78,7 +78,7 @@ fn listen(config: Config) -> Result<Nil, Str> {
 }
 
 /// Take connections from `port` until that fails: why.
-fn take_connections(port: Listener, config: Config) -> Str {
+fn take_connections(port: Listen.Listener, config: Config) -> Str {
     while true {
         await until connections.free() < MAX_CONNECTIONS
         match await port.accept() {

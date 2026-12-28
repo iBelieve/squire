@@ -49,9 +49,9 @@ b
 closing c
 closing b
 ---
-closing a
+closing n
 closing b
-error: index 0 is out of range (the length is 0)
+a
+closing a
 ---
 closing a
-error: index 0 is out of range (the length is 0)

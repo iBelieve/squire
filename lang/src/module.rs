@@ -102,6 +102,14 @@
 //! the world imports it, before the component traps. The interpreter runs
 //! only the file's consts, and its tests, where imports are errors to call.
 //!
+//! An interface's types go by its name, as its functions do: `Todos.Item` is the
+//! `item` of `Todos`, in a file that uses it and in one that serves it. So
+//! two interfaces, and the file itself, can each have an `Item`. In the
+//! interface's own block, and in its fake, `Item` is enough. The types of
+//! an interface that another one's functions take need a `use` line of
+//! their own only where the file names them. A file with a `world` line
+//! serves its exports outside any block, so their types are its own, `Item`.
+//!
 //! WIT names become Squire's: `wall-clock` is `wall_clock` as a value or
 //! function and `WallClock` as a type, and a WIT record `item` or variant
 //! `shape` is a Squire `record Item` or `enum Shape`, its cases
@@ -129,12 +137,12 @@
 //! returns.
 
 use crate::abi::{AbiType, IMPORTED_HANDLE, TypeDef, case_fields};
-use crate::ast::{Block, Constant, StmtKind, WHY_MISSING};
+use crate::ast::{Block, Constant, Expr, Maker, StmtKind, WHY_MISSING};
 use crate::check::{Checker, Kind, same_param};
 use crate::diag::{Diagnostic, Kind as DiagKind};
 use crate::front::{self, Refusal};
 use crate::lexer::Pos;
-use crate::package::{Faked, Read, Source};
+use crate::package::{Faked, Read, Source, short_name};
 use crate::parser::parse;
 use crate::types::{Scheme, Ty, Width};
 use std::cell::RefCell;
@@ -158,6 +166,10 @@ pub struct Descriptor {
     pub source: Source,
     /// The records and variants its imports and exports use.
     pub types: Vec<TypeDef>,
+    /// Other names that types have in the file, and what each is among
+    /// [`Descriptor::types`]: those of an interface that it imports by two
+    /// names, or uses and serves.
+    pub aliases: Vec<(String, String)>,
     pub imports: Vec<Func>,
     pub exports: Vec<Func>,
     /// Whether the file serves its exports in `provide` blocks
@@ -324,8 +336,8 @@ pub struct Notes {
 
 impl Notes {
     /// The notes in `docs`, a function's whose parameters are `names`, of
-    /// types `types`.
-    pub fn read(docs: &str, names: &[String], types: &[AbiType]) -> Result<Notes, String> {
+    /// types `types`, among `defs`.
+    pub fn read(docs: &str, names: &[String], types: &[AbiType], defs: &[TypeDef]) -> Result<Notes, String> {
         let param = |wit: &str| {
             let name = param_name(wit.trim_start_matches('%'));
             match names.iter().position(|n| *n == name) {
@@ -340,7 +352,7 @@ impl Notes {
         for note in docs.lines().filter_map(Note::read) {
             if let Note::Default(name, value) = note {
                 let at = param(name)?;
-                let value = constant(value).ok_or_else(|| {
+                let value = constant(value, &types[at], defs).ok_or_else(|| {
                     format!("the default its documentation gives {} is no constant", names[at])
                 })?;
                 optional.insert(at);
@@ -414,14 +426,71 @@ impl Note<'_> {
     }
 }
 
-/// The constant that `text` is, as [`Constant`] shows it.
-fn constant(text: &str) -> Option<String> {
+/// The constant of type `ty` that `text` is, as [`Constant`] shows it, but
+/// with the whole names of its records.
+fn constant(text: &str, ty: &AbiType, defs: &[TypeDef]) -> Option<String> {
     let block = parse(text.trim()).ok()?;
     let [stmt] = &block.stmts[..] else { return None };
     let StmtKind::Expr(value) = &stmt.kind else {
         return None;
     };
-    Some(Constant(&value.constant()?).to_string())
+    let mut value = value.constant()?;
+    name_records(&mut value, ty, defs);
+    Some(Constant(&value).to_string())
+}
+
+/// Give the records in the constant `value` of type `ty` the names of their
+/// types in `defs`: its text in WIT has them without their interfaces'.
+fn name_records(value: &mut Expr, ty: &AbiType, defs: &[TypeDef]) {
+    let def = |ty: &AbiType| match ty {
+        AbiType::Named(i) => Some(&defs[*i as usize]),
+        _ => None,
+    };
+    // What the case called `name` holds.
+    let held = |name: &str| match (ty, def(ty)) {
+        (AbiType::Option(t), _) => Some(&**t),
+        (AbiType::Result(ok, err), _) => if name == "Ok" { ok } else { err }.as_deref(),
+        (_, Some(TypeDef::Enum { cases, .. })) => cases.iter().find(|(case, _)| case == name)?.1.as_ref(),
+        _ => None,
+    };
+    match (value, ty) {
+        (Expr::List(items), AbiType::List(t)) => {
+            items
+                .iter_mut()
+                .for_each(|item| name_records(&mut item.node, t, defs));
+        }
+        (Expr::Tuple(items), AbiType::Tuple(parts)) => {
+            let items = items.iter_mut().zip(parts);
+            items.for_each(|(item, t)| name_records(&mut item.node, t, defs));
+        }
+        (Expr::Call(callee, args, _), _) => {
+            if let Expr::Case(case) = &callee.node
+                && let Some(held) = held(&case.name)
+            {
+                args.given
+                    .iter_mut()
+                    .for_each(|arg| name_records(&mut arg.node, held, defs));
+            }
+        }
+        (Expr::Record(maker, given, ..), _) => {
+            let record = match maker {
+                Maker::Record(_) => def(ty),
+                Maker::Case(case) => held(&case.name).and_then(def),
+            };
+            let Some(TypeDef::Record { name, fields }) = record else {
+                return;
+            };
+            if let Maker::Record(maker) = maker {
+                *maker = name.as_str().into();
+            }
+            for (field, value) in given {
+                if let Some((_, ty)) = fields.iter().find(|(name, _)| **name == **field) {
+                    name_records(&mut value.node, ty, defs);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// What a function is to a resource of the world, if anything: by the
@@ -665,13 +734,15 @@ pub fn interface_name(name: &str) -> String {
 }
 
 impl Descriptor {
-    /// The names its imports define in Squire: types and interfaces.
+    /// The names its imports define in Squire: types and interfaces. A type's
+    /// other name says which it is: `Other.Item=Todos.Item`.
     pub(crate) fn world_names(&self) -> HashSet<String> {
         let interfaces = self.imports.iter().filter_map(|f| f.interface.as_deref());
         let types = self.types.iter().map(|t| t.name().to_string());
         interfaces
             .map(type_name)
             .chain(types.filter(|t| !self.defined.contains(t)))
+            .chain(self.aliases.iter().map(|(other, name)| format!("{other}={name}")))
             .collect()
     }
 
@@ -1134,13 +1205,8 @@ fn __stream_send{k}(own from: Stream<Bytes, {error}>, stream: U32) -> Result<Nil
                 && interfaces.insert(interface.clone())
             {
                 let ty = type_name(interface);
-                // An interface of one resource, both of one name.
-                let resource = |def: &TypeDef| matches!(def, TypeDef::Resource { .. }) && def.name() == ty;
-                let free = |f: &Func| f.kind == FuncKind::Free && f.interface.as_ref() == Some(interface);
-                if self.imports.iter().any(free) || !self.types.iter().any(resource) {
-                    taken(&ty)?;
-                    _ = writeln!(out, "record {ty} {{}}");
-                }
+                taken(&ty)?;
+                _ = writeln!(out, "record {ty} {{}}");
             }
             if self.is_faked(func, fakes) {
                 continue;
@@ -1585,7 +1651,7 @@ fn check_exports(desc: &Descriptor, checker: &Checker) -> Result<(), Found> {
                 "type error: {name} suspends, but the world exports it as a func, not an async func: only an async func can wait"
             ),
             Misfit::Starts => format!(
-                "type error: {name} starts tasks, but the world exports it as a func, not an async func: tasks run only while an async func does"
+                "type error: {name} starts tasks, but the world exports it as a func, not an async func: only an async func can start them"
             ),
         }));
     }
@@ -1701,13 +1767,13 @@ fn wrong_fakes(desc: &Descriptor, fakes: &[Faked]) -> Vec<(Pos, String)> {
                 (true, false) => {
                     format!(
                         "{0} is a resource of the interface: write resource {0} {{ ... }}",
-                        ty.name
+                        short_name(&ty.name)
                     )
                 }
                 (false, _) => {
                     format!(
                         "the interface defines {}, and its fake uses that: leave it out here",
-                        ty.name
+                        short_name(&ty.name)
                     )
                 }
             };
@@ -1719,12 +1785,17 @@ fn wrong_fakes(desc: &Descriptor, fakes: &[Faked]) -> Vec<(Pos, String)> {
             };
             let resource = desc.types[resource as usize].name();
             let called = desc.import_name(func);
+            // As the fake's own code has them.
+            let short = short_name(resource);
             if let Some((_, pos)) = fake.fns.iter().find(|(f, _)| **f == *called)
                 && !faked_type(fakes, resource)
             {
                 wrong.push((
                     *pos,
-                    format!("the fake has {called}, so it also needs the resource {resource} it hands out: resource {resource} {{ ... }}, with the fields it wants"),
+                    format!(
+                        "the fake has {}, so it also needs the resource {short} it hands out: resource {short} {{ ... }}, with the fields it wants",
+                        called.strip_prefix(&format!("{name}.")).unwrap_or(&called)
+                    ),
                 ));
             }
         }
@@ -1757,7 +1828,7 @@ fn fake_misfits(desc: &Descriptor, checker: &Checker, fakes: &[Faked]) -> Vec<(P
                     unreachable!("the checker made them alike")
                 }
                 Misfit::Suspends => cannot_wait(name),
-                Misfit::Starts => format!("{name} starts tasks, but the interface has it as a func, not an async func: tasks run only while an async func does"),
+                Misfit::Starts => format!("{name} starts tasks, but the interface has it as a func, not an async func: only an async func can start them"),
             },
         ));
     }
@@ -2105,7 +2176,7 @@ fn all() -> List<Item> { list(items) }
             "provide Now {\n    /// Shared.\n    fn Tally.count(self) -> Int { self.count }\n    class Tally {\n        /// Private.\n        var count: Int\n    }\n}\n",
         )
         .unwrap();
-        assert_eq!(read.exports.unwrap().docs["Tally.count"], "Shared.");
+        assert_eq!(read.exports.unwrap().docs["Now.Tally.count"], "Shared.");
         // A byte layout's functions are the file's, wherever the record is.
         let (mut checker, source, _) = exports(
             "provide Disk {\n    record Extent le { block: U32 at 0 }\n    fn size() -> Int { Extent.size() }\n}\n",

@@ -15,8 +15,8 @@ use @/types/Ty
 /// What is wrong with the statements so far, where all of it is wanted.
 pub class Wrong { var all: List<(Pos, Str)> }
 
-/// The conversions a value fixed before the program runs may go through.
-let FIXED_CALLS = ["u8", "u16", "u32", "u64", "s8", "s16", "s32", "s64", "int", "float", "char", "bytes"]
+/// The functions that only make a value of one type from one of another.
+pub let CONVERSIONS = ["u8", "u16", "u32", "u64", "s8", "s16", "s32", "s64", "int", "float", "char", "bytes"]
 
 /// Fail unless each `const` and `comptime assert` of the input reads no global but
 /// other consts, and a const holds only data.
@@ -236,7 +236,7 @@ fn Checker.is_fixed(self, expr: Expr, consts: Set<Str>) -> Bool {
         .Call { callee, args } => {
             let callee_fixed = match callee.kind {
                 .Case(_) => true,
-                .Var(name) => FIXED_CALLS.contains(name.means),
+                .Var(name) => CONVERSIONS.contains(name.means),
                 _ => false,
             }
             callee_fixed && args.iter().all(fn(arg) { arg.name is None && self.is_fixed(arg.value, consts) })
