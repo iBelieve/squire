@@ -196,11 +196,12 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Say why a variable of a `fake` cannot use a top-level `let` of the file: it is set before them, since they can call the fake. The error only says that the `let` is not defined, or has no value yet.
 - Give `U8x16` more to do, each once some code needs it: writing 16 bytes into Bytes, arithmetic, picking bytes by a table, comparing with another `U8x16`, and wider parts such as four U32s. Checksums, ciphers and drawing need those. It only searches now.
 - Use `U8x16` where the prelude and the compiler's lexer search text one byte at a time (`byte_find`, comments, names), once the seed knows the type. Measure it on a Raspberry Pi too: the numbers so far are from x86.
-- Give each interface's types their own names in a component. Two interfaces with a `Dimensions` record, or a case and an interface both called `Pointer`, cannot be used together, so the graphics interfaces had to be renamed around each other.
+- Let a contract pass a record or an enum of another package's interface, as it can a resource. It has to define its own now.
+- Let a call lend a resource inside a list or a record.
+- End the loan of a shared buffer when its caller cancels the call. The callee can use it until its call ends now, even if the caller gave the buffer to another component since.
 
 ## Graphics (`components/compositor`, `components/paint`, `drivers/virtio-gpu.sq`, `drivers/virtio-input.sq`)
 
-- Pass pixels between components without copying them. Paint's result, the compositor's bands and the GPU driver's backing are three copies of each frame.
 - Keyboard layouts other than US, and keys such as arrows, Home and End in text fields.
 - More kinds of nodes: scrolling, lists, images, checkboxes, and text that wraps.
 - Resize, minimize and close windows from their title bars.
@@ -220,6 +221,8 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - TLS (`lib/x509`): ask whether a certificate was revoked. Nothing does now, so one that its owner reported as stolen counts until it expires.
 - Secrets: measure on a Raspberry Pi 4 whether `squire test --timing` misses something: Valgrind sees branches and addresses, but not an instruction that takes longer for some numbers. ARM promises that for multiplication only where the processor has a mode for it (DIT), and the Pi's Cortex-A72 has none.
 - Ciphers (`lib/crypto`): use the processor's own AES instructions. AES-GCM takes 20 to 40 ms for 1 MiB on a PC, four times as long as ChaCha20-Poly1305, and WebAssembly has no way to reach them.
+- Use the Raspberry Pi 4's other three cores. Its firmware has no PSCI: they wait in a loop for an address to start at (`spin-table` in the device tree). The kernel runs on one there.
+- Use more than 8 cores. The kernel drives a GICv2, which has no more; machines with more have a GICv3, which needs a driver of its own (`kernel/src/gic.rs`).
 - Drivers: match them to devices at boot. The image build wires them now.
 - Services: start them when first used, instead of all at boot.
 - Tell programs that the machine is about to stop, and give them a short, fixed time to save. `shutdown` and `reboot` cut them off now.

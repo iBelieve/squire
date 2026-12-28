@@ -20,6 +20,11 @@ use std::process::{Command, Stdio};
 use wasmtime::error::Context;
 use wasmtime::{Error, Result, bail};
 
+/// The interface that a Rust crate in a package may import: the kernel's shared
+/// buffers, which the package lends it. The package has to have the import too,
+/// as it does if the contract between the two names their type.
+const SHARED_MEMORY: &str = "squire:shared/memory@0.1.0";
+
 /// The Squire file or package at `path`, read.
 pub fn load(path: &Path) -> Result<Source> {
     Source::load(path).map_err(Error::msg)
@@ -37,9 +42,10 @@ pub fn compile(file: &Path, wit_dir: &Path, profile: Profile) -> Result<Vec<u8>>
         // Its calls cannot reach past the package it is in, which the
         // package's `use` lines would not show.
         let (imports, exports) = interfaces(&built)?;
+        let imports = beyond(imports, &interfaces(&component)?.0);
         if !imports.is_empty() {
             bail!(
-                "the Rust crate {} imports {}: a crate in a Squire package imports nothing, so that the package's use lines are all it can reach",
+                "the Rust crate {} imports {}: a crate in a Squire package imports nothing but {SHARED_MEMORY}, and that only if the package does, so that the package's use lines are all it can reach",
                 folder.display(),
                 imports.join(", ")
             );
@@ -48,6 +54,13 @@ pub fn compile(file: &Path, wit_dir: &Path, profile: Profile) -> Result<Vec<u8>>
             .map_err(|e| at(format!("joining the Rust crate {}: {e}", folder.display())))?;
     }
     Ok(component)
+}
+
+/// Which of a Rust crate's `imports` it may not have, in a package that has
+/// those in `package`.
+fn beyond(mut imports: Vec<String>, package: &[String]) -> Vec<String> {
+    imports.retain(|import| import != SHARED_MEMORY || !package.contains(import));
+    imports
 }
 
 /// `package` joined with the Rust crate `built`, which exports `exports`.
@@ -468,7 +481,7 @@ mod tests {
 
     /// A crate that would reach further than its package's use lines say.
     #[test]
-    fn rust_crates_import_nothing() {
+    fn rust_crates_import_only_shared_memory() {
         let dir = std::env::temp_dir().join(format!("squire-rust-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let rogue = repo().canonicalize().unwrap().join("system/tests/rogue-driver");
@@ -488,6 +501,11 @@ mod tests {
             .to_string();
         fs::remove_dir_all(&dir).unwrap();
         assert!(err.contains("rogue-driver imports squire:"), "{err}");
+
+        let (memory, dma) = (SHARED_MEMORY.to_string(), "squire:virtio/dma@0.1.0".to_string());
+        let imports = vec![memory.clone(), dma.clone()];
+        assert_eq!(beyond(imports.clone(), &[memory, dma.clone()]), [dma]);
+        assert_eq!(beyond(imports.clone(), &[]), imports);
     }
 
     /// The WIT in wit/gen is what the package files make: tools/gen-wit.sh

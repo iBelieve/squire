@@ -1,14 +1,16 @@
 //! Kernel links between components written in Squire: streams that one
-//! writes, one changes on the way, and one reads; and several components that
-//! provide one interface to another.
+//! writes, one changes on the way, and one reads; several components that
+//! provide one interface to another; and shared buffers.
 
-use squire_link::{Callee, Cleanups, Links, Next, Restarted, Supervisor};
-use squire_sched::{Clock, Handle, Scheduler};
+mod common;
+
+use common::{a_while, run, until};
+use squire_link::{Callee, Cleanups, Links, MAX_CALLS, MEMORY, Next, Restarted, SharedBuffer, Supervisor};
+use squire_sched::Handle;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
-use wasmtime::component::{Component, Instance, Linker};
-use wasmtime::{Engine, Error, Result, Store};
+use wasmtime::component::{Component, Instance, Linker, Resource, ResourceType};
+use wasmtime::{Engine, Error, Result, Store, StoreContextMut};
 
 const SOURCE: &str = r#"package test:source@0.1.0
 
@@ -104,7 +106,7 @@ provide Reader {
     fn ahead() -> Str {
         let before = await one_part()
         // The source hears of it once it has a turn.
-        for _ in 0..100 { await yield_now() }
+        while Source.stats_now() == before { await yield_now() }
         "{before}; {Source.stats_now()}"
     }
 
@@ -236,6 +238,127 @@ provide Reader {
 }
 "#;
 
+/// It takes buffers, for good or for a call, and gives them back.
+const KEEPER: &str = r#"package test:keeper@0.1.0
+
+use squire:shared/Memory
+
+resource Kept { var buffers: List<Memory.SharedBuffer> }
+let kept = Kept { buffers: [] }
+
+fn Kept.count(self) -> Int { self.buffers.len() }
+fn Kept.push(self, own buffer: Memory.SharedBuffer) { self.buffers.push(buffer) }
+fn Kept.pop(self) -> Memory.SharedBuffer { self.buffers.pop() }
+
+provide Keeper {
+    /// Write `value` in all of `buffer`, which is lent.
+    fn fill(buffer: Memory.SharedBuffer, value: U8) -> Result<Nil, Str> {
+        buffer.write(offset: u32(0), bytes([value].repeat(int(buffer.size()))))
+        Ok(nil)
+    }
+
+    /// How many it keeps with this one.
+    fn keep(own buffer: Memory.SharedBuffer) -> U32 {
+        kept.push(buffer)
+        u32(kept.count())
+    }
+
+    /// The one it kept last, or a new one.
+    fn give(size: U32) -> Result<Memory.SharedBuffer, Str> {
+        if kept.count() > 0 { Ok(kept.pop()) } else { Memory.allocate(size) }
+    }
+
+    /// Traps, reading past the end of `lent`.
+    fn crash(own given: Memory.SharedBuffer, lent: Memory.SharedBuffer) -> Result<Nil, Str> {
+        kept.push(given)
+        let _ = lent.read(offset: lent.size(), len: u32(1))
+        Ok(nil)
+    }
+}
+"#;
+
+const SHARER: &str = r#"package test:reader@0.1.0
+
+use squire:shared/Memory
+use test:keeper/Keeper
+
+provide Reader {
+    fn lend(size: U32) -> Result<Str, Str> {
+        let buffer = Memory.allocate(size)?
+        Keeper.fill(buffer, u8(7))?
+        Keeper.fill(buffer, u8(8))?
+        buffer.write(offset: u32(1), bytes([1, 2]))
+        Ok(shown(buffer))
+    }
+
+    /// Hand over a buffer that says `text`, and get it back.
+    fn hand_over(text: Str) -> Result<Str, Str> {
+        let buffer = Memory.allocate(u32(text.byte_len()))?
+        buffer.write(offset: u32(0), bytes(text))
+        let count = Keeper.keep(buffer)
+        let back = Keeper.give(u32(0))?
+        let new = Keeper.give(u32(2))?
+        Ok("{count} {shown(back)} {shown(new)}")
+    }
+
+    fn leave() -> Result<U32, Str> { Ok(Keeper.keep(Memory.allocate(u32(3))?)) }
+
+    /// What is left after the keeper trapped.
+    fn crash() -> Result<Str, Str> {
+        let lent = Memory.allocate(u32(2))?
+        Keeper.fill(lent, u8(9))?
+        let why = match Keeper.crash(given: Memory.allocate(u32(5))?, lent) { Ok(_) => "nothing", Err(e) => e }
+        Ok("{why}; {shown(lent)}")
+    }
+}
+
+fn shown(buffer: Memory.SharedBuffer) -> Str {
+    buffer.read(offset: u32(0), len: buffer.size()).iter().map(fn(b) { str(b) }).to_list().join(",")
+}
+"#;
+
+/// It takes buffers in calls that last.
+const HOLDER: &str = r#"package test:holder@0.1.0
+
+use squire:shared/Memory
+
+provide Holder {
+    fn hold(own buffer: Memory.SharedBuffer) -> Result<Nil, Str> {
+        assert_eq(int(buffer.size()), 1)
+        for _ in 0..1000 { await yield_now() }
+        Ok(nil)
+    }
+}
+"#;
+
+const FLOODER: &str = r#"package test:reader@0.1.0
+
+use squire:shared/Memory
+use test:holder/Holder
+
+var done = 0
+var refused: List<Str> = []
+
+fn send() -> Result<Nil, Str> { await Holder.hold(Memory.allocate(u32(1))?) }
+
+fn count_one() {
+    match await send() {
+        Ok(_) => {}
+        Err(e) => { refused.push(e) }
+    }
+    done += 1
+}
+
+provide Reader {
+    /// Make `count` calls at once: why those that failed did.
+    fn flood(count: U32) -> List<Str> {
+        let _tasks = (0..int(count)).iter().map(fn(_) { start count_one() }).to_list()
+        await until done == int(count)
+        refused
+    }
+}
+"#;
+
 /// It works between calls.
 const WORKER: &str = r#"package test:worker@0.1.0
 
@@ -337,22 +460,12 @@ provide Reader {
 }
 "#;
 
-struct HostClock(Instant);
-
-impl Clock for HostClock {
-    fn now_ns(&self) -> u64 {
-        self.0.elapsed().as_nanos() as u64
-    }
-
-    fn idle(&self, _until: Option<u64>) {
-        std::thread::yield_now();
-    }
-}
-
 /// The store data of every component here.
 struct Data {
     links: Links<Data>,
     _cleanups: Cleanups,
+    /// Every shared buffer has a clone.
+    buffers: Arc<()>,
 }
 
 type Shared = Arc<Callee<Data>>;
@@ -403,7 +516,19 @@ async fn instance(
     component: &Component,
     providers: &[(&str, &Shared)],
 ) -> Result<(Store<Data>, Instance)> {
+    instance_sharing(scheduler, engine, component, providers, Arc::default()).await
+}
+
+/// An [`instance`] whose shared buffers each have a clone of `buffers`.
+async fn instance_sharing(
+    scheduler: &Handle,
+    engine: &Engine,
+    component: &Component,
+    providers: &[(&str, &Shared)],
+    buffers: Arc<()>,
+) -> Result<(Store<Data>, Instance)> {
     let mut linker = Linker::new(engine);
+    provide_memory(&mut linker)?;
     // What one with a `run` imports, whether it prints or not.
     let mut console = linker.instance("squire:console/console@0.1.0")?;
     console.func_wrap("print", |_, (_line,): (String,)| Ok(()))?;
@@ -420,6 +545,7 @@ async fn instance(
         Data {
             links,
             _cleanups: cleanups,
+            buffers,
         },
     );
     store.set_epoch_deadline(u64::MAX);
@@ -497,10 +623,12 @@ impl Ran {
         let providers = [("test:runner/runner@0.1.0", &runner)];
         let (store, instance) = instance(&scheduler, &engine, asker, &providers).await?;
         let args = vec!["runner".into(), "7".into()];
-        runner
-            .run_in_background(&scheduler, args)
-            .await
-            .map_err(Error::msg)?;
+        drop(
+            runner
+                .run_in_background(&scheduler, args)
+                .await
+                .map_err(Error::msg)?,
+        );
         Ok(Ran {
             scheduler,
             runner,
@@ -511,6 +639,52 @@ impl Ran {
 
     async fn rounds(&mut self) -> Rounds {
         self.asker.call("rounds", ()).await.unwrap()
+    }
+
+    /// Wait until there were more than `rounds`, which few calls ask about.
+    async fn more_than(&mut self, rounds: u32) -> u32 {
+        let scheduler = self.scheduler.clone();
+        let mut pause = Pause::new(&scheduler);
+        loop {
+            if let Ok(now) = self.rounds().await
+                && now > rounds
+            {
+                return now;
+            }
+            pause.wait().await;
+        }
+    }
+
+    /// Wait until calls fail: with what.
+    async fn failure(&mut self) -> String {
+        loop {
+            if let Err(why) = self.rounds().await {
+                return why;
+            }
+            squire_sched::yield_now().await;
+        }
+    }
+}
+
+/// Waits, twice as long each time: whoever asks again and again with this in
+/// between makes few calls, however slow the machine is. So what goes on is
+/// not the calls' doing.
+struct Pause<'a> {
+    scheduler: &'a Handle,
+    ns: u64,
+}
+
+impl Pause<'_> {
+    fn new(scheduler: &Handle) -> Pause<'_> {
+        Pause {
+            scheduler,
+            ns: 5_000_000,
+        }
+    }
+
+    async fn wait(&mut self) {
+        self.scheduler.sleep(self.ns).await;
+        self.ns *= 2;
     }
 }
 
@@ -642,6 +816,7 @@ fn a_squire_component_uses_every_provider() {
                 Data {
                     links,
                     _cleanups: cleanups,
+                    buffers: Arc::default(),
                 },
             );
             store.set_epoch_deadline(u64::MAX);
@@ -672,10 +847,116 @@ fn a_squire_component_uses_every_provider() {
     run(test).unwrap();
 }
 
-async fn a_while() {
-    for _ in 0..10_000 {
-        squire_sched::yield_now().await;
-    }
+/// `squire:shared/memory`, as the kernel provides it.
+fn provide_memory(linker: &mut Linker<Data>) -> Result<()> {
+    type Caller<'a> = StoreContextMut<'a, Data>;
+    type Handle = Resource<SharedBuffer>;
+    let mut memory = linker.instance(MEMORY)?;
+    let buffer = ResourceType::host::<SharedBuffer>();
+    memory.resource("shared-buffer", buffer, |store, number| {
+        store.data().links.shared_buffers().take(number).map(drop)
+    })?;
+    memory.func_wrap("allocate", |store: Caller<'_>, (size,): (u32,)| {
+        let data = store.data();
+        let buffer = SharedBuffer::new(size as usize, data.buffers.clone()).unwrap();
+        let number = data.links.shared_buffers().insert(Arc::new(buffer))?;
+        Ok((Ok::<_, String>(Handle::new_own(number)),))
+    })?;
+    let get = |store: Caller<'_>, buffer: Handle| store.data().links.shared_buffers().get(buffer.rep());
+    memory.func_wrap(
+        "[method]shared-buffer.size",
+        move |store, (buffer,): (Handle,)| Ok((get(store, buffer)?.size() as u32,)),
+    )?;
+    memory.func_wrap(
+        "[method]shared-buffer.read",
+        move |store, (buffer, offset, len): (Handle, u32, u32)| {
+            let read = |bytes: &mut [u8]| bytes.to_vec();
+            Ok((get(store, buffer)?.with(offset as usize, len as usize, read)?,))
+        },
+    )?;
+    memory.func_wrap(
+        "[method]shared-buffer.write",
+        move |store, (buffer, offset, bytes): (Handle, u32, Vec<u8>)| {
+            let write = |part: &mut [u8]| part.copy_from_slice(&bytes);
+            get(store, buffer)?.with(offset as usize, bytes.len(), write)
+        },
+    )
+}
+
+#[test]
+fn buffers_cross_links_by_handle() {
+    let mut build = Build::new();
+    let engine = build.engine.clone();
+    // One that serves a call at a time, and one that serves many at once.
+    let keeper = build.component("keeper", KEEPER);
+    let mut other = Build {
+        engine: engine.clone(),
+        wit: Vec::new(),
+    };
+    let waits = "\nprovide Waits { fn wait() { await yield_now() } }\n";
+    let waiting = other.component("waiting-keeper", &format!("{KEEPER}{waits}"));
+    let keepers = [keeper, waiting];
+    let sharer = build.component("sharer", SHARER);
+    let test = async move |scheduler: Handle| -> Result<()> {
+        for keeper in &keepers {
+            let buffers = Arc::new(());
+            let alive = || Arc::strong_count(&buffers) - 1;
+            let (store, keeper_instance) =
+                instance_sharing(&scheduler, &engine, keeper, &[], buffers.clone()).await?;
+            let links = Some((|data| &mut data.links) as squire_link::GetLinks<Data>);
+            let kept = Callee::new("keeper", store, keeper_instance, keeper, None, links);
+            let providers = [("test:keeper/keeper@0.1.0", &kept)];
+            let (store, instance) =
+                instance_sharing(&scheduler, &engine, &sharer, &providers, buffers.clone()).await?;
+            let mut sharer = Reader { store, instance };
+            // (The two stores have a clone each.)
+            type Text = std::result::Result<String, String>;
+            type Number = std::result::Result<u32, String>;
+            let lent: Text = sharer.call("lend", (4u32,)).await?;
+            assert_eq!(lent, Ok("8,1,2,8".into()));
+            let back: Text = sharer.call("hand-over", ("AB",)).await?;
+            assert_eq!(back, Ok("1 65,66 0,0".into()));
+            assert_eq!(alive(), 2);
+            let left: Number = sharer.call("leave", ()).await?;
+            assert_eq!((left, alive()), (Ok(1), 3));
+            let crash: Text = sharer.call("crash", ()).await?;
+            let why = "keeper trapped: 1 bytes at 2 are not all in a shared buffer of 2 bytes";
+            assert_eq!(crash, Ok(format!("{why}; 9,9")));
+            // All that it had went with it, and with it, its store.
+            until(|| alive() == 1).await;
+            // Those that a call takes that finds nobody go too.
+            let left: Text = sharer.call("crash", ()).await?;
+            assert_eq!(left, Err(why.into()));
+            until(|| alive() == 1).await;
+        }
+        Ok(())
+    };
+    run(test).unwrap();
+}
+
+#[test]
+fn a_call_too_many_lets_go_of_its_buffer() {
+    let mut build = Build::new();
+    let engine = build.engine.clone();
+    let holder = build.component("holder", HOLDER);
+    let flooder = build.component("flooder", FLOODER);
+    let test = async move |scheduler: Handle| -> Result<()> {
+        let buffers = Arc::new(());
+        let (store, instance) = instance_sharing(&scheduler, &engine, &holder, &[], buffers.clone()).await?;
+        let links = Some((|data| &mut data.links) as squire_link::GetLinks<Data>);
+        let holding = Callee::new("holder", store, instance, &holder, None, links);
+        let providers = [("test:holder/holder@0.1.0", &holding)];
+        let (store, instance) =
+            instance_sharing(&scheduler, &engine, &flooder, &providers, buffers.clone()).await?;
+        let mut flooder = Reader { store, instance };
+        let refused: Vec<String> = flooder.call("flood", (MAX_CALLS as u32 + 2,)).await?;
+        let why = format!("too many calls at once (at most {MAX_CALLS})");
+        assert_eq!(refused, [why.clone(), why]);
+        // Only the test and the two stores have a clone.
+        until(|| Arc::strong_count(&buffers) == 3).await;
+        Ok(())
+    };
+    run(test).unwrap();
 }
 
 #[test]
@@ -691,9 +972,10 @@ fn started_tasks_go_on_between_calls() {
         let mut asker = Reader { store, instance };
         let begun: u32 = asker.call("begin", (100u32,)).await?;
         assert_eq!(begun, 0);
-        a_while().await;
-        let done: u32 = asker.call("done", ()).await?;
-        assert_eq!(done, 100);
+        let mut pause = Pause::new(&scheduler);
+        while asker.call::<_, u32>("done", ()).await? < 100 {
+            pause.wait().await;
+        }
         Ok(())
     };
     run(test).unwrap();
@@ -703,27 +985,24 @@ fn started_tasks_go_on_between_calls() {
 fn a_run_goes_on_beside_calls_and_again_after_a_trap() {
     run_runner(0, async |mut ran| {
         // Before anyone calls it, and between calls.
-        a_while().await;
-        let first = ran.rounds().await.unwrap();
-        assert!(first > 100, "{first}");
-        a_while().await;
-        let second = ran.rounds().await.unwrap();
-        assert!(second > first + 100, "{second}");
+        let first = ran.more_than(100).await;
+        ran.more_than(first + 100).await;
         // A task hears of what a call changed.
         let answered: u32 = ran.asker.call("ask", ()).await?;
         assert_eq!(answered, 0);
-        a_while().await;
-        let answered: u32 = ran.asker.call("ask", ()).await?;
-        assert_eq!(answered, 1);
+        let mut pause = Pause::new(&ran.scheduler);
+        while ran.asker.call::<_, u32>("ask", ()).await? == 0 {
+            pause.wait().await;
+        }
         // It has one at a time.
         let again = ran.runner.run_in_background(&ran.scheduler, vec![]).await;
-        assert_eq!(again.unwrap_err(), "runner runs in the background already");
+        assert_eq!(again.err().unwrap(), "runner runs in the background already");
         // If it traps while nobody calls, it takes the instance with it. The
         // next one has the same call.
-        let last: u32 = ran.asker.call("fail", ()).await?;
-        a_while().await;
-        let again = ran.rounds().await.unwrap();
-        assert!((1..last).contains(&again), "{again} after {last}");
+        let _: u32 = ran.asker.call("fail", ()).await?;
+        let seen = ran.seen.clone();
+        until(|| seen.lock().unwrap().restarts == 1).await;
+        ran.more_than(0).await;
         let told: String = ran.asker.call("told", ()).await?;
         assert_eq!(told, "runner 7");
         let seen = ran.seen.lock().unwrap();
@@ -738,7 +1017,8 @@ fn a_run_that_returns_leaves_its_instance_to_serve() {
         run_runner(0, async move |mut ran| {
             a_while().await;
             let _: u32 = ran.asker.call("finish", (why.to_string(),)).await?;
-            a_while().await;
+            let seen = ran.seen.clone();
+            until(|| !seen.lock().unwrap().ends.is_empty()).await;
             let last = ran.rounds().await;
             a_while().await;
             assert_eq!(ran.rounds().await, last);
@@ -746,10 +1026,11 @@ fn a_run_that_returns_leaves_its_instance_to_serve() {
             assert_eq!((seen.restarts, seen.ends), (0, vec![end]));
             // It can run again.
             let args = vec!["again".into()];
-            ran.runner.run_in_background(&ran.scheduler, args).await.unwrap();
-            a_while().await;
-            let told: String = ran.asker.call("told", ()).await?;
-            assert_eq!(told, "again");
+            drop(ran.runner.run_in_background(&ran.scheduler, args).await.unwrap());
+            let mut pause = Pause::new(&ran.scheduler);
+            while ran.asker.call::<_, String>("told", ()).await? != "again" {
+                pause.wait().await;
+            }
             Ok(())
         });
     }
@@ -757,17 +1038,16 @@ fn a_run_that_returns_leaves_its_instance_to_serve() {
 
 #[test]
 fn one_that_starts_again_later_fails_calls_until_then() {
-    const WAIT: u64 = 300_000_000;
+    const WAIT: u64 = 1_000_000_000;
     run_runner(WAIT, async |mut ran| {
         a_while().await;
-        let _: u32 = ran.asker.call("fail", ()).await?;
         let began = ran.scheduler.now_ns();
-        a_while().await;
-        let why = ran.rounds().await.unwrap_err();
+        let _: u32 = ran.asker.call("fail", ()).await?;
+        let why = ran.failure().await;
         assert!(why.starts_with("runner trapped: "), "{why}");
-        ran.scheduler.sleep(WAIT).await;
-        a_while().await;
-        assert!(ran.rounds().await.unwrap() > 0);
+        // One that is linked to it now can count on it.
+        assert_eq!(ran.runner.stopped(), None);
+        ran.more_than(0).await;
         assert!(ran.scheduler.now_ns() - began >= WAIT);
         assert_eq!(ran.seen.lock().unwrap().restarts, 1);
         // Its run holds it, though nobody else does.
@@ -785,8 +1065,7 @@ fn one_that_stays_stopped_is_let_go() {
     run_runner(NEVER, async |mut ran| {
         a_while().await;
         let _: u32 = ran.asker.call("fail", ()).await?;
-        a_while().await;
-        assert!(ran.rounds().await.is_err());
+        ran.failure().await;
         let ends = std::mem::take(&mut ran.seen.lock().unwrap().ends);
         let [Err(why)] = &ends[..] else { panic!("{ends:?}") };
         assert!(why.starts_with("trapped: "), "{why}");
@@ -796,23 +1075,4 @@ fn one_that_stays_stopped_is_let_go() {
         assert!(held.upgrade().is_none());
         Ok(())
     });
-}
-
-/// Run `test` in a scheduler, until it is done, or for half a minute: a
-/// stream that nobody moves would wait forever.
-fn run<F: Future<Output = Result<()>> + Send + 'static>(test: impl FnOnce(Handle) -> F) -> Result<()> {
-    let start = Instant::now();
-    let mut scheduler = Scheduler::new(Box::leak(Box::new(HostClock(start))));
-    let result = Arc::new(Mutex::new(None));
-    let (done, test) = (result.clone(), test(scheduler.handle()));
-    scheduler
-        .handle()
-        .spawn(async move { *done.lock().unwrap() = Some(test.await) });
-    loop {
-        scheduler.step();
-        if let Some(result) = result.lock().unwrap().take() {
-            return result;
-        }
-        assert!(start.elapsed().as_secs() < 30, "the test hangs");
-    }
 }

@@ -7,6 +7,7 @@ test "messages get their codes" {
         ("x is already defined on line 1: pick another name for this one", "shadowed-name"),
         ("the Int g(...) gives is not used: use it, or drop it on purpose with let _ = ...", "unused-value"),
         ("this never runs: the code on line 2 leaves the block first", "unreachable-code"),
+        ("this arm gives the same as the one on line 3: change the one that is wrong, or if both are right, make them one arm, .A | .B => ...", "same-arms"),
         ("xs is not a var, so the list in it cannot change: define it with var xs = ...", "frozen-list"),
         ("ys could change the list it is given, but xs never changes: give it a copy: list(xs)", "list-stays"),
         ("x should be Int, not Str", "type-mismatch"),

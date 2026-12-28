@@ -13,17 +13,24 @@ use core::task::{Context, Poll, Waker};
 /// order: unlocking hands it straight to the first in line, so no task can
 /// take it out of turn.
 ///
-/// A [`Lock`] future that is handed the lock has to take it within a
-/// scheduler pass of being woken. One that is left pending and never polled
-/// again (a future parked in a guest's store, say) would otherwise keep the
-/// mutex locked forever. So the next in line keeps an eye on it, polling
-/// again each pass until the lock is taken, and after two passes the lock
-/// goes to it instead. The future that let it go waits again at the back of
-/// the line if it is ever polled.
+/// A [`Lock`] future that is handed the lock has to take it the next time its
+/// task is polled. One that is left pending and never polled again (a future
+/// parked in a guest's store, say) would otherwise keep the mutex locked
+/// forever. So the next in line keeps an eye on it, polling again each
+/// scheduler pass until the lock is taken, and after [`TAKE_WITHIN`] passes
+/// the lock goes to it instead. The future that let it go waits again at the
+/// back of the line if it is ever polled.
 pub struct Mutex<T> {
     state: spin::Mutex<State>,
     value: UnsafeCell<T>,
 }
+
+/// How many scheduler passes a [`Lock`] future has to take the lock in that it
+/// was handed. In a pass, every task that was ready at its start is polled to
+/// the end. The one before the last polls the future's task: it is ready from
+/// the pass after the one it was woken in, or, if it was being polled then, on
+/// another core, from the pass after that.
+pub(crate) const TAKE_WITHIN: u64 = 3;
 
 // SAFETY: the value is only reached through a `MutexGuard`, and the state
 // lets at most one guard exist at a time, so sharing the mutex shares the
@@ -50,7 +57,7 @@ impl State {
     fn release(&mut self) -> Wakers {
         match self.queue.pop_front() {
             Some((ticket, waker)) => {
-                self.granted = Some((ticket, crate::pass()));
+                self.granted = Some((ticket, crate::queue::pass()));
                 Wakers([Some(waker), self.queue.front().map(|(_, waker)| waker.clone())])
             }
             None => {
@@ -60,11 +67,11 @@ impl State {
         }
     }
 
-    /// Take the lock back from a waiter that was handed it two passes ago
-    /// and has not taken it, and hand it on. Returns whom to wake.
+    /// Take the lock back from a waiter that was handed it [`TAKE_WITHIN`]
+    /// passes ago and has not taken it, and hand it on. Returns whom to wake.
     fn expire(&mut self) -> Wakers {
         match self.granted {
-            Some((_, pass)) if crate::pass().wrapping_sub(pass) >= 2 => {
+            Some((_, pass)) if crate::queue::pass().wrapping_sub(pass) >= TAKE_WITHIN => {
                 self.granted = None;
                 self.release()
             }
@@ -199,11 +206,13 @@ impl<'a, T> Future for Lock<'a, T> {
         };
         // The first in line watches a lock that was handed over and not
         // yet taken (see `Mutex`).
-        if poll.is_pending() && state.granted.is_some() && state.queue.front().map(|(t, _)| *t) == self.ticket
-        {
-            cx.waker().wake_by_ref();
-        }
+        let watches = poll.is_pending()
+            && state.granted.is_some()
+            && state.queue.front().map(|(t, _)| *t) == self.ticket;
         drop(state);
+        if watches {
+            crate::queue::wake_next_pass(cx.waker());
+        }
         wake(next);
         poll
     }

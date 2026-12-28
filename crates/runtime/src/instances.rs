@@ -12,8 +12,8 @@ use crate::devices::{Claim, Device, Slot};
 use crate::launch::Grant;
 use crate::output::Output;
 use crate::{
-    Budget, Guest, LINK, Missing, Platform, console, link_device_types, link_optional, link_to_device,
-    link_to_kernel,
+    APP_MEMORY, Budget, Guest, LINK, Missing, Platform, console, link_device_types, link_optional,
+    link_to_device, link_to_kernel,
 };
 use alloc::boxed::Box;
 use alloc::format;
@@ -77,7 +77,7 @@ struct Registered {
 impl Registered {
     /// Whether it still counts: someone holds it, and it is not done.
     fn alive(&self) -> bool {
-        self.callee.strong_count() > 0 && !self.done.load(Ordering::Relaxed)
+        self.callee.strong_count() > 0 && !self.done.load(Ordering::Acquire)
     }
 }
 
@@ -346,6 +346,7 @@ impl Context {
             optional: squire_optional::read(&loaded.wasm)?,
             links,
             stop: stop.clone(),
+            shared: Budget::new(APP_MEMORY),
             output: output.clone(),
             captured,
             spawned: spawned.clone(),
@@ -411,10 +412,10 @@ impl Context {
     /// instance that takes its place after a trap.
     pub(crate) async fn spawn(&self, running: &Running, args: Vec<String>) -> Result<(), String> {
         let callee = &running.callee;
-        callee.run_in_background(&self.scheduler, args).await?;
-        // (Its `run` cannot be over yet: that is told on the scheduler's next
-        // pass, at the earliest.)
+        let locked = callee.run_in_background(&self.scheduler, args).await?;
+        // Before it is told that its `run` is over, which takes the lock.
         running.spawned.store(true, Ordering::Relaxed);
+        drop(locked);
         Ok(())
     }
 
@@ -425,11 +426,14 @@ impl Context {
     async fn app(&self, running: &Running) -> Result<App, String> {
         let mut live = running.callee.lock_owned().await;
         if let Some(time) = live.starts_at() {
-            drop(live);
-            self.scheduler.sleep_until(time).await;
-            // (Whoever starts it may come after this, and locks it as it does.)
-            squire_sched::yield_now().await;
-            live = running.callee.lock_owned().await;
+            // (Whoever starts it may lock it after this does. Once it did, there
+            // is no such time, or a later one, if that failed.)
+            while live.starts_at() == Some(time) {
+                drop(live);
+                self.scheduler.sleep_until(time).await;
+                squire_sched::yield_now().await;
+                live = running.callee.lock_owned().await;
+            }
         }
         if live.runs_in_background() {
             return Err(format!("{} runs in the background already", running.name));
@@ -489,6 +493,9 @@ struct Recipe {
     links: Vec<(String, Provided)>,
     /// Set when someone stops it: it is not restarted then.
     stop: Arc<AtomicBool>,
+    /// What its shared buffers can still take. Those that it gave away before
+    /// it was restarted still count.
+    shared: Budget,
     /// Where what it prints goes, if that is `captured`, and how its `run` in
     /// the background ended.
     output: Arc<Output>,
@@ -674,6 +681,7 @@ async fn instantiate(
         &context.budget,
     );
     guest.stop = recipe.stop.clone();
+    guest.shared = recipe.shared.clone();
     guest.output = recipe.captured.then(|| recipe.output.clone());
     let mut linker = Linker::new(&engine);
     let mut kernel_links = Links::new(context.scheduler.clone(), context.cleanups.clone());
@@ -885,11 +893,12 @@ impl Supervisor<Guest> for Supervise {
             Err(_) if recipe.stop.load(Ordering::Relaxed) => {}
             Err(e) => platform.report(&format!("wasm: {name} failed: "), e),
         }
-        recipe.output.end(end);
         recipe.spawned.store(false, Ordering::Relaxed);
         if let Some(done) = &recipe.done {
-            done.store(true, Ordering::Relaxed);
+            done.store(true, Ordering::Release);
         }
+        // Last, as whoever waits for this may start another of its name.
+        recipe.output.end(end);
     }
 }
 
@@ -909,7 +918,7 @@ pub(crate) fn short_name(path: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::VIRTIO_DEVICE;
     use crate::devices::{Interrupt, Kind};
@@ -917,8 +926,8 @@ mod tests {
     use squire_sched::Signal;
     use squire_virtio::{Dma, Mmio, Region};
 
-    /// A platform, an interrupt and DMA memory that do nothing.
-    struct Nothing;
+    /// A platform, a clock, an interrupt and DMA memory that do nothing.
+    pub(crate) struct Nothing;
 
     /// A virtio transport whose registers all read as this.
     struct Reads(u32);
@@ -927,10 +936,13 @@ mod tests {
         fn now_ns(&self) -> u64 {
             0
         }
-        fn idle(&self, _: Option<u64>) {}
+        fn idle(&self, _: usize, _: Option<u64>, _: &dyn Fn() -> bool) {}
     }
 
     impl Platform for Nothing {
+        fn now_ns(&self) -> u64 {
+            0
+        }
         fn log(&self, _: core::fmt::Arguments<'_>) {}
         fn guest_line(&self, _: &str, _: &str) {}
         fn report(&self, _: &str, _: &str) {}

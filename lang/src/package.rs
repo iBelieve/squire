@@ -21,7 +21,8 @@
 //!
 //! A `rust` line names the folder of a Rust crate that serves an interface
 //! the package uses (`use squire:paint/Paint`), with `wit-bindgen`, and
-//! imports nothing. The image build joins the two into one component
+//! imports nothing, but for `squire:shared/memory` if the package lends it
+//! buffers. The image build joins the two into one component
 //! (`tools/mkimage/src/squire.rs`); nothing in the package's code says so,
 //! and without the line, the interface is an import like any other.
 //!

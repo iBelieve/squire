@@ -543,8 +543,7 @@ fn is_bool(ty: Option<Type>) -> Bool { match ty { Some(.Named { name, .. }) => n
 /// variable, a trait or a type.
 pub fn StmtKind.defines(self) -> Option<Str> {
     match self {
-        .Let { name, .. } => Some(name.text),
-        .Fn(Function { receiver: None, name: Some(name), .. }) => Some(name.text),
+        .Let { name, .. } | .Fn(Function { receiver: None, name: Some(name), .. }) => Some(name.text),
         .Trait(def) => Some(def.name.text),
         .Type(def) => Some(def.name.text),
         _ => None,

@@ -153,8 +153,7 @@ fn names_of(kind: StmtKind) -> List<Str> {
 /// The type that a function is of: that of a method, or of the rules that it checks.
 fn owner_of(def: Function) -> Option<Str> {
     match (kept_by(def), made_by(def), method_parts(def.title())) {
-        (Some(of), _, _) | (_, Some(of), _) => Some(of),
-        (_, _, Some((of, _))) => Some(of),
+        (Some(of), _, _) | (_, Some(of), _) | (_, _, Some((of, _))) => Some(of),
         _ => None,
     }
 }

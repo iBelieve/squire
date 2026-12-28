@@ -30,6 +30,7 @@
 //! Once nobody holds the callee, the session ends, whatever it is serving,
 //! and the instance with it.
 
+use crate::shared::Loan;
 use crate::stream::{self, Passing, Side, Streams};
 use crate::{Cleanup, Cleanups, Given, Live, Returned, Running, for_each_resource, size};
 use alloc::boxed::Box;
@@ -139,8 +140,8 @@ struct State<U: Send + 'static> {
     waiting: usize,
     /// Wakes the session, if it waits for requests.
     waker: Option<Waker>,
-    /// Counts the instance, from when nobody holds the callee until the
-    /// session has let go of it. (Dropped after `live`.)
+    /// Counts the instance, from when nobody holds the callee until
+    /// whoever still has the queue has let go of it. (Dropped after `live`.)
     closing: Option<Cleanup>,
 }
 
@@ -154,7 +155,7 @@ pub(crate) struct Arguments {
     pub(crate) values: Vec<Val>,
     /// The resources in `values`.
     pub(crate) given: Vec<Given>,
-    /// The streams in `values`.
+    /// The streams and shared buffers in `values`.
     pub(crate) passing: Vec<Passing>,
 }
 
@@ -329,9 +330,9 @@ impl<U: Send + 'static> Queue<U> {
     pub(crate) fn close(&self, cleanups: Option<&Cleanups>) {
         let mut state = self.state.lock();
         state.closed = true;
-        if state.session {
-            state.closing = cleanups.map(Cleanup::new);
-        }
+        // (Also without a session: one that just ended may still have the
+        // queue, and so may a task that restarts the instance.)
+        state.closing = cleanups.map(Cleanup::new);
         let waker = state.waker.take();
         let requests = take(&mut state.requests);
         drop(state);
@@ -441,6 +442,7 @@ async fn run<U: Send + 'static>(
         instance,
         resources: types,
         streams,
+        buffers,
         run,
     } = running;
     let instance = *instance;
@@ -452,6 +454,8 @@ async fn run<U: Send + 'static>(
             // held, while its calls go on.)
             let mut lent: BTreeMap<u64, Vec<ResourceAny>> = BTreeMap::new();
             let mut later: Vec<Dropping> = Vec::new();
+            // The shared buffers lent to each.
+            let mut loans: BTreeMap<u64, Vec<Loan>> = BTreeMap::new();
             let mut counts: BTreeMap<u64, Counted> = BTreeMap::new();
             let mut last = 0;
             let mut step = |cx: &mut Context<'_>| loop {
@@ -481,6 +485,7 @@ async fn run<U: Send + 'static>(
                     };
                     // A caller can give away what a call it cancelled still
                     // borrows.
+                    let mut lent_buffers = Vec::new();
                     let refused = if call.reply.is_canceled() {
                         Some("cancelled".into())
                     } else if call
@@ -500,12 +505,17 @@ async fn run<U: Send + 'static>(
                     } else {
                         let passing = take(&mut call.arguments.passing);
                         let values = &mut call.arguments.values;
-                        accessor
-                            .with(|mut access| {
-                                stream::give(access.as_context_mut(), values, passing, streams, Side::Callee)
-                            })
-                            .err()
-                            .map(|e| format!("{}", e.root_cause()))
+                        let passed = accessor.with(|mut access| {
+                            let store = access.as_context_mut();
+                            stream::give(store, values, passing, streams, buffers, Side::Callee)
+                        });
+                        match passed {
+                            Ok(loans) => {
+                                lent_buffers = loans;
+                                None
+                            }
+                            Err(e) => Some(format!("{}", e.root_cause())),
+                        }
                     };
                     if let Some(message) = refused {
                         // Those that are still here go, as the caller gave
@@ -518,6 +528,7 @@ async fn run<U: Send + 'static>(
                     }
                     let borrowed = call.arguments.given.iter().filter(|given| !given.owned);
                     lent.insert(number, borrowed.map(|given| given.resource).collect());
+                    loans.insert(number, lent_buffers);
                     open.insert(number, call.reply);
                     if let Some(counted) = call.counted {
                         counts.insert(number, counted);
@@ -557,9 +568,11 @@ async fn run<U: Send + 'static>(
                     continue;
                 };
                 let passing = accessor.with(|mut access| {
-                    stream::take_out(access.as_context_mut(), &mut values, streams, Side::Callee)
+                    let store = access.as_context_mut();
+                    stream::take_out(store, &mut values, streams, buffers, Side::Callee)
                 });
                 lent.remove(&number);
+                loans.remove(&number);
                 for dropping in take(&mut later) {
                     match is_lent(&lent, dropping.resource) {
                         true => later.push(dropping),

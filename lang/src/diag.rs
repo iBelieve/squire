@@ -309,7 +309,7 @@ impl Checked {
     }
 
     /// Every error in it: its `todo()`s, its [`mistakes`](Self::mistakes), what it does
-    /// not use, and its repeats, in line order.
+    /// not use, arms that should be one, and its repeats, in line order.
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
         let mut found: Vec<Diagnostic> = self.todos.iter().chain(&self.mistakes).cloned().collect();
         found.extend(self.problems(true));
@@ -317,7 +317,7 @@ impl Checked {
         found
     }
 
-    /// What it does not use, or only its tests do.
+    /// What it does not use, or only its tests do, and arms that should be one.
     pub fn unused(&self) -> Vec<Diagnostic> {
         self.problems(false)
     }

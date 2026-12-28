@@ -2624,6 +2624,87 @@ fn run(_args: List<Str>) -> Result<Nil, Str> {
     check(&desc).unwrap();
 }
 
+/// A contract can pass resources of an interface that the file uses: lent, or
+/// for good, also inside its own types.
+#[test]
+fn contracts_pass_resources_of_other_packages() {
+    let (mut resolve, _) = world_wit();
+    let far = "package test:far@1.2.0;
+interface far {
+  resource big-thing;
+  record plain { n: u32 }
+  make: func() -> big-thing;
+}
+";
+    resolve.push_str("far.wit", far).unwrap();
+    let of = |code: &str| {
+        let source = format!("package test:pkg@0.1.0\nuse test:far/Far\n{code}\n");
+        crate::wit::package_file(&source, "p.sq", resolve.clone())
+    };
+    let file = of("interface Shop {
+    record Box { thing: Far.BigThing, size: U32 }
+    fn look(thing: Far.BigThing) -> U32
+    fn sell(own thing: Far.BigThing, own box: Box) -> Result<Far.BigThing, Str>
+}
+interface Plain {
+    fn f() -> U32
+}")
+    .unwrap();
+    check(&file.desc).unwrap();
+    let wit = file.wit.unwrap();
+    let want = "interface shop {
+  use test:far/far@1.2.0.{big-thing};
+
+  record box {
+    thing: big-thing,
+    size: u32,
+  }
+
+  look: func(thing: borrow<big-thing>) -> u32;
+
+  sell: func(thing: big-thing, box: box) -> result<big-thing, string>;
+}
+
+interface plain {
+  f: func() -> u32;
+}
+";
+    assert!(wit.ends_with(want), "{wit}");
+    // Where the name is taken, WIT has another for it here.
+    let code = "interface Shop {\n    resource BigThing\n    fn f(thing: Far.BigThing, mine: BigThing)\n}";
+    let file = of(code).unwrap();
+    check(&file.desc).unwrap();
+    let wit = file.wit.unwrap();
+    for line in [
+        "use test:far/far@1.2.0.{big-thing as far-big-thing};",
+        "f: func(thing: borrow<far-big-thing>, mine: borrow<big-thing>);",
+    ] {
+        assert!(wit.contains(line), "{wit}");
+    }
+    // Also where two packages have one name for the interface too.
+    let mut both = resolve.clone();
+    let near = "package test:near@0.1.0;\ninterface far { resource big-thing; make: func() -> big-thing; }\n";
+    both.push_str("near.wit", near).unwrap();
+    let source = "package test:pkg@0.1.0\nuse test:far/Far as A\nuse test:near/Far as B\ninterface Shop {
+    resource BigThing\n    fn f(a: A.BigThing, b: B.BigThing, c: BigThing)\n}\n";
+    let file = crate::wit::package_file(source, "p.sq", both).unwrap();
+    check(&file.desc).unwrap();
+    let wit = file.wit.unwrap();
+    let f = "f: func(a: borrow<far-big-thing>, b: borrow<far-big-thing2>, c: borrow<big-thing>);";
+    assert!(wit.contains(f), "{wit}");
+    for (code, error) in [
+        (
+            "interface Shop {\n    fn f() -> U32\n}",
+            "the file uses test:far/Far but never calls it",
+        ),
+        ("interface Shop {\n    fn f(thing: Far.Plain)\n}", "Plain"),
+        ("interface Shop {\n    fn f(box: List<Far.BigThing>)\n}", "own"),
+    ] {
+        let err = of(code).err().unwrap_or_default();
+        assert!(err.contains(error), "{code}: {err}");
+    }
+}
+
 /// What the documentation of a function in WIT says of its parameters, for
 /// those who call it and those who serve it.
 #[test]

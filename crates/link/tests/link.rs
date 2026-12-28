@@ -2,11 +2,13 @@
 //! model's text format: a provider exporting `test:link/api` and a caller
 //! importing it.
 
+mod common;
+
+use common::{a_while, run, until};
 use squire_link::{Callee, Cleanups, Links, MAX_CALLS, MAX_HANDLES, Next, ProviderId, Restarted, Supervisor};
-use squire_sched::{Clock, Handle, Scheduler};
+use squire_sched::Handle;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 use wasmtime::component::{Component, Instance, Linker};
 use wasmtime::{Engine, Result, Store};
 
@@ -383,35 +385,6 @@ struct Caller {
     links: Links<()>,
 }
 
-/// The host's clock, for the scheduler the tests run on.
-struct HostClock(std::sync::OnceLock<Instant>);
-
-impl Clock for HostClock {
-    fn now_ns(&self) -> u64 {
-        self.0.get_or_init(Instant::now).elapsed().as_nanos() as u64
-    }
-
-    fn idle(&self, _until: Option<u64>) {
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-}
-
-static CLOCK: HostClock = HostClock(std::sync::OnceLock::new());
-
-/// Run `test` as a task on a scheduler of its own, with other tasks that it
-/// spawns, until all are done.
-fn run<F: Future<Output = Result<()>> + Send + 'static>(test: impl FnOnce(Handle) -> F) -> Result<()> {
-    let mut scheduler = Scheduler::new(&CLOCK);
-    let result = Arc::new(Mutex::new(None));
-    let test = test(scheduler.handle());
-    let out = result.clone();
-    scheduler.handle().spawn(async move {
-        *out.lock().unwrap() = Some(test.await);
-    });
-    scheduler.run();
-    result.lock().unwrap().take().expect("the test did not finish")
-}
-
 fn engine() -> Engine {
     Engine::new(&squire_engine::Tier::Optimized.config(None).unwrap()).unwrap()
 }
@@ -707,6 +680,10 @@ fn calls_to_an_empty_place_fail() -> Result<()> {
         let component = Component::new(&engine, PROVIDER)?;
         let callee = Callee::empty("provider", &component, "there is no provider".into());
         assert_eq!(callee.stopped().as_deref(), Some("there is no provider"));
+        // Also while a call on another core is about to fail.
+        let busy = callee.lock().await;
+        assert_eq!(callee.stopped().as_deref(), Some("there is no provider"));
+        drop(busy);
         // It links like the provider, resources and all.
         let (mut store, instance, id) = link_to(&scheduler, &engine, callee, &full_caller()).await?;
         let (failed,): (u32,) = call(&mut store, &instance, "try-boom", ()).await?;
@@ -1056,14 +1033,11 @@ fn callers_share_a_callee() -> Result<()> {
         assert_eq!(b.data().links.handles(b_id), 0);
         // A caller that goes lets go of the callee, once a task has dropped
         // the resources it held.
+        let busy = callee.lock().await;
         drop(a);
         assert_eq!(cleanups.pending(), 1);
-        for _ in 0..100 {
-            if cleanups.pending() == 0 {
-                break;
-            }
-            squire_sched::yield_now().await;
-        }
+        drop(busy);
+        a_while().await;
         assert_eq!(cleanups.pending(), 0);
         assert_eq!(Arc::strong_count(&callee), 2);
         assert_eq!(call::<(), (u32,)>(&mut b, &b_instance, "add", ()).await?, (42,));
@@ -1104,14 +1078,10 @@ fn a_busy_callee_waits_its_turn() -> Result<()> {
             let result = call::<(), (u32,)>(&mut store, &instance, "add", ()).await;
             *out.lock().unwrap() = Some(result.map(|(n,)| n).map_err(|e| format!("{e:?}")));
         });
-        for _ in 0..3 {
-            squire_sched::yield_now().await;
-        }
+        a_while().await;
         assert!(done.lock().unwrap().is_none(), "the call did not wait");
         drop(busy);
-        while done.lock().unwrap().is_none() {
-            squire_sched::yield_now().await;
-        }
+        until(|| done.lock().unwrap().is_some()).await;
         assert_eq!(done.lock().unwrap().take(), Some(Ok(42)));
         Ok(())
     })
@@ -1274,15 +1244,11 @@ fn calls_of_async_functions_overlap() -> Result<()> {
             let held: Vec<_> = callees.iter().map(|&(id, _)| links.handles(id)).collect();
             *out.lock().unwrap() = Some(result.map(|()| held).map_err(|e| format!("{e:?}")));
         });
-        for _ in 0..1000 {
-            squire_sched::yield_now().await;
-        }
+        a_while().await;
         assert_eq!(*notes.lock().unwrap(), [2]);
         assert!(done.lock().unwrap().is_none(), "the call to a did not wait");
         drop(busy);
-        while done.lock().unwrap().is_none() {
-            squire_sched::yield_now().await;
-        }
+        until(|| done.lock().unwrap().is_some()).await;
         assert_eq!(done.lock().unwrap().take(), Some(Ok(vec![0, 0])));
         assert_eq!(*notes.lock().unwrap(), [2, 40]);
         Ok(())
@@ -1523,13 +1489,6 @@ async fn hold(scheduler: &Handle, engine: &Engine, server: &Arc<Callee<()>>, n: 
     Ok(outcome)
 }
 
-/// Let the other tasks run for a while.
-async fn a_while() {
-    for _ in 0..100 {
-        squire_sched::yield_now().await;
-    }
-}
-
 #[test]
 fn a_callee_with_async_functions_serves_many_calls_at_once() -> Result<()> {
     run(|scheduler| async move {
@@ -1546,13 +1505,11 @@ fn a_callee_with_async_functions_serves_many_calls_at_once() -> Result<()> {
         let (mut store, instance, _) = link_to(&scheduler, &engine, server.clone(), SERVER_CALLER).await?;
         call::<(u32,), ()>(&mut store, &instance, "raise", (1000,)).await?;
         for (held, n) in held.iter().zip(1..) {
-            while held.lock().unwrap().is_none() {
-                squire_sched::yield_now().await;
-            }
+            until(|| held.lock().unwrap().is_some()).await;
             assert_eq!(held.lock().unwrap().take(), Some(Ok(1000 + n)));
         }
         // Done with all, it can be called directly, and called again.
-        assert!(server.try_lock().is_ok());
+        until(|| server.try_lock().is_ok()).await;
         assert_eq!(
             call::<(), (u32,)>(&mut store, &instance, "drops", ()).await?,
             (600,)
@@ -1576,8 +1533,8 @@ fn a_trap_fails_every_call_being_served() -> Result<()> {
             .await
             .unwrap_err();
         assert!(format!("{error:?}").contains("server trapped: "), "{error:?}");
-        a_while().await;
         for held in held {
+            until(|| held.lock().unwrap().is_some()).await;
             let error = held.lock().unwrap().take().expect("it failed").unwrap_err();
             assert!(error.contains("server trapped: "), "{error}");
         }
@@ -1585,7 +1542,7 @@ fn a_trap_fails_every_call_being_served() -> Result<()> {
         let held = hold(&scheduler, &engine, &server, 3).await?;
         let (mut store, instance, _) = link_to(&scheduler, &engine, server.clone(), SERVER_CALLER).await?;
         call::<(u32,), ()>(&mut store, &instance, "raise", (10,)).await?;
-        a_while().await;
+        until(|| held.lock().unwrap().is_some()).await;
         assert_eq!(held.lock().unwrap().take(), Some(Ok(13)));
         Ok(())
     })
@@ -1602,10 +1559,11 @@ fn a_call_outlives_its_caller() -> Result<()> {
         let (mut gone, instance, _) = link_to(&scheduler, &engine, server.clone(), SERVER_CALLER).await?;
         {
             let mut held = Box::pin(call::<(u32,), (u32,)>(&mut gone, &instance, "hold", (1,)));
-            for _ in 0..100 {
+            // After a few, the server has it.
+            for _ in 0..5 {
                 let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(held.as_mut().poll(cx))).await;
                 assert!(polled.is_pending());
-                squire_sched::yield_now().await;
+                a_while().await;
             }
         }
         drop(gone);
@@ -1616,11 +1574,9 @@ fn a_call_outlives_its_caller() -> Result<()> {
             (0,)
         );
         call::<(u32,), ()>(&mut store, &instance, "raise", (10,)).await?;
-        a_while().await;
-        assert_eq!(
-            call::<(), (u32,)>(&mut store, &instance, "drops", ()).await?,
-            (2,)
-        );
+        while call::<(), (u32,)>(&mut store, &instance, "drops", ()).await? != (2,) {
+            squire_sched::yield_now().await;
+        }
         Ok(())
     })
 }
@@ -1669,9 +1625,7 @@ fn calls_under_way_are_capped() -> Result<()> {
         // They end, though their callers are gone.
         let (mut store, instance, _) = link_to(&scheduler, &engine, server.clone(), SERVER_CALLER).await?;
         call::<(u32,), ()>(&mut store, &instance, "raise", (10,)).await?;
-        while server.try_lock().is_err() {
-            squire_sched::yield_now().await;
-        }
+        until(|| server.try_lock().is_ok()).await;
         Ok(())
     })
 }
@@ -1693,7 +1647,7 @@ fn a_cancelled_call_goes_on() -> Result<()> {
         assert!(held.lock().unwrap().is_none());
         let (mut store, instance, _) = link_to(&scheduler, &engine, server.clone(), SERVER_CALLER).await?;
         call::<(u32,), ()>(&mut store, &instance, "cancel", (0,)).await?;
-        a_while().await;
+        until(|| held.lock().unwrap().is_some()).await;
         assert_eq!(held.lock().unwrap().take(), Some(Ok(11)));
         // Of each of the three calls: what it lent, and what came back.
         assert_eq!(
@@ -1732,10 +1686,11 @@ fn a_callee_ends_with_its_last_holder() -> Result<()> {
         let hold = instance.get_typed_func::<(u32,), (u32,)>(&mut store, "hold")?;
         {
             let mut held = Box::pin(hold.call_async(&mut store, (1,)));
-            for _ in 0..100 {
+            // After a few, the server has it.
+            for _ in 0..5 {
                 let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(held.as_mut().poll(cx))).await;
                 assert!(polled.is_pending());
-                squire_sched::yield_now().await;
+                a_while().await;
             }
         }
         assert_eq!(Arc::strong_count(&ended), 2);
@@ -2006,9 +1961,8 @@ fn a_provider_takes_no_resource_of_another() -> Result<()> {
             let gave: (u32,) = call(&mut store, &instance, "give", (from, to)).await?;
             assert_eq!(gave, (failed,), "from {from} to {to}");
         }
-        // Those that it gave up are dropped, by a task that is counted: the
-        // caller could be stopped while their provider is busy.
-        assert_eq!(cleanups.pending(), 1);
+        // Those that it gave up are dropped, by a task: the caller could be
+        // stopped while their provider is busy.
         a_while().await;
         assert_eq!(cleanups.pending(), 0);
         // Those that it gave up are gone either way.

@@ -12,6 +12,7 @@ const KERNEL = [
     "squire:clock/clock@0.1.0",
     "squire:clock/timer@0.1.0",
     "squire:clock/wall-clock@0.1.0",
+    "squire:shared/memory@0.1.0",
 ]
 
 /// What the kernel provides only to a service it is given to.

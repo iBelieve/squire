@@ -80,17 +80,20 @@ pub fn _print(args: fmt::Arguments) {
     console.write_fmt(args).ok();
 }
 
-/// Send `byte`, an ASCII character, for the UART's driver (`devices.rs`):
-/// through the console, so it waits for room as the kernel's own output does.
-pub fn send_for_driver(byte: u8) {
+/// Send `bytes`, ASCII characters, for the UART's driver (`devices.rs`):
+/// through the console, so it waits for room as the kernel's own output does,
+/// and nothing that another core prints gets in between.
+pub fn send_for_driver(bytes: impl Iterator<Item = u8>) {
     let mut console = CONSOLE.lock();
-    if let Some(uart) = &mut console.uart {
-        uart.put_byte(byte);
+    for byte in bytes {
+        if let Some(uart) = &mut console.uart {
+            uart.put_byte(byte);
+        }
+        if let Some(screen) = &mut console.screen {
+            screen.put(byte as char);
+        }
+        console.driver_mid_line = byte != b'\n';
     }
-    if let Some(screen) = &mut console.screen {
-        screen.put(byte as char);
-    }
-    console.driver_mid_line = byte != b'\n';
 }
 
 /// Print even if the code that panicked, or that the panic interrupted, has

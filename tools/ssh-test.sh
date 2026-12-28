@@ -69,6 +69,9 @@ expect "unknown command: rnu (try help)" 1
 squire "$host" spawn apps/spinner.wasm </dev/null
 [[ "$output" == *"runs in the background: "* && "$status" == 0 ]] || fail "expected spinner to run, got \"$output\""
 name=$(sed -n 's/ runs in the background: .*//p' <<<"$output")
+# By then it has printed a line, as it does once a second, which goes to the
+# console (tools/qemu-test.sh looks for it).
+sleep 2
 squire "$host" stop "$name" </dev/null
 expect "stopping $name: it stops at the next timer tick it runs in" 0
 

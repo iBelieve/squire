@@ -1,8 +1,8 @@
 //! ARM generic timer, using the EL1 virtual timer.
 //!
-//! Each tick re-arms the comparator one interval later, bumps a counter and
-//! advances Wasmtime's epoch, which is how running WebAssembly notices that
-//! time has passed (see `wasm.rs`).
+//! Only core 0's ticks. Each tick re-arms the comparator one interval later, bumps a counter and
+//! advances Wasmtime's epoch, which is how running WebAssembly notices, on
+//! every core, that time has passed (see `wasm.rs`).
 
 use crate::arch::{read_sysreg, write_sysreg};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -20,12 +20,16 @@ pub fn counter_freq() -> u64 {
     read_sysreg!(cntfrq_el0)
 }
 
-/// The virtual counter, ticking at [`counter_freq`] Hz.
+/// The virtual counter, ticking at [`counter_freq`] Hz. It is the same on
+/// every core.
 pub fn counter() -> u64 {
+    // Without this the core may read it early, ahead of what comes before,
+    // such as learning of another core's later time.
+    crate::arch::instruction_sync_barrier();
     read_sysreg!(cntvct_el0)
 }
 
-/// Start ticking `hz` times a second.
+/// Start ticking `hz` times a second, on this core.
 pub fn init(hz: u64) {
     let interval = counter_freq() / hz;
     INTERVAL.store(interval, Ordering::Relaxed);
@@ -48,4 +52,5 @@ pub fn handle_irq() {
     write_sysreg!(cntv_cval_el0, deadline);
     TICKS.fetch_add(1, Ordering::Relaxed);
     crate::wasm::tick();
+    crate::schedule::tick();
 }
