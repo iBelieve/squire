@@ -51,7 +51,7 @@ test "functions of every type" {
         ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nlet f = fn(q) {{ q.about() }}\nprint(f(1))", "2:19: cannot tell the type of this, for its .about(): add a type"),
         ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nfn T.of<comptime T>(n: Int) -> Str {{ \"{{T.name}}{{n}}\" }}\nresource File {{ n: Int }}\nfn show<U>(own x: U) -> Nil {{ print(5.about(), Int.of(1)); drop(x) }}\nshow(File {{ n: 1 }})", "about: fn<T>(T) -> Str; of: fn<T>(Int) -> Str; resource File; show: fn<U>(U)"),
         ("fn T.zero<comptime T>(n: Int) -> Str {{ \"{{T.name}}{{n}}\" }}\nrecord Stack<A> {{ items: List<A> }}\nfn Stack<A>.zero(n: Int) -> Str {{ \"own {{n}}\" }}\nfn T.both<comptime T>(self) -> Str {{ T.zero(1) }}\nprint(Stack {{ items: [1] }}.both(), 1.both())", "zero: fn<T>(Int) -> Str; record Stack<A>; Stack.zero: fn<A>(Int) -> Str; both: fn<T>(T) -> Str"),
-        ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nfn show(p: Int, q: Str) {{\n    let about = p.about()\n    print(about, q.about())\n}}\nshow(1, \"a\")", "about: fn<T>(T) -> Str; show: fn(Int, Str) -> Nil"),
+        ("fn T.about<comptime T>(self) -> Str {{ T.name }}\nfn show(p: Int, q: Str) {{\n    let about = p.about()\n    print(about, q.about())\n}}\nshow(1, \"a\")", "about: fn<T>(T) -> Str; show: fn(Int, Str)"),
         ("const MOST = 3\nfn f(LEAST: Int) -> Bool {{ LEAST < MOST }}\nprint(f(1))", "MOST: Int; f: fn(Int) -> Bool"),
     ])
 }

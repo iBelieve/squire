@@ -380,30 +380,32 @@ fn Checker.gives_away(self, call: LendingCall, i: Int) -> Result<Bool, Str> {
 
 // Methods.
 
+/// `Counter.new(...)`, `List<Str>.f()`: the call, if `base` is a type's name, not a value.
+fn Checker.call_on_type(self, note: Note, base: Expr, name: Str, args: List<Arg>) -> Option<Result<Ty, Str>> {
+    match base.kind {
+        .Var(of) if self.is_type(of.means) => Some(match self.for_all(note, name) {
+            Some(f) if !self.known.globals.contains_key("{of.means}.{name}") => self.call_for_type(note, f, .Named { name: of, args: [] }, args),
+            _ => self.static_call(note, of: of.means, name, args),
+        }),
+        .TypeOf(ty) => {
+            // Its own comes first, but goes by the type's name alone.
+            if let .Named { name: of, .. } = ty and self.known.globals.contains_key("{of.means}.{name}") {
+                return Some(Err("{of.text} has a function of its own named {name}, for whatever it holds: write {of.text}.{name}(...)"))
+            }
+            Some(match self.for_all(note, name) {
+                Some(f) => self.call_for_type(note, f, ty, args),
+                None => Err("no function of every type is named {name} here: a type with <...> before a dot is for those, so leave <...> out for the type's own"),
+            })
+        }
+        _ => None,
+    }
+}
+
 /// `base.name(args)`: the method `name` of the type of `base`, or else the built-in `name` with `base` first. On a value
 /// whose type is a type parameter, the method of a trait it must have.
 pub fn Checker.method_call(self, note: Note, base: Expr, name: Str, args: List<Arg>) -> Result<Ty, Str> {
-    // `Counter.new(...)`: a type's name, not a value's.
-    match base.kind {
-        .Var(of) if self.is_type(of.means) => {
-            if let Some(f) = self.for_all(note, name) and !self.known.globals.contains_key("{of.means}.{name}") {
-                return self.call_for_type(note, f, .Named { name: of, args: [] }, args)
-            }
-            return self.static_call(note, of: of.means, name, args)
-        }
-        .TypeOf(ty) => {
-            if let .Named { name: of, args: given } = ty and self.known.globals.contains_key("{of.means}.{name}") {
-                if given.len() > 0 {
-                    return Err("{of.text} has a function of its own named {name}, for whatever it holds: write {of.text}.{name}(...)")
-                }
-                return self.static_call(note, of: of.means, name, args)
-            }
-            let Some(f) = self.for_all(note, name) else {
-                return Err("no function of every type is named {name} here: a type with <...> before a dot is for those, so leave <...> out for the type's own")
-            }
-            return self.call_for_type(note, f, ty, args)
-        }
-        _ => {}
+    if let Some(ty) = self.call_on_type(note, base, name, args) {
+        return ty
     }
     var base_type = self.expr(base)?
     var ty = self.unknowns.concrete(base_type)
