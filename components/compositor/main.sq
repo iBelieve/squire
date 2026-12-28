@@ -19,7 +19,7 @@
 // only waits for its window's events.
 use @/layout/{Box, Point, Tree, Spec, Given, Field, lay_out, TITLE_HEIGHT, MAX_TEXT, MAX_SENT}
 use @/keys/{Keys, Action}
-use @/screen/{Screen, Drawn, Spot, screen_size, keys, spots, window_shapes, keep_image, forget_images}
+use @/screen/{Screen, Drawn, Spot, screen_size, keys, spots, window_marks, paint_canvas, forget_canvases}
 use squire:clock/Timer
 use squire:shared/Memory
 
@@ -64,7 +64,6 @@ let screen = Screen.new(size)
 // From the bottom to the top: the last has the keyboard.
 var windows: List<Win> = []
 var next_id = 1
-var next_image = u32(1)
 // Which of the pointer's buttons were down.
 var buttons = 0
 var dragging: Option<Drag> = None
@@ -150,7 +149,7 @@ fn open(title: Str) -> Result<Int, Str> {
     next_id += 1
     let corner = new_corner()
     let tree = lay_out([Spec { id: 0, parent: None, given: .Column }], None)?
-    let empty = Drawn { place: Box { x: 0, y: 0, w: 0, h: 0 }, shapes: [] }
+    let empty = Drawn { id, place: Box { x: 0, y: 0, w: 0, h: 0 }, marks: [] }
     windows.push(Win { id: id, title: title, corner, tree: tree, events: [], focus: None, pressed: None, drawn: empty })
     let top = windows.len() - 1
     if top > 0 {
@@ -187,7 +186,7 @@ fn close(id: Int) {
                 }
             }
             windows = kept
-            forget_images(win.tree, None)
+            forget_canvases(id, None)
             screen.add_damage(win.place())
             match dragging {
                 Some(d) => if d.id == id { dragging = None },
@@ -209,8 +208,8 @@ fn redraw(i: Int) -> Result<Nil, Str> {
     let focused = i == windows.len() - 1
     // Only the window with the keyboard shows which field it types into.
     let focus = if focused { win.focus } else { None }
-    let shapes = window_shapes(win.corner, win.title, win.tree, focused, focus, pressed: win.pressed)?
-    win.drawn = Drawn { place: win.place(), shapes: shapes }
+    let marks = window_marks(win.corner, win.title, win.tree, focused, focus, pressed: win.pressed)?
+    win.drawn = Drawn { id: win.id, place: win.place(), marks }
     screen.add_damage(win.place())
     Ok(nil)
 }
@@ -244,7 +243,7 @@ fn show(id: Int, nodes: List<Windows.Node>) -> Result<Nil, Str> {
     win.focus = same_node(win.focus, old: win.tree, new: tree)
     win.pressed = same_node(win.pressed, old: win.tree, new: tree)
     screen.add_damage(win.place())
-    forget_images(win.tree, Some(tree))
+    forget_canvases(id, Some(tree))
     win.tree = tree
     redraw(i)
 }
@@ -289,18 +288,14 @@ fn paint(id: Int, canvas_id: Int, pixels: Memory.SharedBuffer) -> Result<Nil, St
     }
     let node = win.tree.nodes[place]
     match node.look {
-        .Canvas(canvas) => {
+        .Canvas => {
             let r = node.place
             if int(pixels.size()) != r.w * r.h * 4 {
                 return Err("canvas {canvas_id} is {r.w}x{r.h}, which takes {r.w * r.h * 4} bytes, not {pixels.size()}")
             }
-            let image = canvas.image.unwrap_or(next_image)
-            keep_image(image, width: r.w, height: r.h, pixels)?
-            if canvas.image is None {
-                next_image += u32(1)
-                canvas.image = Some(image)
-            }
-            redraw(i)
+            paint_canvas(id, canvas: node, pixels)?
+            screen.add_damage(r.moved(win.corner))
+            Ok(nil)
         }
         _ => Err("node {canvas_id} is not a canvas in the window"),
     }
@@ -488,7 +483,7 @@ fn left_down() -> Result<Nil, Str> {
             }
             Ok(nil)
         }
-        .Canvas(_) => {
+        .Canvas => {
             win.pressed = Some(place)
             canvas_pointer()
             Ok(nil)

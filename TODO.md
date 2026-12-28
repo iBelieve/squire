@@ -208,7 +208,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Use `U8x16` where the prelude and the compiler's lexer search text one byte at a time (`byte_find`, comments, names), once the seed knows the type. Measure it on a Raspberry Pi too: the numbers so far are from x86.
 - Let a contract pass a record or an enum of another package's interface, as it can a resource. It has to define its own now.
 - Let a contract of a package both lend and give away the same record or enum type that holds a resource. WIT says in the type itself whether the resource is lent, so the package needs a type for each now.
-- Let a Rust component be lent resources inside a list. `wit-bindgen` 0.64.1 makes code for that which does not compile: it keeps one handle for the whole list. A record or an enum that is not in a list works.
+- Drop `vendor/wit-bindgen-rust` once a `wit-bindgen` release fixes exports that are lent a list of resources (its README says what the patch does). The bug is not reported upstream yet.
 - End the loan of a shared buffer when its caller cancels the call. The callee can use it until its call ends now, even if the caller gave the buffer to another component since.
 
 ## Graphics (`components/compositor`, `components/paint`, `drivers/virtio-gpu.sq`, `drivers/virtio-input.sq`)

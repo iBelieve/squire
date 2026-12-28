@@ -90,12 +90,6 @@ pub class Field {
     var sent: List<Str>,
 }
 
-// A canvas, and what the app painted on it, if it has: the number that paint
-// keeps the image by.
-pub class CanvasState {
-    var image: Option<U32>,
-}
-
 // What a node is, as the compositor keeps it.
 pub enum Look {
     Column,
@@ -103,7 +97,8 @@ pub enum Look {
     Text(Str),
     Button(Str),
     Field(Field),
-    Canvas(CanvasState),
+    // What the app painted on it, the screen keeps (screen.sq).
+    Canvas,
 }
 
 // A node as the app gave it: `kind` is how `Look` is, but for a text field
@@ -130,7 +125,7 @@ pub class Item {
 
 pub fn Item.is_canvas(self) -> Bool {
     match self.look {
-        .Canvas(_) => true,
+        .Canvas => true,
         _ => false,
     }
 }
@@ -161,7 +156,7 @@ fn kind_number(look: Look) -> Int {
         .Text(_) => 2,
         .Button(_) => 3,
         .Field(_) => 4,
-        .Canvas(_) => 5,
+        .Canvas => 5,
     }
 }
 
@@ -175,9 +170,15 @@ pub class Tree {
     content: Box,
 }
 
-// The images on its canvases.
-pub fn Tree.images(self) -> List<U32> {
-    self.nodes.iter().map(fn(node) { match node.look { .Canvas(canvas) => canvas.image, _ => None } }).flatten().to_list()
+// Whether the node `id` is a canvas `width` by `height`.
+pub fn Tree.has_canvas(self, id: Int, width: Int, height: Int) -> Bool {
+    match self.place_of(id) {
+        Some(place) => {
+            let item = self.nodes[place]
+            item.is_canvas() && item.place.w == width && item.place.h == height
+        }
+        None => false,
+    }
 }
 
 // The node at `p` in the window that is not a column or a row, by place,
@@ -209,8 +210,8 @@ pub fn measure(text: Str, bold: Bool) -> Result<Paint.TextSize, Str> {
 }
 
 // Check `specs` and lay them out. What the person typed into a text field
-// of `old`, and what the app painted on a canvas of it, stay in a node with
-// the same id and kind (and size, for a canvas).
+// of `old` stays in a field with the same id. (What the app painted on a
+// canvas the screen keeps: see `forget_canvases`.)
 pub fn lay_out(specs: List<Spec>, old: Option<Tree>) -> Result<Tree, Str> {
     if specs.len() < 1 || specs.len() > MAX_NODES {
         return Err("a tree has 1 to {MAX_NODES} nodes, not {specs.len()}")
@@ -323,7 +324,7 @@ fn make(spec: Spec, old: Option<Tree>) -> Result<Item, Str> {
             if width < 1 || height < 1 || width > MAX_SIZE || height > MAX_SIZE {
                 return Err("canvas {id} is {width}x{height}: a canvas is 1 to {MAX_SIZE} pixels each way")
             }
-            Ok(item(id, .Canvas(CanvasState { image: canvas_like(id, width, height, old) }), width, height))
+            Ok(item(id, .Canvas, width, height))
         }
     }
 }
@@ -365,21 +366,4 @@ fn field_like(id: Int, given: Str, old: Option<Tree>) -> Field {
         }
     }
     fresh
-}
-
-// What the app painted on the canvas `id` of `old`, if it is the same size.
-fn canvas_like(id: Int, width: Int, height: Int, old: Option<Tree>) -> Option<U32> {
-    match old {
-        Some(tree) => match tree.place_of(id) {
-            Some(place) => {
-                let item = tree.nodes[place]
-                match item.look {
-                    .Canvas(canvas) => if item.place.w == width && item.place.h == height { canvas.image } else { None },
-                    _ => None,
-                }
-            }
-            None => None,
-        },
-        None => None,
-    }
 }

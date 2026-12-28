@@ -28,43 +28,62 @@ fake Display {
 // Text is 8 pixels a character, and 4 more than its size high.
 fake Paint {
     var paint_works = true
-    var last: List<Paint.Shape> = []
-    // The bytes of each image it keeps, by its number.
-    var images: Map<U32, Int> = Map()
+    // The images of the last draw: their places, and the first byte of each.
+    var images: List<(Paint.Rect, U8)> = []
 
     fn measure(text: Str, font: Paint.Font) -> Result<Paint.TextSize, Str> {
         Ok(Paint.TextSize { width: s32(8 * text.char_len()), height: s32(int(font.size) + 4) })
     }
 
-    fn keep(image: U32, size: Paint.ImageSize, pixels: Memory.SharedBuffer) -> Result<Nil, Str> {
-        if !paint_works { return Err("it trapped") }
-        assert_eq(pixels.size(), size.width * size.height * u32(4))
-        images[image] = int(pixels.size())
-        Ok(nil)
-    }
-
-    fn forget(image: U32) -> Result<Nil, Str> {
-        let _ = images.remove(image)
-        Ok(nil)
-    }
-
     fn draw(area: Rect, shapes: List<Shape>, into: Memory.SharedBuffer) -> Result<Nil, Str> {
         if !paint_works { return Err("it trapped") }
         assert(int(into.size()) >= int(area.width) * int(area.height) * 4, "room for {area}")
-        last = list(shapes)
+        images = []
+        for shape in shapes {
+            match shape {
+                .Image { place, pixels } => {
+                    assert_eq(pixels.size(), u32(int(place.width) * int(place.height) * 4))
+                    images.push((place, pixels.read(offset: u32(0), len: u32(1))[0]))
+                }
+                _ => {}
+            }
+        }
         Ok(nil)
     }
 }
 
 fake Memory {
-    resource SharedBuffer { size: U32 }
+    var memory_left = 1 << 30
+    // How many buffers that `allocate` made are there.
+    var allocated = 0
 
-    fn allocate(size: U32) -> Result<SharedBuffer, Str> { Ok(SharedBuffer { size }) }
+    resource SharedBuffer { var bytes: Bytes, allocated: Bool }
 
-    fn SharedBuffer.size(self) -> U32 { self.size }
+    fn allocate(size: U32) -> Result<SharedBuffer, Str> {
+        if int(size) > memory_left { return Err("no room") }
+        allocated += 1
+        Ok(SharedBuffer { bytes: bytes([0].repeat(int(size))), allocated: true })
+    }
+
+    fn SharedBuffer.drop(self) {
+        if self.allocated { allocated -= 1 }
+    }
+
+    fn SharedBuffer.size(self) -> U32 { u32(self.bytes.len()) }
+
+    fn SharedBuffer.read(self, offset: U32, len: U32) -> Bytes { self.bytes[int(offset)..int(offset) + int(len)] }
+
+    fn SharedBuffer.write(self, offset: U32, bytes: Bytes) {
+        self.bytes = self.bytes[0..int(offset)] + bytes + self.bytes[int(offset) + bytes.len()..self.bytes.len()]
+    }
 }
 
-fn buffer(size: Int) -> Memory.SharedBuffer { Memory.SharedBuffer { size: u32(size) } }
+// A buffer of `size` bytes, each `shade`.
+fn buffer(size: Int, shade: Int = 0) -> Memory.SharedBuffer { Memory.SharedBuffer { bytes: bytes([u8(shade)].repeat(size)), allocated: false } }
+
+// How many canvases have a copy of what was painted on them: the buffers the
+// compositor made, but the one it draws into.
+fn painted_canvases() -> Int { allocated - 1 }
 
 // Devices that hand out what is `coming`, a batch a read.
 fake Keyboard {
@@ -199,31 +218,45 @@ test "a painted canvas must be the canvas's size" {
     assert_eq(window.paint(u32(3), buffer(10)), Err("canvas 3 is 100x50, which takes 20000 bytes, not 10"))
     assert_eq(window.paint(u32(7), buffer(10)), Err("node 7 is not a canvas in the window"))
     assert_eq(window.paint(u32(70), buffer(10)), Err("node 70 is not a canvas in the window"))
-    // Painted again, it is the same image.
-    window.paint(u32(3), buffer(100 * 50 * 4))?
-    assert_eq(images.iter().to_list(), [(u32(1), 100 * 50 * 4)])
-    // The image stays while the app shows a tree with the same canvas.
-    window.show([node(0, None, .Column), node(3, Some(0), .Canvas(Windows.Size { width: u32(100), height: u32(50) }))])?
-    match windows[0].tree.nodes[1].look {
-        .Canvas(canvas) => assert_eq(canvas.image, Some(u32(1))),
-        _ => assert(false, "a canvas"),
-    }
-    assert_eq(images.len(), 1)
-    // And goes with one of another size, or with the window.
-    window.show([node(0, None, .Column), node(3, Some(0), .Canvas(Windows.Size { width: u32(10), height: u32(5) }))])?
-    assert_eq(images.len(), 0)
-    window.paint(u32(3), buffer(10 * 5 * 4))?
-    assert_eq(images.iter().to_list(), [(u32(2), 10 * 5 * 4)])
-    close(windows[0].id)
-    assert_eq(images.len(), 0)
 }
 
-test "a canvas that paint cannot keep stays as it was" {
+// Where the top window's canvas `id` is on the screen.
+fn canvas_on_screen(id: Int) -> Paint.Rect {
+    let win = windows[windows.len() - 1]
+    let b = win.tree.nodes[win.tree.place_of(id).expect("a canvas")].place.moved(win.corner)
+    Paint.Rect { x: s32(b.x), y: s32(b.y), width: s32(b.w), height: s32(b.h) }
+}
+
+test "paint is lent a copy of what was painted on a canvas, until the canvas goes" {
     let window = controls()?
-    paint_works = false
-    assert_eq(window.paint(u32(3), buffer(100 * 50 * 4)), Err("paint: it trapped"))
-    paint_works = true
-    assert_eq(windows[0].tree.images(), [])
+    let image = canvas_on_screen(3)
+    window.paint(u32(3), buffer(100 * 50 * 4, shade: 7))?
+    assert_eq(images, [(image, u8(7))])
+    // Painted again, the copy changes, and is drawn where it changed.
+    window.paint(u32(3), buffer(100 * 50 * 4, shade: 9))?
+    assert_eq(images, [(image, u8(9))])
+    assert_eq(painted_canvases(), 1)
+    // It stays while the app shows a tree with the same canvas.
+    window.show([node(0, None, .Column), node(3, Some(0), .Canvas(Windows.Size { width: u32(100), height: u32(50) }))])?
+    flush()?
+    assert_eq(images, [(canvas_on_screen(3), u8(9))])
+    // And goes with one of another size, which is white until painted.
+    window.show([node(0, None, .Column), node(3, Some(0), .Canvas(Windows.Size { width: u32(10), height: u32(5) }))])?
+    flush()?
+    assert_eq((images, painted_canvases()), ([], 0))
+    window.paint(u32(3), buffer(10 * 5 * 4, shade: 1))?
+    assert_eq(painted_canvases(), 1)
+    // Or with the window.
+    close(windows[0].id)
+    assert_eq(painted_canvases(), 0)
+}
+
+test "a canvas with no memory for its copy stays as it was" {
+    let window = controls()?
+    memory_left = 100
+    assert_eq(window.paint(u32(3), buffer(100 * 50 * 4)), Err("no memory for canvas 3: no room"))
+    memory_left = 1 << 30
+    assert_eq((images, painted_canvases()), ([], 0))
 }
 
 test "typing goes into the field clicked, and tab goes to the next" {

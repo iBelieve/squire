@@ -69,12 +69,111 @@ fn rect(b: Box) -> Paint.Rect {
     Paint.Rect { x: s32(b.x), y: s32(b.y), width: s32(b.w), height: s32(b.h) }
 }
 
-fn fill(b: Box, radius: Int, colour: Paint.Colour) -> Paint.Shape {
-    .Fill { place: rect(b), radius: u32(radius), colour: colour }
+// A shape as the screen keeps it: one of paint's shapes, but a canvas by its
+// node, as paint is lent the canvas's pixels only while it draws.
+pub enum Mark {
+    Fill { place: Box, radius: Int, colour: Paint.Colour },
+    Text { text: Str, at: Point, font: Paint.Font, colour: Paint.Colour },
+    Canvas { place: Box, node: Int },
+    Clip(Box),
+    Unclip,
 }
 
-fn text(s: Str, at: Point, font: Paint.Font, colour: Paint.Colour) -> Paint.Shape {
-    .Text { text: s, x: s32(at.x), y: s32(at.y), font: font, colour: colour }
+fn fill(b: Box, radius: Int, colour: Paint.Colour) -> Mark {
+    .Fill { place: b, radius, colour }
+}
+
+fn text(s: Str, at: Point, font: Paint.Font, colour: Paint.Colour) -> Mark {
+    .Text { text: s, at, font, colour }
+}
+
+// `mark` as paint's shape: a canvas the app has not painted yet is white.
+fn shape(mark: Mark) -> Paint.Shape {
+    match mark {
+        .Fill { place, radius, colour } => .Fill { place: rect(place), radius: u32(radius), colour },
+        .Text { text, at, font, colour } => .Text { text, x: s32(at.x), y: s32(at.y), font, colour },
+        .Canvas { place, node: _ } => .Fill { place: rect(place), radius: u32(0), colour: CANVAS },
+        .Clip(b) => .Clip(rect(b)),
+        .Unclip => .Unclip,
+    }
+}
+
+// What an app painted on the canvas `node` of its window `window`: a copy of
+// its own, `width` by `height`, so that it can draw it again.
+resource Painted { window: Int, node: Int, width: Int, height: Int, pixels: Memory.SharedBuffer }
+
+resource Canvases { var all: List<Painted> }
+
+let canvases = Canvases { all: [] }
+
+fn painted_at(all: List<Painted>, window: Int, node: Int) -> Option<Int> {
+    for i in 0..all.len() {
+        if all[i].window == window && all[i].node == node {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// Where the copy of what was painted on the canvas `mark` of the window
+// `window` is, if it is a canvas and was painted.
+fn painted_on(window: Int, mark: Mark) -> Option<Int> {
+    match mark {
+        .Canvas { place: _, node } => painted_at(canvases.all, window: window, node: node),
+        _ => None,
+    }
+}
+
+// Have the canvas `canvas` of the window `window` show a copy of `pixels`,
+// which has its size, until the app paints it again.
+pub fn paint_canvas(window: Int, canvas: Item, pixels: Memory.SharedBuffer) -> Result<Nil, Str> {
+    canvases.paint(window, canvas, pixels)
+}
+
+fn Canvases.paint(self, window: Int, canvas: Item, pixels: Memory.SharedBuffer) -> Result<Nil, Str> {
+    let size = int(pixels.size())
+    let i = match painted_at(self.all, window: window, node: canvas.id) {
+        Some(i) => i,
+        None => {
+            let copy = match Memory.allocate(u32(size)) {
+                Ok(b) => b,
+                Err(e) => { return Err("no memory for canvas {canvas.id}: {e}") }
+            }
+            self.all.push(Painted { window, node: canvas.id, width: canvas.place.w, height: canvas.place.h, pixels: copy })
+            self.all.len() - 1
+        }
+    }
+    var at = 0
+    while at < size {
+        let n = min(MAX_DRAW, size - at)
+        self.all[i].pixels.write(offset: u32(at), pixels.read(offset: u32(at), len: u32(n)))
+        at += n
+    }
+    Ok(nil)
+}
+
+// Let what the app painted on the canvases of the window `window` go, but on
+// those that `tree`, its new tree, still has at the same size.
+pub fn forget_canvases(window: Int, tree: Option<Tree>) {
+    canvases.forget(window, tree)
+}
+
+fn Canvases.forget(self, window: Int, tree: Option<Tree>) {
+    var kept: List<Painted> = []
+    while self.all.len() > 0 {
+        let p = self.all.pop()
+        if p.window != window || shows(tree, p) {
+            kept.push(p)
+        }
+    }
+    self.all = kept
+}
+
+fn shows(tree: Option<Tree>, p: Painted) -> Bool {
+    match tree {
+        Some(t) => t.has_canvas(id: p.node, width: p.width, height: p.height),
+        None => false,
+    }
 }
 
 // The screen's size.
@@ -157,10 +256,12 @@ pub fn Screen.add_damage(self, b: Box) {
 
 // A window as the screen draws it.
 pub record Drawn {
+    // The window's id.
+    id: Int,
     // Its place on the screen.
     place: Box,
     // Its shapes, where it is on the screen.
-    shapes: List<Paint.Shape>,
+    marks: List<Mark>,
 }
 
 // Draw what changed, with `windows` from the bottom to the top.
@@ -179,15 +280,28 @@ pub fn Screen.flush(self, windows: List<Drawn>) -> Result<Nil, Str> {
 }
 
 fn Screen.draw(self, band: Box, windows: List<Drawn>) -> Result<Nil, Str> {
-    var shapes = [fill(band, 0, DESKTOP)]
+    // What to draw, from the bottom up, and for each painted canvas where
+    // its copy is.
+    var marks = [(fill(band, 0, DESKTOP), None)]
     for w in windows {
-        match w.place.intersect(band) {
-            Some(_) => { shapes = shapes + w.shapes }
-            None => {}
+        if w.place.intersect(band) != None {
+            for mark in w.marks {
+                marks.push((mark, painted_on(window: w.id, mark)))
+            }
         }
     }
     if self.arrow().intersect(band) != None {
-        shapes = shapes + arrow_shapes(self.pointer)
+        for mark in arrow_marks(self.pointer) {
+            marks.push((mark, None))
+        }
+    }
+    // A painted canvas's copy is lent to paint in the list.
+    var shapes: lent List<Paint.Shape> = []
+    for m in marks {
+        match m {
+            (.Canvas { place, node: _ }, Some(i)) => shapes.push(.Image { place: rect(place), pixels: canvases.all[i].pixels }),
+            (mark, _) => shapes.push(shape(mark)),
+        }
     }
     Paint.draw(rect(band), shapes, frame).map_err(fn(e) { "paint: {e}" })?
     match Display.draw(Display.Area { x: u32(band.x), y: u32(band.y), width: u32(band.w), height: u32(band.h) }, frame) {
@@ -196,23 +310,8 @@ fn Screen.draw(self, band: Box, windows: List<Drawn>) -> Result<Nil, Str> {
     }
 }
 
-// Have `image` show `pixels` from now on, `width` by `height`.
-pub fn keep_image(image: U32, width: Int, height: Int, pixels: Memory.SharedBuffer) -> Result<Nil, Str> {
-    Paint.keep(image, Paint.ImageSize { width: u32(width), height: u32(height) }, pixels).map_err(fn(e) { "paint: {e}" })
-}
-
-// Let the images of `old` that `new` does not show go.
-pub fn forget_images(old: Tree, new: Option<Tree>) {
-    let kept = match new { Some(tree) => tree.images(), None => [] }
-    for image in old.images() {
-        if !kept.contains(image) {
-            let _ = Paint.forget(image)
-        }
-    }
-}
-
 // The arrow with its tip at `tip`: a fill for each run of a row.
-fn arrow_shapes(tip: Point) -> List<Paint.Shape> {
+fn arrow_marks(tip: Point) -> List<Mark> {
     var shapes = []
     for row in 0..ARROW.len() {
         let line = list(ARROW[row])
@@ -236,7 +335,7 @@ fn arrow_shapes(tip: Point) -> List<Paint.Shape> {
 // The shapes of a window with its corner at `corner`, titled `title`,
 // showing `tree`: whether it has the keyboard, and its focused and pressed
 // nodes by place.
-pub fn window_shapes(corner: Point, title: Str, tree: Tree, focused: Bool, focus: Option<Int>, pressed: Option<Int>) -> Result<List<Paint.Shape>, Str> {
+pub fn window_marks(corner: Point, title: Str, tree: Tree, focused: Bool, focus: Option<Int>, pressed: Option<Int>) -> Result<List<Mark>, Str> {
     let Point { x, y } = corner
     let w = tree.width
     let h = tree.height
@@ -253,15 +352,15 @@ pub fn window_shapes(corner: Point, title: Str, tree: Tree, focused: Bool, focus
     let ty = (TITLE_HEIGHT - int(size.height)) / 2
     shapes.push(text(title, Point { x: x + tx, y: y + ty }, TITLE_FONT, if focused { TITLE_FOCUSED_TEXT } else { TITLE_TEXT }))
     // The tree, clipped to the window inside its edge.
-    shapes.push(.Clip(rect(Box { x: x + b, y: y + TITLE_HEIGHT, w: w - 2 * b, h: h - TITLE_HEIGHT - b })))
+    shapes.push(.Clip(Box { x: x + b, y: y + TITLE_HEIGHT, w: w - 2 * b, h: h - TITLE_HEIGHT - b }))
     for i in 0..tree.nodes.len() {
-        shapes = shapes + node_shapes(tree.nodes[i], corner, focused: focus == Some(i), pressed: pressed == Some(i))?
+        shapes = shapes + node_marks(tree.nodes[i], corner, focused: focus == Some(i), pressed: pressed == Some(i))?
     }
     shapes.push(.Unclip)
     Ok(shapes)
 }
 
-fn node_shapes(node: Item, corner: Point, focused: Bool, pressed: Bool) -> Result<List<Paint.Shape>, Str> {
+fn node_marks(node: Item, corner: Point, focused: Bool, pressed: Bool) -> Result<List<Mark>, Str> {
     let r = node.place.moved(corner)
     match node.look {
         .Column | .Row => Ok([]),
@@ -280,7 +379,7 @@ fn node_shapes(node: Item, corner: Point, focused: Bool, pressed: Bool) -> Resul
             var shapes = [
                 fill(r, 4, if focused { TITLE_FOCUSED } else { CONTROL_EDGE }),
                 fill(Box { x: r.x + edge, y: r.y + edge, w: r.w - 2 * edge, h: r.h - 2 * edge }, 3, FIELD),
-                .Clip(rect(Box { x: r.x + FIELD_MARGIN_X - 1, y: r.y, w: r.w - 2 * FIELD_MARGIN_X + 3, h: r.h })),
+                .Clip(Box { x: r.x + FIELD_MARGIN_X - 1, y: r.y, w: r.w - 2 * FIELD_MARGIN_X + 3, h: r.h }),
                 text(field.text, Point { x: tx, y: r.y + FIELD_MARGIN_Y }, BODY, TEXT),
             ]
             if focused {
@@ -289,9 +388,6 @@ fn node_shapes(node: Item, corner: Point, focused: Bool, pressed: Bool) -> Resul
             shapes.push(.Unclip)
             Ok(shapes)
         }
-        .Canvas(canvas) => match canvas.image {
-            Some(image) => Ok([.Image { place: rect(r), image }]),
-            None => Ok([fill(r, 0, CANVAS)]),
-        },
+        .Canvas => Ok([.Canvas { place: r, node: node.id }]),
     }
 }
