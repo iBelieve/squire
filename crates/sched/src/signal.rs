@@ -12,12 +12,10 @@ use core::task::{Context, Poll, Waker};
 /// device's interrupt line.
 ///
 /// Raising it is one atomic store, so it is safe anywhere, an interrupt
-/// handler included. Nothing is woken there: the scheduler looks at the
-/// signals its tasks wait for on each pass, and wakes those that are
-/// raised. So the scheduler's rule holds that tasks are woken only inside
-/// its loop. A signal raised while the scheduler idles is noticed when the
-/// interrupt that raised it ends the idling (on the kernel, `wfi` returns),
-/// or at the latest on the next timer tick.
+/// handler included. No task is woken there: a core that looks for work also
+/// looks at the signals that tasks wait for, and wakes those tasks whose
+/// signal is raised. [`Handle::raise`](crate::Handle::raise) has a core that
+/// idles do that at once.
 pub struct Signal(AtomicBool);
 
 impl Signal {

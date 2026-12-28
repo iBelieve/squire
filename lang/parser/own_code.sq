@@ -1,5 +1,5 @@
 // What the tools that look at a program's code as it is written ask of it, once it is
-// checked: code that is there twice (dupes.sq), what it does not use (unused.sq), what
+// checked: code that is there twice (dupes.sq), arms that say the same (tables.sq), what it does not use (unused.sq), what
 // comptime made of it (expand.sq), and what its tests leave out (risk.sq).
 use @/dupes/{Repeat, errors, repeats}
 use @/expand/{Expanded, expanded}
@@ -8,6 +8,7 @@ use @/package/{Placed, Problem, Sources}
 use @/risk/{Risk, risks, untested}
 use @/run_session/Went
 use @/run_value/Value
+use @/tables/same_arms
 use @/types/Ty
 use @/unused/unused
 
@@ -47,11 +48,13 @@ fn OwnCode.tokens(self) -> List<Token> {
 pub fn OwnCode.repeats(self, lines: U32) -> List<Repeat> { repeats(self.tokens(), self.code.iter().map(fn(one) { one.stmt }).to_list(), lines) }
 
 /// What is wrong with it besides what the checker finds: what it does not use, if `called`
-/// says what other components call, and repeats that are too long, if `repeated`.
+/// says what other components call; arms of a match that should be one; and repeats that are
+/// too long, if `repeated`.
 pub fn OwnCode.problems(self, called: Option<List<Str>>, repeated: Bool) -> List<Problem> {
     let left = match called { Some(names) => unused(self.sources, self.code + self.originals, called: names, passed_on: self.passed_on, types: self.types, holding: self.holding), None => [] }
-    let repeats = if repeated { errors(self.tokens(), self.code.iter().map(fn(one) { one.stmt }).to_list()) } else { [] }
-    left + repeats
+    let code = self.code.iter().map(fn(one) { one.stmt }).to_list()
+    let repeats = if repeated { errors(self.tokens(), code) } else { [] }
+    left + same_arms(code + self.originals.iter().map(fn(one) { one.stmt }).to_list()) + repeats
 }
 
 /// The part of `code` that is for no test.

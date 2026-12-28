@@ -32,14 +32,14 @@
 // So code that is both complex and untested scores high. A score of LIMIT or more is an error
 // of `squire test` (`risky-code`): with no tests, that is a complexity of 5, and with every
 // way tested, 30 branches.
-use @/consts/CONVERSIONS
 use @/lexer/Pos
 use @/package/{Placed, Problem}
 use @/rules/is_check
 use @/run_code/{FITS, FITS_NOT, IN, PAST, arm_taken, guard_fails}
 use @/run_session/Went
 use @/scope/own_name
-use @/tree/{Arm, Expr, ExprKind, Function, Stmt}
+use @/tables/is_plain
+use @/tree/{Expr, ExprKind, Function, Stmt}
 use @/walk/{Node, stmts}
 
 /// The lowest score that is an error.
@@ -284,7 +284,7 @@ fn Expr.choices(self) -> List<Choice> {
     if let .Match { arms, form: .Match, .. } = kind {
         var found: List<Choice> = []
         for (i, arm) in arms.iter().enumerate() {
-            let of = Some(OfMatch { at: self.at, is_plain: arm.is_plain() })
+            let of = Some(OfMatch { at: self.at, is_plain: is_plain(arm) })
             found.push(Choice { is_branch: i == 0, arm: of, ..self.choice(arm.at, [(arm_taken(i), "the arm")]) })
             if let Some(guard) = arm.guard {
                 found.push(self.choice(guard.at, [(guard_fails(i), "the arm's guard being false")]))
@@ -299,35 +299,6 @@ fn Expr.choices(self) -> List<Choice> {
             [self.choice(self.at, [(IN, into), (other, past)])]
         }
         None => [],
-    }
-}
-
-/// Whether it only says what its case is.
-fn Arm.is_plain(self) -> Bool { self.guard is None && self.body.is_plain() }
-
-/// Whether it is only a value, put together from others: nothing in it is worked out but
-/// conversions.
-fn Expr.is_plain(self) -> Bool {
-    match self.runs() {
-        .Nil | .Bool(_) | .Int(_) | .Float(_) | .Char(_) | .Str(_) | .Case(_) | .Var(_) | .Argument(_) => true,
-        .Negative(inner) => inner.kind is .Int(_) | .Float(_),
-        .Field { base, .. } => base.is_plain(),
-        .List(items) | .Tuple(items) => items.iter().all(Expr.is_plain),
-        .Interp(parts) => parts.iter().all(fn(part) { match part { .Text(_) => true, .Code(code) => code.is_plain() } }),
-        .Record { fields, base, .. } => {
-            let from_plain = match base { Some(from) => from.is_plain(), None => true }
-            from_plain && fields.iter().all(fn(field) { field.value.is_plain() })
-        }
-        .Call { callee, args } => {
-            let makes = match callee.kind {
-                .Case(_) => true,
-                .Var(name) => !name.is_local && CONVERSIONS.contains(name.means),
-                _ => false,
-            }
-            makes && args.iter().all(fn(arg) { arg.value.is_plain() })
-        }
-        .Block(body) => body.len() == 1 && match body[0].kind { .Expr(only) => only.is_plain(), _ => false },
-        _ => false,
     }
 }
 

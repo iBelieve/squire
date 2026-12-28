@@ -34,7 +34,14 @@ pub fn data_sync_barrier() {
     unsafe { asm!("dsb sy", options(nostack)) };
 }
 
-/// Sleep until the next interrupt.
+/// Have what changed about code and system registers take effect before
+/// anything that follows.
+pub fn instruction_sync_barrier() {
+    // SAFETY: a barrier only.
+    unsafe { asm!("isb", options(nostack)) };
+}
+
+/// Sleep until the next interrupt, also if interrupts are masked.
 pub fn wait_for_interrupt() {
     // SAFETY: wfi has no effect beyond pausing the core.
     unsafe { asm!("wfi", options(nomem, nostack)) };

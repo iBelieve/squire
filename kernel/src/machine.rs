@@ -190,6 +190,18 @@ impl Machine {
             })
     }
 
+    /// The cores that PSCI can start (and the one that runs already), as
+    /// their `MPIDR_EL1` says which each is.
+    pub fn psci_cores(&self) -> impl Iterator<Item = u64> + '_ {
+        let cpus = self.tree.find("/cpus").into_iter();
+        cpus.flat_map(|cpus| cpus.children().map(move |node| (cpus.cells(), node)))
+            .filter(|(_, node)| {
+                let text = |name| node.property(name).and_then(|p| p.as_str());
+                text("device_type") == Some("cpu") && text("enable-method") == Some("psci") && node.enabled()
+            })
+            .filter_map(|(cells, node)| Some(number(node.property("reg")?.value, 0, cells.address)? as u64))
+    }
+
     /// The memory to map for the registers of every device above, in whole
     /// blocks of `granule` bytes.
     pub fn device_memory(&self, granule: usize) -> Ranges<16> {
@@ -440,6 +452,13 @@ mod tests {
                     t.cells("reg", &[0x4004_1000, 0x1000, 0x4004_2000, 0x2000]);
                 });
             });
+            t.node("cpus", |t| {
+                t.cells("#address-cells", &[1]).cells("#size-cells", &[0]);
+                t.node("cpu@1", |t| {
+                    t.text("device_type", "cpu").text("enable-method", "spin-table");
+                    t.cells("reg", &[1]);
+                });
+            });
             // One node with two regions, the upper one first.
             t.node("memory@0", |t| {
                 t.text("device_type", "memory");
@@ -491,6 +510,7 @@ mod tests {
         assert_eq!(machine.firmware_mailbox, Some(0xfe00_b880..0xfe00_b8c0));
         assert_eq!(machine.power_manager, Some(0xfe10_0000..0xfe10_0114));
         assert_eq!(machine.virtio_slots().count(), 0);
+        assert_eq!(machine.psci_cores().count(), 0);
         assert_eq!(
             machine.device_memory(0x20_0000).as_slice(),
             [0xfe00_0000..0xfe40_0000, 0xff80_0000..0xffa0_0000]
@@ -515,6 +535,16 @@ mod tests {
             t.node("psci", |t| {
                 t.text("compatible", "arm,psci-1.0\0arm,psci-0.2\0arm,psci");
                 t.text("method", "hvc");
+            });
+            t.node("cpus", |t| {
+                t.cells("#address-cells", &[1]).cells("#size-cells", &[0]);
+                t.node("cpu-map", |_| {});
+                for i in 0..3 {
+                    t.node(["cpu@0", "cpu@1", "cpu@100"][i], |t| {
+                        t.text("device_type", "cpu").text("enable-method", "psci");
+                        t.cells("reg", &[[0, 1, 0x100][i]]);
+                    });
+                }
             });
             t.node("memory@40000000", |t| {
                 t.text("device_type", "memory");
@@ -556,6 +586,7 @@ mod tests {
         assert_eq!(machine.ram.as_slice(), [0x4000_0000..0x8000_0000]);
         assert_eq!((machine.initrd.clone(), machine.bootargs), (None, ""));
         assert_eq!(machine.psci, Some(Conduit::Hvc));
+        assert_eq!(machine.psci_cores().collect::<Vec<_>>(), [0, 1, 0x100]);
         assert_eq!(
             machine.uart,
             Some(Uart {
