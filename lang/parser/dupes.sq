@@ -318,7 +318,8 @@ fn Blocks.look_in(self, code: List<Stmt>) {
     }
 }
 
-fn functions_of(kind: StmtKind) -> List<Function> {
+/// The functions that a statement defines, but for those with no code.
+pub fn functions_of(kind: StmtKind) -> List<Function> {
     match kind {
         .Fn(def) => [def],
         .Impl(def) => def.methods,

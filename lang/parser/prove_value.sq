@@ -110,9 +110,7 @@ pub fn Val.type_of(self) -> Ty { self.real(if (self is .Bool(_)) { .Bool } else 
 /// The type that it has with it, if any.
 fn Val.own_type(self) -> Option<Ty> {
     match self {
-        .Thing { ty, .. } => Some(ty),
-        .Case { ty, .. } => Some(ty),
-        .Record { ty, .. } => Some(ty),
+        .Thing { ty, .. } | .Case { ty, .. } | .Record { ty, .. } => Some(ty),
         _ => None,
     }
 }

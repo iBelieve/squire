@@ -36,6 +36,9 @@ fn Numbers.is_before(self, other: Numbers) -> Bool {
     match (self.last(), other.start) { (Some(last), Some(start)) => last.is_less(start), _ => false }
 }
 
+/// Whether none of them is one of `other`.
+pub fn Numbers.is_apart(self, other: Numbers) -> Bool { self.is_before(other) || other.is_before(self) }
+
 /// As code writes it.
 pub fn Numbers.shown(self) -> Str {
     let end = fn(n: Option<Integer>) { match n { Some(one) => one.shown(is_char: self.chars), None => "" } }
