@@ -1392,15 +1392,18 @@ fn a_map_stays_whole_when_a_key_has_no_hash() {
 #[test]
 fn lists_nest_as_deep_in_a_key_as_in_a_comparison() {
     // Nine keys, so that the map hashes them.
+    let tree = "enum Tree { Leaf(Int), Of(List<Tree>) }\nfn tree(i: Int, n: Int) -> Tree { var out = Tree.Leaf(i); for _ in 0..n { out = .Of([out]) }; out }";
     let nested = |lists: usize| {
-        let key = |i: &str| format!("{}{i}{}", "[".repeat(lists), "]".repeat(lists));
+        let key = |i: &str| format!("tree(i: {i}, n: {lists})");
         let (key, one_key) = (key("i"), key("1"));
-        one(&format!(
-            "{{ var m = Map(); for i in 0..9 {{ m[{key}] = i }}; ({one_key} == {one_key}, m.get({one_key})) }}"
-        ))
+        eval(&[
+            tree,
+            &format!("{{ var m = Map(); for i in 0..9 {{ m[{key}] = i }}; ({one_key} == {one_key}, m.get({one_key})) }}"),
+        ])
+        .remove(0)
     };
-    assert_eq!(nested(17), "(true, Some(1)) : (Bool, Option<Int>)");
-    let refused = nested(18);
+    assert_eq!(nested(99), "(true, Some(1)) : (Bool, Option<Int>)");
+    let refused = nested(101);
     assert!(refused.contains("nested too deeply"), "{refused}");
 }
 
@@ -1429,6 +1432,12 @@ fn long_chains_of_records_print_compare_and_go() {
     assert_eq!(
         eval(&[node, &chain(500), "a == chain(500)"]),
         ["error: records nested too deeply to compare"]
+    );
+    let tree = "enum Tree { Leaf, Of(List<Tree>) }\nfn tree(n: Int) -> Tree { var out = Tree.Leaf; for _ in 0..n { out = .Of([out]) }; out }";
+    assert_eq!(eval(&[tree, "tree(64) == tree(64)"]), ["true : Bool"]);
+    assert_eq!(
+        eval(&[tree, "tree(150) == tree(150)"]),
+        ["error: lists nested too deeply to compare"]
     );
     let lines = eval(&[node, &chain(200), "a"]);
     assert!(lines[0].contains("Node { ... }"), "{lines:?}");
@@ -3339,6 +3348,14 @@ fn types_say_what_is_true_of_their_values() {
             "type error: 70000 does not fit in a U16 (0 to 65535)",
         ),
         ("let p: Port = \"a\"", "type error: p should be Port, not Str"),
+        (
+            "type Finite = Float where self - self == 0.0; let _: Finite = 1.5; let _: List<Finite> = [-2.0]",
+            "",
+        ),
+        (
+            "type Half = Float where self * 2.0 == 1.0 && self + 1.0 == 1.5 && self / 0.5 == 1.0; let _: Half = 0.5; let _: Half = 0.25",
+            "type error: 0.25 is not a value of Half: Half needs self * 2.0 == 1.0 && self + 1.0 == 1.5 && self / 0.5 == 1.0",
+        ),
         ("let p = Port(0)", ""),
         (
             "fn Port.new(x: U16) -> Int { 1 }",

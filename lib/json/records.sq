@@ -1,0 +1,505 @@
+// JSON text straight as a program's own types, and these as JSON text. What
+// fits what is in lib.sq.
+use @/scan/{MAX_VALUES, Scan}
+use @/writer/Writer
+
+/// The field that says which case of an enum an object is.
+const TAG = "type"
+
+const U64_MOST: U64 = 0xffff_ffff_ffff_ffff
+
+const INT_MOST: U64 = 0x7fff_ffff_ffff_ffff
+
+/// More than any text has digits, so past it a number is not whole or does not
+/// fit, unless it is 0.
+const MAX_EXPONENT = 1_000_000_000
+
+/// The value that `text` is, as a T: a record, or a list, a Map or an enum of
+/// them. An error in the text itself starts with its line and column, as those
+/// of `Json.parse`, and one in what it holds with where that is:
+/// `/users/0/name: expected a string, found 5`.
+pub fn from_json<comptime T>(text: Str) -> Result<T, Str> {
+    let scan = Scan(text, MAX_VALUES)?
+    read(scan, 0).map_err(fn(why) { if why.starts_with(":") { "the value{why}" } else { why } })
+}
+
+// An error in a value starts with `: `, and each list and object around it
+// adds its part of the path on the way out. One that has a line and column
+// needs no path.
+
+/// The error `why` of what is in the field or item `step`.
+fn under(step: Str, why: Str) -> Str {
+    if why.starts_with("line ") {
+        return why
+    }
+    "/{step.replace(from: "~", to: "~0").replace(from: "/", to: "~1")}{why}"
+}
+
+fn read<comptime T>(scan: Scan, n: Int) -> Result<T, Str> {
+    match T.kind {
+        .Str => scan.str(n),
+        .Bool => scan.bool(n),
+        .Int => read_whole(scan, n),
+        .Float => scan.float(n),
+        .Option(A) => {
+            comptime assert(!(A.kind is .Option(_)), "JSON has one null, so an Option of an Option cannot say which of them is None")
+            if scan.first(n) == 'n' { Ok(None) } else { Ok(Some(read(scan, n)?)) }
+        }
+        .List(A) => {
+            let end = scan.list_end(n)?
+            var items: List<A> = []
+            var at = n + 1
+            while at < end {
+                items.push(read(scan, at).map_err(fn(why) { under(step: "{items.len()}", why) })?)
+                at = scan.after(at)
+            }
+            Ok(items)
+        }
+        .Map(K, V) => {
+            comptime assert(K.name == "Str", "the names of a JSON object are strings, so a Map in JSON has Str keys, not {K.name}")
+            let end = scan.object_end(n)?
+            var fields: Map<Str, V> = Map()
+            var at = n + 1
+            while at < end {
+                let name = scan.string_at(at)?
+                if fields.contains_key(name) {
+                    return Err(scan.twice(at, name))
+                }
+                fields.insert(name, read(scan, at + 1).map_err(fn(why) { under(step: name, why) })?)
+                at = scan.after(at + 1)
+            }
+            Ok(fields)
+        }
+        .Refined(B) => {
+            let base: B = read(scan, n)?
+            match T.from(base) {
+                Some(value) => Ok(value),
+                None => Err(scan.wrong(n, "a {T.name}")),
+            }
+        }
+        .Record => read_record(scan, n),
+        .Enum => if T.name == "Json" { scan.json(n) } else { read_case(scan, n) },
+        _ => {
+            comptime assert(false, "JSON has nothing for a {T.name}: from_json reads a Str, a Bool, a number, an Option, a List, a Map, a record or an enum")
+            Err("")
+        }
+    }
+}
+
+fn read_record<comptime T>(scan: Scan, n: Int) -> Result<T, Str> {
+    comptime assert(!T.has_rules, "{T.name} has a where, and a text that breaks it would stop the program: read a record without one, and check it")
+    let end = scan.object_end(n)?
+    // Most texts have the fields in the record's order, so each is looked for
+    // after the one before.
+    var next = n + 1
+    var is_in_order = true
+    let made = T.make(f, {
+        let at = scan.find(f.name, from: next, start: n + 1, end)?
+        if let Some(found) = at {
+            is_in_order = is_in_order && found == next
+            next = scan.after(found + 1)
+        }
+        if f.has_default {
+            match at {
+                Some(found) => read_named(scan, found, f.name)?,
+                None => f.default,
+            }
+        } else {
+            read_needed(scan, at, f.name)?
+        }
+    })
+    if !is_in_order || next != end {
+        // There are others, which may have one of the names again.
+        comptime for f in T.fields {
+            let _ = scan.field(n, f.name)?
+        }
+    }
+    Ok(made)
+}
+
+/// The value of the field whose name, `name`, is at `at`.
+fn read_named<comptime F>(scan: Scan, at: Int, name: Str) -> Result<F, Str> {
+    read(scan, at + 1).map_err(fn(why) { under(step: name, why) })
+}
+
+/// The same, if there is one. Only an Option can be left out.
+fn read_needed<comptime F>(scan: Scan, at: Option<Int>, name: Str) -> Result<F, Str> {
+    match F.kind {
+        .Option(_) => match at {
+            Some(found) => read_named(scan, found, name),
+            None => Ok(None),
+        },
+        _ => match at {
+            Some(found) => read_named(scan, found, name),
+            None => Err(": has no field \"{name}\""),
+        },
+    }
+}
+
+/// How JSON has the name of a case: `ToolUse` as `tool_use`.
+fn case_name(comptime name: Str) -> Str {
+    let out = StrBuilder()
+    for c in name.chars() {
+        if c.is_ascii_uppercase() && out.byte_len() > 0 {
+            out.push("_")
+        }
+        out.push_char(c.to_ascii_lowercase())
+    }
+    out.to_str()
+}
+
+/// Whether some case of the enum holds something, so that each is an object.
+fn is_tagged<comptime T>(_none: List<T>) -> Bool {
+    var is_tagged = false
+    comptime for c in T.cases {
+        is_tagged = is_tagged || c.holds != "nothing"
+    }
+    is_tagged
+}
+
+fn read_case<comptime T>(scan: Scan, n: Int) -> Result<T, Str> {
+    let none: List<T> = []
+    let tag = if is_tagged(none) {
+        let _ = scan.object_end(n)?
+        scan.field(n, TAG)?.ok_or(": has no field \"{TAG}\"")? + 1
+    } else {
+        n
+    }
+    comptime for c in T.cases {
+        comptime for f in c.fields {
+            comptime assert(f.name != "type", "the field type of a JSON object says which case of {T.name} it is, so {c.name} can have none of its own")
+        }
+        if scan.first(tag) == '"' && scan.says(tag, case_name(c.name))? {
+            if c.holds == "one" {
+                return Ok(c.make(f, read_held(scan, n)?))
+            } else {
+                return Ok(c.make(f, read_needed(scan, scan.field(n, f.name)?, f.name)?))
+            }
+        }
+    }
+    let why = scan.wrong(tag, case_names(none))
+    Err(if tag == n { why } else { under(step: TAG, why) })
+}
+
+/// The names of all cases, for an error.
+fn case_names<comptime T>(_none: List<T>) -> Str {
+    var names: List<Str> = []
+    comptime for c in T.cases {
+        names.push("\"{case_name(c.name)}\"")
+    }
+    names.join(" or ")
+}
+
+/// The record that a case holds, whose fields are beside the tag.
+fn read_held<comptime R>(scan: Scan, n: Int) -> Result<R, Str> {
+    match R.kind {
+        .Record => read_record(scan, n),
+        _ => {
+            comptime assert(false, "a case in JSON is an object, so what it holds needs a name: a case with fields, or one with a record, not with a {R.name}")
+            Err("")
+        }
+    }
+}
+
+/// An integer, which `1.0` and `1e3` are too.
+fn read_whole<comptime T>(scan: Scan, n: Int) -> Result<T, Str> {
+    if T.name == "Int" {
+        scan.int(n)
+    } else if T.name == "U64" {
+        scan.u64(n)
+    } else {
+        let small = scan.small(n, low: int(T.min), high: int(T.max), T.name)?
+        if T.name == "U8" {
+            Ok(u8(small))
+        } else if T.name == "U16" {
+            Ok(u16(small))
+        } else if T.name == "U32" {
+            Ok(u32(small))
+        } else if T.name == "S8" {
+            Ok(s8(small))
+        } else if T.name == "S16" {
+            Ok(s16(small))
+        } else {
+            Ok(s32(small))
+        }
+    }
+}
+
+/// The error that value `n` is not what was wanted.
+fn Scan.wrong(self, n: Int, wanted: Str) -> Str {
+    let found = match self.first(n) {
+        '[' => "a list",
+        '{' => "an object",
+        _ => match self.json(n) {
+            Ok(value) => value.shown(),
+            Err(why) => return why,
+        },
+    }
+    ": expected {wanted}, found {found}"
+}
+
+fn Scan.str(self, n: Int) -> Result<Str, Str> {
+    if self.first(n) == '"' { self.string_at(n) } else { Err(self.wrong(n, "a string")) }
+}
+
+fn Scan.bool(self, n: Int) -> Result<Bool, Str> {
+    match self.first(n) {
+        't' => Ok(true),
+        'f' => Ok(false),
+        _ => Err(self.wrong(n, "true or false")),
+    }
+}
+
+/// Whether value `n` is a number.
+fn Scan.is_number(self, n: Int) -> Bool {
+    self.first(n) is '-' | '0'..='9'
+}
+
+/// The whole number that `written`, a number in JSON, is: whether it is below
+/// 0, and its size. It goes by the digits, as a Float may be a whole number
+/// where they are not. None if it is no whole number, or does not fit.
+fn whole_number(written: Str) -> Option<(Bool, U64)> {
+    let size = written.strip_prefix("-").unwrap_or(written).to_ascii_lowercase()
+    let (number, power) = size.split_once("e").unwrap_or((size, "0"))
+    let (whole, fraction) = number.split_once(".").unwrap_or((number, ""))
+    let digits = whole + fraction
+    var end = digits.byte_len()
+    while end > 0 && digits.byte_at(end - 1) == '0' {
+        end -= 1
+    }
+    if end == 0 {
+        return Some((false, 0))
+    }
+    // How many zeros come after the last digit that is not one.
+    let exponent = power.strip_prefix("+").unwrap_or(power).parse_int().ok()?
+    if exponent < -MAX_EXPONENT || exponent > MAX_EXPONENT {
+        return None
+    }
+    let zeros = exponent + digits.byte_len() - end - fraction.byte_len()
+    if zeros < 0 || zeros > 19 {
+        return None
+    }
+    var n: U64 = 0
+    for i in 0..(end + zeros) {
+        let digit = if i < end { u64(digits.byte_at(i) - '0') } else { 0 }
+        if n > (U64_MOST - digit) / 10 {
+            return None
+        }
+        n = n * 10 + digit
+    }
+    Some((written.starts_with("-"), n))
+}
+
+fn Scan.int(self, n: Int) -> Result<Int, Str> {
+    if self.is_number(n) {
+        let (written, is_whole) = self.number_at(n)
+        if is_whole and let Ok(whole) = written.parse_int() {
+            return Ok(whole)
+        }
+        match whole_number(written) {
+            Some((false, size)) if size <= INT_MOST => return Ok(int(size)),
+            Some((true, size)) if size - 1 <= INT_MOST => return Ok(-1 - int(size - 1)),
+            _ => {}
+        }
+    }
+    Err(self.wrong(n, "a whole number that fits in an Int"))
+}
+
+/// A number from `low` to `high`, which are those of the type `name`.
+fn Scan.small(self, n: Int, low: Int, high: Int, name: Str) -> Result<Int, Str> {
+    let whole = self.int(n)?
+    if low <= whole && whole <= high { Ok(whole) } else { Err(self.wrong(n, "a {name} ({low} to {high})")) }
+}
+
+/// A U64, whose upper half does not fit in an Int.
+fn Scan.u64(self, n: Int) -> Result<U64, Str> {
+    if self.is_number(n) {
+        let (written, is_whole) = self.number_at(n)
+        if is_whole and let Ok(whole) = written.parse_int() and whole >= 0 {
+            return Ok(u64(whole))
+        }
+        if let Some((false, size)) = whole_number(written) {
+            return Ok(size)
+        }
+    }
+    Err(self.wrong(n, "a U64 (0 to {U64_MOST})"))
+}
+
+fn Scan.float(self, n: Int) -> Result<Float, Str> {
+    if !self.is_number(n) {
+        return Err(self.wrong(n, "a number"))
+    }
+    let x = float(self.number_at(n).0)
+    if x - x == 0.0 { Ok(x) } else { Err(": this number is too big for a Float") }
+}
+
+/// The number of the value after list `n`.
+fn Scan.list_end(self, n: Int) -> Result<Int, Str> {
+    if self.first(n) == '[' { Ok(self.after(n)) } else { Err(self.wrong(n, "a list")) }
+}
+
+/// The number of the value after object `n`.
+fn Scan.object_end(self, n: Int) -> Result<Int, Str> {
+    if self.first(n) == '{' { Ok(self.after(n)) } else { Err(self.wrong(n, "an object")) }
+}
+
+/// Where the field `name` of object `n` is, if it has one: the number of its
+/// name, which its value comes after. Two are an error, as in `Json.parse`.
+fn Scan.field(self, n: Int, name: Str) -> Result<Option<Int>, Str> {
+    let end = self.after(n)
+    let found = self.search(name, start: n + 1, end)?
+    if let Some(at) = found and let Some(again) = self.search(name, start: self.after(at + 1), end)? {
+        return Err(self.twice(again, name))
+    }
+    Ok(found)
+}
+
+/// The first field `name` of those from `start` to `end`, or of those from
+/// `from` on if there is one.
+fn Scan.find(self, name: Str, from: Int, start: Int, end: Int) -> Result<Option<Int>, Str> {
+    let found = self.search(name, start: from, end)?
+    if found is None && from > start { self.search(name, start, end: from) } else { Ok(found) }
+}
+
+/// The first field `name` of those from `start` to `end`.
+fn Scan.search(self, name: Str, start: Int, end: Int) -> Result<Option<Int>, Str> {
+    var at = start
+    while at < end {
+        if self.says(at, name)? {
+            return Ok(Some(at))
+        }
+        at = self.after(at + 1)
+    }
+    Ok(None)
+}
+
+/// `value` as JSON text on one line, without spaces: a record, or a list, a
+/// Map or an enum of them. `from_json` reads it back as the same.
+pub fn to_json<comptime T>(value: T) -> Str {
+    let out = Writer(lines: false)
+    write(out, value)
+    out.out.to_str()
+}
+
+fn write<comptime T>(out: Writer, value: T) -> Nil {
+    match T.kind {
+        .Str => out.string(value),
+        .Bool | .Int => out.out.push("{value}"),
+        .Float => out.float(value),
+        .Option(A) => {
+            comptime assert(!(A.kind is .Option(_)), "JSON has one null, so an Option of an Option cannot say which of them is None")
+            match value {
+                Some(held) => write(out, held),
+                None => out.out.push("null"),
+            }
+        }
+        .List(_) => {
+            out.out.push("[")
+            for (i, item) in value.iter().enumerate() {
+                out.start(i)
+                write(out, item)
+            }
+            out.end(value.len(), "]")
+        }
+        .Map(K, _) => {
+            comptime assert(K.name == "Str", "the names of a JSON object are strings, so a Map in JSON has Str keys, not {K.name}")
+            out.out.push("{{")
+            for (i, (name, item)) in value.iter().enumerate() {
+                out.start(i)
+                out.name(name)
+                write(out, item)
+            }
+            out.end(value.len(), "}}")
+        }
+        .Refined(B) => {
+            let base: B = value
+            write(out, base)
+        }
+        .Record => {
+            out.out.push("{{")
+            out.end(write_fields(out, 0, value), "}}")
+        }
+        .Enum => if T.name == "Json" { out.value(value) } else { write_case(out, value) },
+        _ => {
+            comptime assert(false, "JSON has nothing for a {T.name}: to_json writes a Str, a Bool, a number, an Option, a List, a Map, a record or an enum")
+        }
+    }
+}
+
+/// The fields of the record `value`, after `count` others: how many there are
+/// then.
+fn write_fields<comptime T>(out: Writer, count: Int, value: T) -> Int {
+    var written = count
+    comptime for f in T.fields {
+        // Left out, a None would be read as the default.
+        if f.has_default && !both_none(value: value.field(f), default: f.default) {
+            written = write_present(out, written, f.name, value.field(f))
+        } else {
+            written = write_field(out, written, f.name, value.field(f))
+        }
+    }
+    written
+}
+
+fn is_none<comptime T>(value: T) -> Bool {
+    match T.kind {
+        .Option(_) => value is None,
+        _ => false,
+    }
+}
+
+fn both_none<comptime T>(value: T, default: T) -> Bool {
+    is_none(value) && is_none(default)
+}
+
+/// A field, after `count` others, unless it is None: how many there are then.
+fn write_field<comptime F>(out: Writer, count: Int, name: Str, value: F) -> Int {
+    if is_none(value) { count } else { write_present(out, count, name, value) }
+}
+
+/// The same, but a None is null.
+fn write_present<comptime F>(out: Writer, count: Int, name: Str, value: F) -> Int {
+    out.start(count)
+    // No name in Squire needs an escape.
+    out.out.push("\"{name}\":")
+    write(out, value)
+    count + 1
+}
+
+fn write_case<comptime T>(out: Writer, value: T) -> Nil {
+    let none: List<T> = []
+    comptime for c in T.cases {
+        if value.is(c) {
+            if !is_tagged(none) {
+                out.string(case_name(c.name))
+                return
+            }
+            out.out.push("{{")
+            var count = write_field(out, 0, TAG, case_name(c.name))
+            comptime for f in c.fields {
+                if c.holds == "one" {
+                    count = write_held(out, count, value.field(f))
+                } else {
+                    count = write_field(out, count, f.name, value.field(f))
+                }
+            }
+            out.end(count, "}}")
+        }
+    }
+}
+
+/// The fields of the record that a case holds, beside the tag.
+fn write_held<comptime R>(out: Writer, count: Int, value: R) -> Int {
+    match R.kind {
+        .Record => {
+            comptime for f in R.fields {
+                comptime assert(f.name != "type", "the field type of a JSON object says which case it is, so {R.name} can have none of its own")
+            }
+            write_fields(out, count, value)
+        }
+        _ => {
+            comptime assert(false, "a case in JSON is an object, so what it holds needs a name: a case with fields, or one with a record, not with a {R.name}")
+            count
+        }
+    }
+}

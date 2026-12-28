@@ -1,0 +1,407 @@
+// What a text holds, before anything is made of it: that it is JSON, and
+// where each of its values is. What reads it as a `Json` (reader.sq) or as a
+// program's own type (records.sq) then goes by that, and makes only what it
+// gives.
+
+/// How deep lists and objects may nest, the outer one included. Each level
+/// takes stack, so without a limit a short text could stop the program.
+pub const MAX_NESTING = 64
+
+/// How many values a text may hold, those in others included, where an object
+/// counts as two. A value takes far more memory than its text: a `{}` some 300
+/// bytes, and as much again while memory is cleaned up. With this many, any
+/// text fits in the 64 MiB that an app has.
+pub const MAX_VALUES = 100_000
+
+/// A text, and its values by number, in the order they start: 0 is the whole,
+/// and what a list or an object holds comes after it. The name of a field is
+/// one too, just before the field's value.
+pub class Scan {
+    text: Str,
+    end: Int,
+    var at: Int,
+    var nesting: Int,
+    /// How many more values there may be.
+    var left: Int,
+    /// Two for each value: where it starts, and then for a list or an object
+    /// the number of the value after it. For others it is where it ends (a
+    /// string at its closing quote), with all bits turned if it is not plain:
+    /// a string with escapes, or a number with a point or an exponent.
+    var marks: List<Int>,
+}
+
+/// The values of `text`, at most `most`. An error starts with where it is:
+/// `line 1, column 5: expected a value, found '}'`.
+pub fn Scan.new(text: Str, most: Int) -> Result<Scan, Str> {
+    let scan = Scan { text, end: text.byte_len(), at: 0, nesting: 0, left: most, marks: [] }
+    scan.skip()
+    scan.value()?
+    scan.skip()
+    if scan.at < scan.end {
+        return Err(scan.expected("the end"))
+    }
+    Ok(scan)
+}
+
+// What is where.
+
+/// Where value `n` starts.
+pub fn Scan.start(self, n: Int) -> Int {
+    self.marks[2 * n]
+}
+
+/// The byte that value `n` starts with, which says what kind it is.
+pub fn Scan.first(self, n: Int) -> U8 {
+    self.text.byte_at(self.marks[2 * n])
+}
+
+/// The number of the value after `n`, past all that `n` holds.
+pub fn Scan.after(self, n: Int) -> Int {
+    if self.first(n) is '[' | '{' { self.marks[2 * n + 1] } else { n + 1 }
+}
+
+/// Whether value `n`, a string or a number, is plain, and where it ends.
+fn Scan.ending(self, n: Int) -> (Bool, Int) {
+    let end = self.marks[2 * n + 1]
+    if end < 0 { (false, !end) } else { (true, end) }
+}
+
+/// The number that value `n` is, as written, and whether it has no point and
+/// no exponent.
+pub fn Scan.number_at(self, n: Int) -> (Str, Bool) {
+    let (is_whole, end) = self.ending(n)
+    (self.text.byte_slice(start: self.start(n), end), is_whole)
+}
+
+/// The string that value `n` is.
+pub fn Scan.string_at(self, n: Int) -> Result<Str, Str> {
+    let (is_plain, end) = self.ending(n)
+    let start = self.start(n) + 1
+    if is_plain {
+        return Ok(self.text.byte_slice(start, end))
+    }
+    let out = StrBuilder()
+    self.at = start
+    var from = start
+    while self.at < end {
+        self.at = escape_from(self.text, self.at)
+        out.push(self.text.byte_slice(start: from, end: self.at))
+        if self.at < end {
+            out.push_char(self.escape()?)
+            from = self.at
+        }
+    }
+    Ok(out.to_str())
+}
+
+/// Whether value `n`, a string, says `text`.
+pub fn Scan.says(self, n: Int, text: Str) -> Result<Bool, Str> {
+    let start = self.marks[2 * n] + 1
+    let end = self.marks[2 * n + 1]
+    if end < 0 {
+        return Ok(self.string_at(n)? == text)
+    }
+    Ok(end - start == text.byte_len() && self.text.holds_at_byte(start, text))
+}
+
+/// The byte that is next, or 0 at the end, which no JSON has outside of its
+/// strings, nor in them.
+fn Scan.peek(self) -> U8 {
+    if self.at < self.end { self.text.byte_at(self.at) } else { 0 }
+}
+
+fn Scan.take(self, b: U8) -> Bool {
+    let found = self.peek() == b
+    if found {
+        self.at += 1
+    }
+    found
+}
+
+/// Go past white space.
+fn Scan.skip(self) {
+    while self.peek() is ' ' | '\n' | '\r' | '\t' {
+        self.at += 1
+    }
+}
+
+/// An error at byte `at`.
+pub fn Scan.error(self, at: Int, message: Str) -> Str {
+    // Only counted: a list of the lines could take all of a program's memory.
+    var line = 1
+    var start = 0
+    for i in 0..at {
+        if self.text.byte_at(i) == '\n' {
+            line += 1
+            start = i + 1
+        }
+    }
+    "line {line}, column {self.text.byte_slice(start, end: at).char_len() + 1}: {message}"
+}
+
+fn Scan.expected(self, wanted: Str) -> Str {
+    let found = if self.at >= self.end {
+        "the end"
+    } else {
+        match self.text.char_at_byte(self.at) {
+            '\n' | '\r' => "the end of the line",
+            c if c < ' ' => "an unprintable character",
+            c => "'{c}'",
+        }
+    }
+    self.error(self.at, "expected {wanted}, found {found}")
+}
+
+/// Go past the value here, and mark it.
+fn Scan.value(self) -> Result<Nil, Str> {
+    let first = self.peek()
+    self.left -= if first == '{' { 2 } else { 1 }
+    if self.left < 0 {
+        return Err(self.error(self.at, "this has too many values to read"))
+    }
+    match first {
+        '"' => self.string(),
+        '{' => self.object(),
+        '[' => self.list(),
+        '-' | '0'..='9' => self.number(),
+        't' => self.word("true"),
+        'f' => self.word("false"),
+        'n' => self.word("null"),
+        _ => Err(self.expected("a value")),
+    }
+}
+
+/// Mark a value from `start` to here.
+fn Scan.mark(self, start: Int, is_plain: Bool) {
+    self.marks.push(start)
+    self.marks.push(if is_plain { self.at } else { !self.at })
+}
+
+fn Scan.word(self, word: Str) -> Result<Nil, Str> {
+    if !self.text.holds_at_byte(self.at, word) {
+        return Err(self.expected("a value"))
+    }
+    let start = self.at
+    self.at += word.byte_len()
+    self.mark(start, is_plain: true)
+    Ok(nil)
+}
+
+/// Go past the bracket that starts a list or an object. Gives the place of
+/// its second mark, for `close`.
+fn Scan.open(self) -> Result<Int, Str> {
+    if self.nesting == MAX_NESTING {
+        return Err(self.error(self.at, "more than {MAX_NESTING} lists and objects in each other"))
+    }
+    self.nesting += 1
+    self.marks.push(self.at)
+    self.marks.push(0)
+    self.at += 1
+    self.skip()
+    Ok(self.marks.len() - 1)
+}
+
+/// The list or object whose second mark is at `place` ends here.
+fn Scan.close(self, place: Int) {
+    self.nesting -= 1
+    self.marks[place] = self.marks.len() / 2
+}
+
+/// After an item: whether there is another, or else go past the bracket
+/// `end`.
+fn Scan.more(self, end: U8) -> Result<Bool, Str> {
+    self.skip()
+    if self.take(',') {
+        self.skip()
+        return Ok(true)
+    }
+    if !self.take(end) {
+        return Err(self.expected("',' or '{char(end)}'"))
+    }
+    Ok(false)
+}
+
+fn Scan.list(self) -> Result<Nil, Str> {
+    let place = self.open()?
+    var more = !self.take(']')
+    while more {
+        self.value()?
+        more = self.more(']')?
+    }
+    self.close(place)
+    Ok(nil)
+}
+
+fn Scan.object(self) -> Result<Nil, Str> {
+    let place = self.open()?
+    var more = !self.take('}')
+    while more {
+        if self.peek() != '"' {
+            return Err(self.expected("a field's name in quotes"))
+        }
+        self.string()?
+        self.skip()
+        if !self.take(':') {
+            return Err(self.expected("':'"))
+        }
+        self.skip()
+        self.value()?
+        more = self.more('}')?
+    }
+    self.close(place)
+    Ok(nil)
+}
+
+/// Go past digits, of which there must be one.
+fn Scan.digits(self) -> Result<Nil, Str> {
+    if !self.peek().is_ascii_digit() {
+        return Err(self.expected("a digit"))
+    }
+    while self.peek().is_ascii_digit() {
+        self.at += 1
+    }
+    Ok(nil)
+}
+
+fn Scan.number(self) -> Result<Nil, Str> {
+    let start = self.at
+    let _ = self.take('-')
+    let first = self.at
+    self.digits()?
+    if self.text.byte_at(first) == '0' && self.at > first + 1 {
+        return Err(self.error(first, "a number does not start with 0"))
+    }
+    var is_whole = true
+    if self.take('.') {
+        is_whole = false
+        self.digits()?
+    }
+    if self.peek() is 'e' | 'E' {
+        is_whole = false
+        self.at += 1
+        if self.peek() is '+' | '-' {
+            self.at += 1
+        }
+        self.digits()?
+    }
+    self.mark(start, is_plain: is_whole)
+    Ok(nil)
+}
+
+/// Go past the string here, which starts with a quote.
+fn Scan.string(self) -> Result<Nil, Str> {
+    let start = self.at
+    var is_plain = true
+    self.at = escape_from(self.text, start + 1)
+    while self.peek() != '"' {
+        if self.at >= self.end {
+            return Err(self.expected("a quote"))
+        }
+        if self.peek() != '\\' {
+            return Err(self.error(self.at, r"a string needs an escape for this, like \n for the end of a line"))
+        }
+        is_plain = false
+        let _ = self.escape()?
+        self.at = escape_from(self.text, self.at)
+    }
+    self.mark(start, is_plain)
+    self.at += 1
+    Ok(nil)
+}
+
+/// The character that the escape here stands for.
+fn Scan.escape(self) -> Result<Char, Str> {
+    let start = self.at
+    self.at += 1
+    let escape = self.peek()
+    let c = match escape {
+        '"' | '\\' | '/' => char(escape),
+        'n' => '\n',
+        't' => '\t',
+        'r' => '\r',
+        'b' => char(8),
+        'f' => char(12),
+        'u' => return self.numbered(),
+        _ => return Err(self.error(start, "there is no such escape")),
+    }
+    self.at += 1
+    Ok(c)
+}
+
+/// The character of `\u00e9`, or of two of them that are a surrogate pair.
+fn Scan.numbered(self) -> Result<Char, Str> {
+    let start = self.at - 1
+    let first = self.unit()?
+    if !(first is 0xd800..0xe000) {
+        return Ok(char(first))
+    }
+    if first < 0xdc00 && self.text.holds_at_byte(self.at, "\\u") {
+        self.at += 1
+        let second = self.unit()?
+        if second is 0xdc00..0xe000 {
+            return Ok(char(0x10000 + ((first - 0xd800) << 10) + second - 0xdc00))
+        }
+    }
+    Err(self.error(start, "this is half a character, without its other half"))
+}
+
+/// The number after a `u`: four hex digits.
+fn Scan.unit(self) -> Result<Int, Str> {
+    self.at += 1
+    var n = 0
+    for _ in 0..4 {
+        let b = self.peek()
+        let digit = match b {
+            '0'..='9' => b - '0',
+            'a'..='f' => b - 'a' + 10,
+            'A'..='F' => b - 'A' + 10,
+            _ => return Err(self.expected("a hex digit")),
+        }
+        n = n * 16 + int(digit)
+        self.at += 1
+    }
+    Ok(n)
+}
+
+/// The place of the first byte from `start` on that a string cannot have as
+/// it is, or the text's end. Most of a text is in its strings, so this looks
+/// at 16 bytes at once.
+pub fn escape_from(text: Str, start: Int) -> Int {
+    let end = text.byte_len()
+    var at = start
+    while at + 16 <= end {
+        let part = text.u8x16_at(at)
+        let found = part.less_than(' ') | part.equals('"') | part.equals('\\')
+        let n = found.before_first()
+        if n < 16 {
+            return at + n
+        }
+        at += 16
+    }
+    while at < end && !needs_escape(text.byte_at(at)) {
+        at += 1
+    }
+    at
+}
+
+/// Whether a string cannot have this byte as it is.
+fn needs_escape(b: U8) -> Bool {
+    b < ' ' || b == '"' || b == '\\'
+}
+
+test "the first byte to escape, wherever it is" {
+    // Bytes above 127, and those next to the ones that need an escape, are fine.
+    let fine = [" !#[]é~"].repeat(6).join("")
+    for bad in ["\"", "\\", "\n", "{char(0)}", "{char(31)}"] {
+        for before in 0..40 {
+            for after in [0, 1, 15, 16, 20] {
+                let first = fine.substring(start: 0, end: before)
+                let text = "{first}{bad}{fine.substring(start: 0, end: after)}"
+                let at = first.byte_len()
+                assert_eq(escape_from(text, 0), at)
+                assert_eq(escape_from(text, at), at)
+                assert_eq(escape_from(text, at + 1), text.byte_len())
+            }
+        }
+    }
+}

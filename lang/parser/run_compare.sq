@@ -7,18 +7,9 @@ use @/run_value/{Entry, Holds, Listed, Object, Value}
 /// stand for a very big tree.
 let MAX_COMPARE = 1 << 20
 
-/// How deep records, tuples and cases may be in each other, and lists.
-let MAX_DEPTH = 100
-let MAX_NEST = 16
-
-/// How deep a value is in the one that is looked at: in all, and in lists.
-record Depth { all: Int, lists: Int }
-
-let TOP = Depth { all: 0, lists: 0 }
-
-fn Depth.within(self) -> Depth { Depth { all: self.all + 1, lists: self.lists } }
-
-fn Depth.within_list(self) -> Depth { Depth { all: self.all + 1, lists: self.lists + 1 } }
+/// How deep values may be in each other. (`lib/json` reads 64 lists in each other, each one
+/// a case and what it holds.)
+let MAX_DEPTH = 200
 
 /// The name of a case without its enum's.
 fn case_name(whole: Str) -> Str { whole.split(".").last().unwrap_or(whole) }
@@ -27,7 +18,7 @@ fn case_name(whole: Str) -> Str { whole.split(".").last().unwrap_or(whole) }
 fn Holds.values(self) -> List<Value> { match self { .Nothing => [], .One(value) => [value], .Fields(fields) => fields.values } }
 
 /// How deep what a case holds is: its named fields are its own, no deeper than it.
-fn Holds.depth(self, of: Depth) -> Depth { if self is .Fields(_) { of } else { of.within() } }
+fn Holds.depth(self, of: Int) -> Int { if self is .Fields(_) { of } else { of + 1 } }
 
 // Equal values.
 
@@ -42,9 +33,9 @@ pub class Comparing {
 pub fn Comparing.new(by_eq: sync fn(Object, Object, Int) -> Result<Bool, Str>) -> Comparing { Comparing { work: 0, by_eq } }
 
 /// Whether two values of one type are equal: lists, records, cases, Maps and Sets part by part.
-pub fn Comparing.equal(self, a: Value, b: Value) -> Result<Bool, Str> symmetric(a, b) { self.equal_at(a, b, TOP) }
+pub fn Comparing.equal(self, a: Value, b: Value) -> Result<Bool, Str> symmetric(a, b) { self.equal_at(a, b, 0) }
 
-fn Comparing.equal_at(self, one: Value, other: Value, at: Depth) -> Result<Bool, Str> symmetric(one, other) {
+fn Comparing.equal_at(self, one: Value, other: Value, at: Int) -> Result<Bool, Str> symmetric(one, other) {
     self.work += 1
     if self.work > MAX_COMPARE {
         return Err("these values are too big to compare")
@@ -58,7 +49,7 @@ fn Comparing.equal_at(self, one: Value, other: Value, at: Depth) -> Result<Bool,
             if a !== b {
                 return Ok(false)
             }
-            if !(x is .Nothing) && at.all > MAX_DEPTH {
+            if !(x is .Nothing) && at > MAX_DEPTH {
                 return Err("values nested too deeply to compare")
             }
             self.parts_equal(x.values(), y.values(), x.depth(at))
@@ -90,25 +81,25 @@ fn equal_plain(one: Value, other: Value) -> Bool symmetric(one, other) {
     }
 }
 
-fn Comparing.equal_lists(self, a: Listed, b: Listed, at: Depth) -> Result<Bool, Str> symmetric(a, b) {
+fn Comparing.equal_lists(self, a: Listed, b: Listed, at: Int) -> Result<Bool, Str> symmetric(a, b) {
     if a === b {
         return Ok(true)
     }
-    if at.lists > MAX_NEST {
+    if at > MAX_DEPTH {
         return Err("lists nested too deeply to compare")
     }
-    self.parts_equal(a.of.all, b.of.all, at.within_list())
+    self.parts_equal(a.of.all, b.of.all, at + 1)
 }
 
 /// Whether the parts of two records or tuples, the `kind`, are equal.
-fn Comparing.all_equal(self, a: List<Value>, b: List<Value>, kind: Str, at: Depth) -> Result<Bool, Str> symmetric(a, b) {
-    if at.all > MAX_DEPTH {
+fn Comparing.all_equal(self, a: List<Value>, b: List<Value>, kind: Str, at: Int) -> Result<Bool, Str> symmetric(a, b) {
+    if at > MAX_DEPTH {
         return Err("{kind} nested too deeply to compare")
     }
-    self.parts_equal(a, b, at.within())
+    self.parts_equal(a, b, at + 1)
 }
 
-fn Comparing.parts_equal(self, a: List<Value>, b: List<Value>, at: Depth) -> Result<Bool, Str> symmetric(a, b) {
+fn Comparing.parts_equal(self, a: List<Value>, b: List<Value>, at: Int) -> Result<Bool, Str> symmetric(a, b) {
     if a.len() != b.len() {
         return Ok(false)
     }
@@ -120,22 +111,22 @@ fn Comparing.parts_equal(self, a: List<Value>, b: List<Value>, at: Depth) -> Res
     Ok(true)
 }
 
-fn Comparing.equal_objects(self, a: Object, b: Object, at: Depth) -> Result<Bool, Str> symmetric(a, b) {
+fn Comparing.equal_objects(self, a: Object, b: Object, at: Int) -> Result<Bool, Str> symmetric(a, b) {
     if a === b {
         return Ok(true)
     }
     let (Some(ours), Some(theirs)) = (a.entries(), b.entries()) else {
         let by_eq = self.by_eq
-        return by_eq(a, b, at.all)
+        return by_eq(a, b, at)
     }
-    if at.lists > MAX_NEST || at.all > MAX_DEPTH {
+    if at > MAX_DEPTH {
         return Err("maps nested too deeply to compare")
     }
-    self.same_entries(ours, theirs, at.within_list())
+    self.same_entries(ours, theirs, at + 1)
 }
 
 /// Whether two Maps have the same keys with the same values, in any order.
-fn Comparing.same_entries(self, a: List<Entry>, b: List<Entry>, at: Depth) -> Result<Bool, Str> symmetric(a, b) {
+fn Comparing.same_entries(self, a: List<Entry>, b: List<Entry>, at: Int) -> Result<Bool, Str> symmetric(a, b) {
     if a.len() != b.len() {
         return Ok(false)
     }
@@ -179,7 +170,7 @@ fn Entry.hashed(self) -> Result<Int, Str> {
 pub class Hashing { var work: Int }
 
 /// The hash of a value whose type has `Hash`: the same for equal values.
-pub fn Hashing.hash(self, value: Value) -> Result<Int, Str> { Ok(self.add(value, 0, TOP)?.signed()) }
+pub fn Hashing.hash(self, value: Value) -> Result<Int, Str> { Ok(self.add(value, 0, 0)?.signed()) }
 
 /// Mix `part` into the hash, so that each bit of it changes about half of the bits
 /// (MurmurHash3's finalizer), as `$hash_mix` in rt.wat does.
@@ -200,12 +191,12 @@ fn U64.mix_bytes(self, of: Bytes) -> U64 {
 }
 
 /// The hash `code` with that of `value` mixed in.
-fn Hashing.add(self, value: Value, code: U64, at: Depth) -> Result<U64, Str> {
+fn Hashing.add(self, value: Value, code: U64, at: Int) -> Result<U64, Str> {
     self.work += 1
     if self.work > MAX_COMPARE {
         return Err("this value is too big to hash")
     }
-    if at.all > MAX_DEPTH {
+    if at > MAX_DEPTH {
         return Err("this value is nested too deeply to hash")
     }
     match value {
@@ -223,21 +214,18 @@ fn Hashing.add(self, value: Value, code: U64, at: Depth) -> Result<U64, Str> {
             Ok(code.mix_bytes(buffer.of.all))
         }
         .List(listed) => {
-            if at.lists > MAX_NEST {
-                return Err("this value is nested too deeply to hash")
-            }
             // How long it is, so that where one list ends and the next starts counts.
-            self.add_all(listed.of.all, code.mix(listed.len()), at.within_list())
+            self.add_all(listed.of.all, code.mix(listed.len()), at + 1)
         }
-        .Tuple(parts) => self.add_all(parts.values, code, at.within()),
-        .Record(fields) => self.add_all(fields.values, code, at.within()),
+        .Tuple(parts) => self.add_all(parts.values, code, at + 1),
+        .Record(fields) => self.add_all(fields.values, code, at + 1),
         // A case's own name stands for it.
-        .Case { kind, holds, .. } => self.add_all(holds.values(), code.mix(u64(0).mix_bytes(bytes(case_name(kind.name))).signed()), at.within()),
+        .Case { kind, holds, .. } => self.add_all(holds.values(), code.mix(u64(0).mix_bytes(bytes(case_name(kind.name))).signed()), at + 1),
         _ => Err("this value cannot be hashed"),
     }
 }
 
-fn Hashing.add_all(self, values: List<Value>, code: U64, at: Depth) -> Result<U64, Str> {
+fn Hashing.add_all(self, values: List<Value>, code: U64, at: Int) -> Result<U64, Str> {
     var all = code
     for value in values {
         all = self.add(value, all, at)?
@@ -274,16 +262,16 @@ pub fn Ordering.new(floats: Floats, by_name: Bool = false) -> Ordering { Orderin
 /// none if that is up to a NaN, as `Numbers`.
 pub fn Ordering.compare(self, a: Value, b: Value) -> Result<Option<Int>, Str> {
     self.values = 0
-    self.order(one: a, other: b, TOP)
+    self.order(one: a, other: b, 0)
 }
 
-fn Ordering.order(self, one: Value, other: Value, at: Depth) -> Result<Option<Int>, Str> {
+fn Ordering.order(self, one: Value, other: Value, at: Int) -> Result<Option<Int>, Str> {
     self.values += 1
     self.work += 1
     if self.values > MAX_COMPARE {
         return Err("these values are too big to compare")
     }
-    if at.all > MAX_DEPTH {
+    if at > MAX_DEPTH {
         return Err("values nested too deeply to compare")
     }
     match (one, other) {
@@ -293,14 +281,9 @@ fn Ordering.order(self, one: Value, other: Value, at: Depth) -> Result<Option<In
             }
             self.first(a: x.values(), b: y.values(), x.depth(at))
         }
-        (.List(a), .List(b)) => {
-            if at.lists > MAX_NEST {
-                return Err("lists nested too deeply to compare")
-            }
-            self.first(a: a.of.all, b: b.of.all, at.within_list())
-        }
-        (.Tuple(a), .Tuple(b)) => self.first(a: a.values, b: b.values, at.within()),
-        (.Record(a), .Record(b)) => self.first(a: a.values, b: b.values, at.within()),
+        (.List(a), .List(b)) => self.first(a: a.of.all, b: b.of.all, at + 1),
+        (.Tuple(a), .Tuple(b)) => self.first(a: a.values, b: b.values, at + 1),
+        (.Record(a), .Record(b)) => self.first(a: a.values, b: b.values, at + 1),
         (.Str(a), .Str(b)) => {
             self.work += min(a.byte_len(), b.byte_len())
             Ok(Some(sign(before: a, after: b)))
@@ -339,7 +322,7 @@ fn placed(x: Float) -> Int {
 fn sign<T: Ord>(before: T, after: T) -> Int { if before < after { -1 } else if after < before { 1 } else { 0 } }
 
 /// How the first two parts that differ compare; or, if none do, which has fewer.
-fn Ordering.first(self, a: List<Value>, b: List<Value>, at: Depth) -> Result<Option<Int>, Str> {
+fn Ordering.first(self, a: List<Value>, b: List<Value>, at: Int) -> Result<Option<Int>, Str> {
     for (one, other) in a.iter().zip(b) {
         let found = self.order(one, other, at)?
         if found != Some(0) {

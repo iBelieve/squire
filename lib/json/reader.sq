@@ -1,0 +1,65 @@
+// JSON text as a `Json`.
+use @/scan/{MAX_VALUES, Scan}
+use @/value/{Finite, Json}
+
+/// The value that `text` is, all of it. An error starts with where it is:
+/// `line 1, column 5: expected a value, found '}'`.
+pub fn Json.parse(text: Str) -> Result<Json, Str> {
+    Scan(text, MAX_VALUES)?.json(0)
+}
+
+/// Value `n`.
+pub fn Scan.json(self, n: Int) -> Result<Json, Str> {
+    match self.first(n) {
+        '"' => Ok(.Str(self.string_at(n)?)),
+        '{' => self.json_object(n),
+        '[' => self.json_list(n),
+        't' => Ok(.Bool(true)),
+        'f' => Ok(.Bool(false)),
+        'n' => Ok(.Null),
+        _ => self.json_number(n),
+    }
+}
+
+fn Scan.json_list(self, n: Int) -> Result<Json, Str> {
+    let end = self.after(n)
+    var items = []
+    var at = n + 1
+    while at < end {
+        items.push(self.json(at)?)
+        at = self.after(at)
+    }
+    Ok(.List(items))
+}
+
+fn Scan.json_object(self, n: Int) -> Result<Json, Str> {
+    let end = self.after(n)
+    var fields = Map()
+    var at = n + 1
+    while at < end {
+        let name = self.string_at(at)?
+        if fields.contains_key(name) {
+            return Err(self.twice(at, name))
+        }
+        fields.insert(name, self.json(at + 1)?)
+        at = self.after(at + 1)
+    }
+    Ok(.Object(fields))
+}
+
+/// The error for the name `name`, value `n`, that its object has already.
+pub fn Scan.twice(self, n: Int, name: Str) -> Str {
+    self.error(self.start(n), "the object has {Json.Str(name).shown()} already")
+}
+
+fn Scan.json_number(self, n: Int) -> Result<Json, Str> {
+    let (written, is_whole) = self.number_at(n)
+    // An Int has no -0.
+    if is_whole && written != "-0" and let Ok(whole) = written.parse_int() {
+        return Ok(.Int(whole))
+    }
+    match Finite.from(float(written)) {
+        Some(x) => Ok(.Float(x)),
+        None => Err(self.error(self.start(n), "this number is too big for a Float")),
+    }
+}

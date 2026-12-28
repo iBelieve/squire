@@ -1,0 +1,53 @@
+// JSON (RFC 8259) as a program's own types:
+//
+//     record Message { role: Role, content: Str, name: Option<Str> }
+//     enum Role { User, Assistant }
+//
+//     let messages: List<Message> = from_json(text)?
+//     let text = to_json(messages)
+//
+// - A record is an object with fields of the same names. Fields that the
+//   record does not have are passed by when reading. One that is missing is
+//   an error, unless the record has a default for it, or it is an Option,
+//   which is then None. A field that is None is left out when writing, or is
+//   null if the record has another default for it.
+// - null is None for any Option, that of a `Json` too.
+// - A Map with Str keys is an object too, and a List a list.
+// - An enum whose cases hold nothing is a string: `.ToolUse` is "tool_use".
+// - Any other enum is an object whose field `type` says the case. What the
+//   case holds is beside it: its fields, or those of the one record in it.
+//   `Text { text: Str }` is `{"type": "text", "text": "hi"}`.
+// - A number has to fit its type, and a type with a `where` is checked.
+//   Writing a Float that is infinite or NaN, which JSON does not have, stops
+//   the program.
+//
+// Text whose shape a program does not know is a `Json`, which a record can
+// have as a field too:
+//
+//     let reply = Json.parse(text)?
+//     let answer = reply.at("/choices/0/text")?.as_str()?
+//
+//     let request = Json.object([("model", .Str("small")), ("limit", .Int(100))])
+//     let text = request.to_str()
+//
+// A `Json` is an enum, so a program can also match on it, and what a list or
+// an object holds is an ordinary List or Map. Its Floats are `Finite`:
+// `.Float(0.5)`, but `.Float(Finite(x))` for one worked out as the program
+// runs, which fails if it is infinite or NaN, or `Finite.from(x)` for an
+// Option.
+//
+// Text can come from anyone, so whatever it is, reading it gives a value or
+// an error that says where it is wrong. It is stricter than JSON has to be
+// where programs do not agree on what a text means:
+//
+// - An object with the same name twice is an error. Others take the first or
+//   the last, so two programs could read one text as different things.
+//   (`from_json` lets it be in a field that it passes by.)
+// - Half a surrogate pair (`"\ud800"` alone) is an error: no Str can hold it.
+// - A number too big for a Float (`1e999`) is an error, and no infinity.
+//
+// So is a text with more than 64 lists and objects in each other, or more
+// than 100,000 values (an object counts as two), which could take all of a
+// program's stack or memory.
+pub use @/records/{from_json, to_json}
+pub use @/value/{Finite, Json}

@@ -1371,6 +1371,26 @@ mod tests {
         assert_eq!(found, [dir.0.join("geo"), dir.0.join("p")]);
     }
 
+    /// A module's function with a comptime type parameter makes values of the
+    /// root's own types, also of one named as its parameter is.
+    #[test]
+    fn comptime_functions_make_other_files_types() {
+        let a = "pub fn made<comptime T>(n: U16) -> Option<T> {\n\
+                 \x20   print(T.name)\n\
+                 \x20   match T.kind { .Refined(_) => T.from(n), .Record => Some(T.make(f, n)), _ => None }\n\
+                 }\n";
+        let main = "use @/a/made\ntype Port = U16 where self != 0\nrecord T { n: U16 }\n\
+                    let port: Option<Port> = made(80)\nlet t: Option<T> = made(1)\nprint(port, t)\n";
+        let found = errors(&[("p/main.sq", &format!("{main}{RUN}")), ("p/a.sq", a)]);
+        assert_eq!(found, Vec::<String>::new());
+
+        // A plain type parameter has no functions, and does not stand for the root's type.
+        let a = "pub fn made<T>(x: T) -> Bool {\n    let _ = x\n    T.from(0) is None\n}\n";
+        let main = "use @/a/made\ntype T = U16 where self != 0\nlet t: T = 1\nprint(made(\"s\"), t)\n";
+        let found = errors(&[("p/main.sq", &format!("{main}{RUN}")), ("p/a.sq", a)]);
+        assert!(found[0].contains("T is in p/main.sq, the root"), "{found:?}");
+    }
+
     /// A type's rules go with it to the files that use it.
     #[test]
     fn types_with_rules_are_used_from_other_files() {
