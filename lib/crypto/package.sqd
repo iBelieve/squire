@@ -1,4 +1,4 @@
-// Ciphers and shared secrets: see lib.sq.
+// Ciphers, shared secrets and signatures: see lib.sq.
 package: "squire:crypto@0.1.0"
 
 library der { path: "../der" }
