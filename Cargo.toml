@@ -7,6 +7,7 @@ members = [
     "crates/engine",
     "crates/fuzz",
     "crates/link",
+    "crates/made-up",
     "crates/optional",
     "crates/runtime",
     "crates/sched",
@@ -51,6 +52,7 @@ wat = "1.264.0"
 squire-compose = { path = "crates/compose" }
 squire-engine = { path = "crates/engine" }
 squire-link = { path = "crates/link" }
+squire-made-up = { path = "crates/made-up" }
 squire-optional = { path = "crates/optional" }
 squire-runtime = { path = "crates/runtime" }
 squire-sched = { path = "crates/sched" }

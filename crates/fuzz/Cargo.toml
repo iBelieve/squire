@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 lang = { path = "../../lang", default-features = false }
+squire-made-up.workspace = true
 wasm-encoder = { workspace = true, features = ["wasmparser"] }
 wasmparser = { workspace = true }
 wasmtime = { workspace = true, features = ["cranelift", "parallel-compilation", "runtime", "gc", "gc-copying", "std"] }

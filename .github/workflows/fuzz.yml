@@ -1,5 +1,6 @@
 # Looks for bytes from the network that Squire's code does not take well
-# (crates/fuzz), with other ones each night. CI tries the ones that are kept.
+# (crates/fuzz), and for what components can do that kernel links or virtqueues do
+# not take well, with other things to try each night. CI tries the same each time.
 name: Fuzzing
 
 on:
@@ -36,6 +37,15 @@ jobs:
           printf '%s\n' dns http time x509 tls ssh netstack |
           xargs -P "$(nproc)" -I TARGET
           target/release/squire-fuzz TARGET --seconds "$SECONDS_EACH" --seed "$SEED"
+      # The seed of what fails is in what they print, too.
+      - name: Look for what links and queues do not stand
+        if: success() || failure()
+        env:
+          SQUIRE_SECONDS: ${{ inputs.seconds || '600' }}
+          SQUIRE_SEED: ${{ github.run_id }}
+        run: |
+          cargo test --release -p squire-link --test made_up -- --nocapture
+          cargo test --release -p squire-virtio queues_stand -- --nocapture
       - name: Keep the inputs with a fault
         if: failure()
         uses: actions/upload-artifact@v7

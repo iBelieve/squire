@@ -220,6 +220,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## System
 
+- Count what calls have the kernel hold. Their arguments and results are copies in the kernel's heap, up to 128 MiB for one call (a list can name the same bytes again and again), and are not in the budget of `INSTANCES_MEMORY`, so a few components together could use up the heap, which stops the kernel. A lower limit alone would stop honest calls with long lists of records, which take many times their size there.
 - Get a vendor zone of the NTP Pool for Squire (a form on its site), and ask that: its rules forbid `pool.ntp.org` itself as a system's default. Squire asks `time.cloudflare.com` now.
 - Compare several time servers. Squire believes the first that answers, and nothing proves that an answer is the server's (NTS would).
 - Correct a real-time clock that is wrong. A machine that has one never asks a time server.
@@ -248,7 +249,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## Fuzzing (`crates/fuzz`)
 
-- Make up what a component says to the kernel, too: handles it does not have, lengths and lists that are wrong, calls that it stops waiting for, in any order. `crates/fuzz` only makes up what comes from the network. The links between components (`crates/link`) and the virtqueues are where a component that was taken over would try to get out.
 - Notice code that copies the same bytes again and again. The fuzzer counts steps, and copying a long list is one, so a server that makes Squire do that a lot goes unnoticed. The one such place found so far, in `lib/tls`, was found by reading.
 - Fuzz SFTP (`components/sftp`). Only those who are logged in can talk to it.
 
