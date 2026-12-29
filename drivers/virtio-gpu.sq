@@ -1,5 +1,5 @@
 // The virtio GPU driver, written in Squire: it puts pixels on a screen, and
-// stays an ordinary untrusted component (the graphics milestone).
+// stays an ordinary untrusted component.
 //
 // It gets the console to log on, a virtio GPU (its `use` line says the
 // import is for `virtio:gpu`, and the kernel links nothing else), and the

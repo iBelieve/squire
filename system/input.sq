@@ -1,6 +1,6 @@
 package squire:input@0.1.0
 
-/// A keyboard's keys (the graphics milestone).
+/// A keyboard's keys.
 ///
 /// An input driver serves it from whichever of its devices is a keyboard.
 /// Every function returns a result, so a caller gets an error, not a trap,

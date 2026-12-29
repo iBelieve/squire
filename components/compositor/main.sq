@@ -1,5 +1,4 @@
-// The compositor, written in Squire: every app's windows on one screen
-// (the graphics milestone).
+// The compositor, written in Squire: every app's windows on one screen.
 //
 // It serves `squire:ui/Windows` (system/ui.sq). Apps describe what a
 // window holds as a tree of nodes: columns and rows of text, buttons, text

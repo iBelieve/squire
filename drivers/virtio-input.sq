@@ -1,6 +1,5 @@
 // The virtio input driver, written in Squire: a keyboard's keys and a
-// tablet's pointer, from an ordinary untrusted component (the graphics
-// milestone).
+// tablet's pointer, from an ordinary untrusted component.
 //
 // It gets the console and two virtio input devices, a keyboard and a
 // tablet: each `use` line says which it is for, and the kernel, which tells

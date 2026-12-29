@@ -1,5 +1,5 @@
 // Counter, written in Squire: a window with a count, two buttons and a
-// text field (the graphics milestone's demo of UI trees).
+// text field (a demo of UI trees).
 //
 // It never draws. It tells the compositor (components/compositor) what
 // its window holds, through `squire:ui/Windows` (system/ui.sq), and shows

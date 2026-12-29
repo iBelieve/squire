@@ -9,7 +9,7 @@
 #
 # The machine has a virtio entropy device, a virtio network card on
 # QEMU's user networking, which reaches the internet through the host, a
-# virtio GPU with a virtio keyboard and tablet (the graphics milestone), and
+# virtio GPU with a virtio keyboard and tablet, and
 # a virtio disk (virtio-mmio version 2: QEMU's default for `virt` is the
 # legacy version 1, which the kernel does not drive). The disk is
 # target/squire/disk.img, next to the boot image, which keeps what is

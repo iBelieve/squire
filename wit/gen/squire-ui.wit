@@ -3,7 +3,7 @@
 package squire:ui@0.1.0;
 
 /// Windows on the screen, which the compositor draws from trees of nodes
-/// the app describes (the graphics milestone).
+/// the app describes.
 ///
 /// An app never sees the screen or another app's pixels. It says what a
 /// window holds: columns and rows of text, buttons, text fields, and
