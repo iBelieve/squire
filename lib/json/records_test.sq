@@ -102,7 +102,17 @@ test "what does not fit says where" {
     assert_eq(maps, Err("/a~1b/~0: expected true or false, found 1"))
 }
 
+/// Read a Window of these numbers. `squire test` also calls this with ones
+/// that it makes up: they are read as they were, or break the `where`.
+fn window_of(low: Int, high: Int) -> Result<Window, Str>
+    ensures (result is Ok(_)) == (low < high && low + 1 < high)
+    ensures result is Err(_) || result.map(fn(window) { (window.low, window.high) }) == Ok((low, high))
+{
+    Window.from_json("{{\"low\": {low}, \"high\": {high}}}")
+}
+
 test "what breaks a where is an error" {
+    assert_eq(window_of(low: 1, high: 3), Ok(Window { low: 1, high: 3 }))
     let windows = List<Option<Window>>.from_json(r#"[{"high": 3, "low": 1}, null]"#)?
     assert_eq(windows, [Some(Window { low: 1, high: 3 }), None])
     assert_eq(windows.to_json(), r#"[{"low":1,"high":3},null]"#)
