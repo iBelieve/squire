@@ -19,3 +19,8 @@ clippy-wasm = [
 # within each other.
 [env]
 RUST_MIN_STACK = "8388608"
+
+# Where every program that has the compiler keeps the part of it written in
+# Squire, compiled (lang/src/front/host.rs): each test is a program of its own
+# to cargo-nextest, and compiling that part takes most of a minute.
+SQUIRE_KEPT = { value = "target/squire", relative = true }

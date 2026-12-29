@@ -47,6 +47,10 @@ fn as_root(name: &str, work: impl Fn()) {
         if sudo {
             command.args(["-n", "env"]);
         }
+        // Where the compiler keeps what it compiled of itself.
+        if let Ok(kept) = std::env::var("SQUIRE_KEPT") {
+            command.arg(format!("SQUIRE_KEPT={kept}"));
+        }
         command.arg(format!("{IS_ROOT}=1"));
         command
             .arg("SQUIRE_REQUIRE_JUDGES=1")
