@@ -890,6 +890,12 @@ pub fn Copier.expr(self, expr: Expr) -> Expr {
 /// Whether the type has a function `name` of its own.
 fn Copier.has_own(self, ty: Ty, name: Str) -> Bool { match ty { .Named { name: of, .. } => self.checker.known.globals.contains_key("{of}.{name}"), _ => false } }
 
+/// The code `expr` of a string: text, if it is a number now, as a field's default can be.
+fn Copier.shown_part(self, expr: Expr) -> Part {
+    let copy = self.expr(expr)
+    match copy.kind.number_text() { Some(number) if expr.kind.number_text() is None => .Text(number), _ => .Code(copy) }
+}
+
 fn Copier.expr_kind(self, at: Pos, kind: ExprKind) -> ExprKind {
     match kind {
         .List(items) => .List(self.exprs(items)),
@@ -926,7 +932,7 @@ fn Copier.expr_kind(self, at: Pos, kind: ExprKind) -> ExprKind {
             .For { name, items: self.expr(items), body: self.loop_body(body), comptime: false }
         }
         .Fn(def) => .Fn(self.function(def)),
-        .Interp(parts) => .Interp(parts.iter().map(fn(p) { match p { .Code(e) => Part.Code(self.expr(e)), .Text(_) => p } }).to_list()),
+        .Interp(parts) => .Interp(parts.iter().map(fn(p) { match p { .Code(e) => self.shown_part(e), .Text(_) => p } }).to_list()),
         .Record { maker, fields, base } => .Record { maker: self.maker(maker), fields: self.field_values(fields), base: self.optional(base) },
         .Match { subject: Expr { kind: .Field { base: Expr { kind: .Var(of), .. }, name: "kind" }, .. }, arms, .. } if self.types.contains_key(of.text) => self.kind_match(at, of.text, arms),
         .Match { subject, arms, form } => .Match { subject: self.expr(subject), arms: arms.iter().map(fn(a) { self.arm(a) }).to_list(), form },

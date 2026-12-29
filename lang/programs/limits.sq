@@ -4,22 +4,25 @@
 //
 // Too long, with the string itself short enough.
 let b = StrBuilder()
+let n = 12345678
 let s = bytes(134217720).utf8().expect("zeros")
 b.push("{s}{s}")
 print(b.byte_len())
-b.push("{12345678}{12345678}")
+b.push("{n}{n}")
 print(b.byte_len())
 b.push("{true}")
 ---
 // The string itself too long.
 let b = StrBuilder()
+let (n, one) = (12345678, 1)
 let s = bytes(134217720).utf8().expect("zeros")
 b.push("a")
-b.push("{s}{s}{12345678}{12345678}{1}")
+b.push("{s}{s}{n}{n}{one}")
 ---
+let (n, one) = (12345678, 1)
 let s = bytes(134217720).utf8().expect("zeros")
-print("{s}{s}{12345678}{12345678}".byte_len())
-print("{s}{s}{12345678}{12345678}{1}".byte_len())
+print("{s}{s}{n}{n}".byte_len())
+print("{s}{s}{n}{n}{one}".byte_len())
 ---
 let b = StrBuilder()
 let s = bytes(268435456).utf8().expect("zeros")

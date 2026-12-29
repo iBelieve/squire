@@ -251,9 +251,15 @@ fn Checker.tuple_type(self, parts: List<Expr>, wanted: Option<Ty>) -> Result<Ty,
     Ok(.Tuple(list(types)))
 }
 
+/// The code in a string is no number by itself: that is more likely a pattern, `"a{2}"`. (What
+/// comptime puts a number in place of is text by now.)
 fn Checker.interpolated(self, pieces: List<Piece>) -> Result<Ty, Str> {
     for piece in pieces {
         if let .Code(expr) = piece {
+            if let Some(number) = expr.kind.number_text() {
+                self.at = expr.at
+                return Err("the braces only put the number {number} in this string: write {number} without them. If it is a pattern, make it a raw string, like r\"a{{{number}}}\"")
+            }
             let ty = self.expr(expr)?
             if self.is_secret(ty) {
                 return Err("a string cannot show a secret. x.reveal() is for what is no secret any more")

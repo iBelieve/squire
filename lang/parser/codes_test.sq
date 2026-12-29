@@ -43,6 +43,7 @@ test "messages get their codes" {
         ("SIZE is data fixed before the program runs, so it is a const: const SIZE = ...", "use-const"),
         ("embed_bytes: embed_bytes reads a file as the program is built, so it goes in a const: const DATA = embed_bytes(\"data.bin\")", "comptime"),
         ("nope is not defined", "undefined"),
+        ("the braces only put the number 2 in this string: write 2 without them", "number-in-string"),
         ("_ is no name: it drops a value on purpose, so give the value a name to use it", "undefined"),
         ("List<Int> has no method map: map is a method of Iter, so write xs.iter().map(...)", "undefined"),
         ("Iter.sum works on Iter<Int>, not Iter<Str>", "type-mismatch"),
