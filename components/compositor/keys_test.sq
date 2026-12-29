@@ -1,0 +1,34 @@
+// Tests of keys.sq.
+
+/// What each key, pressed in turn, does.
+fn pressed_keys(keys: Keys, codes: List<Int>) -> List<Action> {
+    codes.iter().map(fn(code) { keys.key(code, value: 1) }).to_list()
+}
+
+test "keys that edit a field, and keys that type" {
+    let keys = Keys.new()
+    assert_eq(pressed_keys(keys, [102, 105, 106, 107, 111, 14, 15]), [.Home, .Left, .Right, .End, .Delete, .Backspace, .NextField])
+    assert_eq(pressed_keys(keys, [2, 30, 57, 53]), [.Typed('1'), .Typed('a'), .Typed(' '), .Typed('/')])
+    // Up, Down and F1 do nothing.
+    assert_eq(pressed_keys(keys, [103, 108, 59]), [.Nothing, .Nothing, .Nothing])
+}
+
+test "a key held down repeats, and does nothing when it goes up" {
+    let keys = Keys.new()
+    assert_eq(keys.key(code: 105, value: 1), .Left)
+    assert_eq(keys.key(code: 105, value: 2), .Left)
+    assert_eq(keys.key(code: 105, value: 0), .Nothing)
+}
+
+test "shift changes what is typed, not where the cursor goes, and ctrl and alt type nothing" {
+    let keys = Keys.new()
+    let _ = keys.key(code: 42, value: 1)
+    assert_eq(pressed_keys(keys, [2, 30, 105]), [.Typed('!'), .Typed('A'), .Left])
+    let _ = keys.key(code: 42, value: 0)
+    for held in [29, 97, 56, 100] {
+        let _ = keys.key(code: held, value: 1)
+        assert_eq(pressed_keys(keys, [30, 105]), [.Nothing, .Nothing])
+        let _ = keys.key(code: held, value: 0)
+        assert_eq(keys.key(code: 30, value: 1), .Typed('a'))
+    }
+}

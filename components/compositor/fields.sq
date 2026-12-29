@@ -1,0 +1,125 @@
+// Text fields: what the person typed in one, and what the keys do to it.
+//
+// A field has a cursor, between two characters or at an end of its text:
+// typing goes in there, and Backspace and Delete take the character before
+// and after it. A text wider than its field is shown from some way in, so
+// that the cursor is always in view.
+use @/keys/Action
+use @/layout/{measure, MAX_TEXT}
+
+// The most texts a field remembers sending its app.
+const MAX_SENT = 64
+
+// A text field, as the person typed it.
+pub class Field {
+    // What it shows.
+    var text: Str,
+    // How many characters of `text` are before the cursor.
+    var cursor: Int,
+    // How many pixels of `text` are out of view on the left, when the field
+    // was last drawn.
+    var scroll: Int,
+    // What the app last gave it.
+    given: Str,
+    // The texts sent to the app in `Changed` events since, oldest first.
+    // An app that shows one of them, or `given`, again is echoing what it
+    // was told, and what was typed since stays.
+    var sent: List<Str>,
+    invariant cursor >= 0 && cursor <= text.char_len()
+}
+
+// A field that an app made with the text `given`, the cursor at its end.
+pub fn Field.new(given: Str) -> Field {
+    Field { text: given, cursor: given.char_len(), scroll: 0, given, sent: [] }
+}
+
+// The field after the app gave it the text `given` again: with what the
+// person typed if that is what the app gave it before, or echoes what it
+// was sent, and else with the app's text. There, a cursor that was at the
+// end stays at the end, and any other stays as many characters in, if the
+// text has them.
+pub fn Field.shown(self, given: Str) -> Field {
+    if self.given == given {
+        return Field { text: self.text, cursor: self.cursor, scroll: self.scroll, given, sent: list(self.sent) }
+    }
+    for i in 0..self.sent.len() {
+        if self.sent[i] == given {
+            // An echo: keep only what was sent after the text echoed.
+            return Field { text: self.text, cursor: self.cursor, scroll: self.scroll, given, sent: self.sent.slice(start: i + 1, end: self.sent.len()) }
+        }
+    }
+    let end = given.char_len()
+    let cursor = if self.cursor == self.text.char_len() { end } else { min(self.cursor, end) }
+    Field { text: given, cursor, scroll: self.scroll, given, sent: [] }
+}
+
+// Remember that the app was sent the text as it is.
+pub fn Field.note_sent(self) {
+    if self.sent.len() == MAX_SENT {
+        let _ = self.sent.pop_first()
+    }
+    self.sent.push(self.text)
+}
+
+// Do what `action` does in a field.
+pub fn Field.edit(self, action: Action) {
+    let end = self.text.char_len()
+    match action {
+        .Typed(c) => if self.text.byte_len() + c.len_utf8() <= MAX_TEXT { self.put(str(c), from: self.cursor, to: self.cursor) },
+        .Backspace => if self.cursor > 0 { self.put("", from: self.cursor - 1, to: self.cursor) },
+        .Delete => if self.cursor < end { self.put("", from: self.cursor, to: self.cursor + 1) },
+        .Left => { self.cursor = max(self.cursor - 1, 0) }
+        .Right => { self.cursor = min(self.cursor + 1, end) }
+        .Home => { self.cursor = 0 }
+        .End => { self.cursor = end }
+        .NextField | .Nothing => {}
+    }
+}
+
+// Put `new` in place of the characters `from..to`, and the cursor after it.
+fn Field.put(self, new: Str, from: Int, to: Int)
+    requires 0 <= from && from <= to && to <= self.text.char_len()
+
+{
+    let before = self.text.substring(start: 0, end: from)
+    self.text = before + new + self.text.substring(start: to, end: self.text.char_len())
+    self.cursor = from + new.char_len()
+}
+
+// How far the first `n` characters of the text reach, in pixels.
+fn Field.reach(self, n: Int) -> Result<Int, Str>
+    requires 0 <= n && n <= self.text.char_len()
+
+{
+    Ok(int(measure(self.text.substring(start: 0, end: n), false)?.width))
+}
+
+// Scroll the text so that the cursor is in view in a field `room` pixels
+// wide, and no room is left empty that the text could fill: where the
+// cursor is in the text, in pixels.
+pub fn Field.follow_cursor(self, room: Int) -> Result<Int, Str> {
+    let end = self.text.char_len()
+    let at = self.reach(self.cursor)?
+    let last = max(self.reach(end)? - room, 0)
+    self.scroll = min(max(min(self.scroll, last), at - room), at)
+    Ok(at)
+}
+
+// Put the cursor where it is nearest to `x`, in pixels from the left of
+// what the field shows.
+pub fn Field.click(self, x: Int) -> Result<Nil, Str> {
+    let target = x + self.scroll
+    // The first place at or past `target`, or the end.
+    var low = 0
+    var high = self.text.char_len()
+    while low < high {
+        let middle = (low + high) / 2
+        if self.reach(middle)? < target { low = middle + 1 } else { high = middle }
+    }
+    // The place before it may be nearer.
+    if low > 0 && target - self.reach(low - 1)? < self.reach(low)? - target {
+        low -= 1
+    }
+    self.cursor = low
+    Ok(nil)
+}

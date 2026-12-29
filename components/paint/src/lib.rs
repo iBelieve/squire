@@ -112,7 +112,8 @@ impl Fonts {
             layout.height()
         };
         TextSize {
-            width: layout.width().ceil() as i32,
+            // With the spaces at its end, where a cursor can be.
+            width: layout.full_width().ceil() as i32,
             height: height.ceil() as i32,
         }
     }
@@ -423,6 +424,11 @@ mod tests {
         let size = Paint::measure("Clicked 0 times".into(), FONT).unwrap();
         assert!(size.width > 50 && size.height > 10, "{size:?}");
         assert!(Paint::measure(String::new(), FONT).unwrap().height == size.height);
+        // Spaces take room at the end of a line too.
+        assert!(
+            Paint::measure("Clicked ".into(), FONT).unwrap().width
+                > Paint::measure("Clicked".into(), FONT).unwrap().width
+        );
         let pixels = drawn(
             rect(0, 0, size.width, size.height),
             vec![Mark::Text(ShapeText {

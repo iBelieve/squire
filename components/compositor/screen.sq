@@ -379,9 +379,8 @@ fn node_marks(node: Item, corner: Point, focused: Bool, pressed: Bool) -> Result
         .Field(field) => {
             let edge = if focused { 2 } else { 1 }
             let room = r.w - 2 * FIELD_MARGIN_X
-            let width = int(measure(field.text, false)?.width)
-            // The end of the text, where typing goes, stays in view.
-            let tx = r.x + FIELD_MARGIN_X - max(width - room, 0)
+            let cursor = field.follow_cursor(room)?
+            let tx = r.x + FIELD_MARGIN_X - field.scroll
             var shapes = [
                 fill(r, 4, if focused { TITLE_FOCUSED } else { CONTROL_EDGE }),
                 fill(Box { x: r.x + edge, y: r.y + edge, w: r.w - 2 * edge, h: r.h - 2 * edge }, 3, FIELD),
@@ -389,7 +388,7 @@ fn node_marks(node: Item, corner: Point, focused: Bool, pressed: Bool) -> Result
                 text(field.text, Point { x: tx, y: r.y + FIELD_MARGIN_Y }, BODY, TEXT),
             ]
             if focused {
-                shapes.push(fill(Box { x: tx + width, y: r.y + FIELD_MARGIN_Y, w: 1, h: r.h - 2 * FIELD_MARGIN_Y }, 0, TEXT))
+                shapes.push(fill(Box { x: tx + cursor, y: r.y + FIELD_MARGIN_Y, w: 1, h: r.h - 2 * FIELD_MARGIN_Y }, 0, TEXT))
             }
             shapes.push(.Unclip)
             Ok(shapes)

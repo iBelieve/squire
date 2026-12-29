@@ -32,7 +32,8 @@ interface Windows {
         /// the tree again with the field's text as the app last showed it,
         /// or as a `Changed` event had it, keeps what they typed since (an
         /// app that echoes what it was told loses no keys typed
-        /// meanwhile); other text replaces it. Tab moves to the window's
+        /// meanwhile); other text replaces it. They move the cursor with
+        /// a click, Left, Right, Home and End; Tab moves to the window's
         /// next field.
         TextField(Str),
         /// A rectangle of pixels the app paints with `paint`. It is white

@@ -213,7 +213,7 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 
 ## Graphics (`components/compositor`, `components/paint`, `drivers/virtio-gpu.sq`, `drivers/virtio-input.sq`)
 
-- Keyboard layouts other than US, and keys such as arrows, Home and End in text fields.
+- Keyboard layouts other than US.
 - More kinds of nodes: scrolling, lists, images, checkboxes, and text that wraps.
 - Resize, minimize and close windows from their title bars.
 - Show the windows on the Raspberry Pi's display, through the firmware's framebuffer.

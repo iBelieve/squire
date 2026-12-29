@@ -35,8 +35,8 @@ interface Paint {
         Unclip,
     }
 
-    /// How much room `text` takes on one line in `font`. An empty line
-    /// still has a line's height.
+    /// How much room `text` takes on one line in `font`, with any spaces at
+    /// its end. An empty line still has a line's height.
     fn measure(text: Str, font: Font) -> Result<TextSize, Str>
 
     /// Draw `shapes`, and write the pixels of `area` at the start of `into`,

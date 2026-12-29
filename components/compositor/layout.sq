@@ -6,6 +6,7 @@
 // fixed width, canvases their size. The window fits its tree, under a
 // title bar. How much room text takes, paint says (system/paint.sq).
 use squire:paint/Paint
+use @/fields/Field
 
 // The title bar's height, in pixels.
 pub const TITLE_HEIGHT = 30
@@ -31,8 +32,6 @@ pub const MAX_TEXT = 1024
 pub const MAX_NODES = 512
 // The widest and tallest a tree may be, in pixels.
 pub const MAX_SIZE = 4096
-// The most texts a field remembers sending its app.
-pub const MAX_SENT = 64
 
 // Text sizes, in pixels.
 pub const TEXT_SIZE = 15
@@ -76,18 +75,6 @@ pub fn Box.union(self, other: Box) -> Box {
 // The box, with its corner taken as `origin` was.
 pub fn Box.moved(self, origin: Point) -> Box {
     Box { x: self.x + origin.x, y: self.y + origin.y, ..self }
-}
-
-// A text field, as the person typed it.
-pub class Field {
-    // What it shows.
-    var text: Str,
-    // What the app last gave it.
-    given: Str,
-    // The texts sent to the app in `Changed` events since, oldest first.
-    // An app that shows one of them, or `given`, again is echoing what it
-    // was told, and what was typed since stays.
-    var sent: List<Str>,
 }
 
 // What a node is, as the compositor keeps it.
@@ -341,29 +328,11 @@ fn check_text(id: Int, text: Str) -> Result<Nil, Str> {
 }
 
 // The field `id` with the text `given`, keeping what the person typed into
-// the one of `old` with that id if the app gives it what it gave before,
-// or echoes what it was sent.
+// the one of `old` with that id, if the app did not change it
+// (`Field.shown`).
 fn field_like(id: Int, given: Str, old: Option<Tree>) -> Field {
-    let fresh = Field { text: given, given: given, sent: [] }
-    let was = match old {
-        Some(tree) => match tree.place_of(id) {
-            Some(place) => match tree.nodes[place].look {
-                .Field(field) => field,
-                _ => { return fresh }
-            },
-            None => { return fresh }
-        },
-        None => { return fresh }
+    if let Some(tree) = old and let Some(place) = tree.place_of(id) and let .Field(was) = tree.nodes[place].look {
+        return was.shown(given)
     }
-    if was.given == given {
-        return Field { text: was.text, given: given, sent: list(was.sent) }
-    }
-    for i in 0..was.sent.len() {
-        if was.sent[i] == given {
-            // An echo: keep what was typed, and only what was sent after
-            // the text echoed.
-            return Field { text: was.text, given: given, sent: was.sent.slice(start: i + 1, end: was.sent.len()) }
-        }
-    }
-    fresh
+    Field.new(given)
 }

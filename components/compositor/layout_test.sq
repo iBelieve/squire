@@ -8,7 +8,9 @@ fn typed(given: Str, text: Str, sent: List<Str>) -> Result<Tree, Str> {
     let tree = lay_out([spec(0, None, .Column), spec(5, Some(0), .Field(given))], None)?
     match tree.nodes[1].look {
         .Field(field) => {
+            field.cursor = 0
             field.text = text
+            field.cursor = text.char_len()
             field.sent = list(sent)
         }
         _ => assert(false, "a field"),
