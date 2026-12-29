@@ -26,8 +26,10 @@ const QUEUE_SIZE = u16(16)
 // The one resource it makes, which the screen shows.
 const RESOURCE = 1
 
-// Red, green, blue and an ignored byte, in that order in memory.
-const FORMAT_R8G8B8X8 = 134
+// Blue, green, red and an ignored byte, in that order in memory. The device
+// offers the opposite order too, but QEMU's window on a Mac shows every
+// resource as if it had this one.
+const FORMAT_B8G8R8X8 = 2
 
 // Bytes a pixel.
 const BPP = 4
@@ -122,7 +124,7 @@ fn open() -> Result<Screen, Str> {
     if info.enabled == 0 || width == 0 || height == 0 {
         return Err("the GPU's first screen is off")
     }
-    control.ok(CreateRequest { resource: RESOURCE, format: FORMAT_R8G8B8X8, width: info.width, height: info.height }.to_bytes())?
+    control.ok(CreateRequest { resource: RESOURCE, format: FORMAT_B8G8R8X8, width: info.width, height: info.height }.to_bytes())?
     let backing = Gpu.allocate_backing(u32(width * height * BPP))?
     Gpu.attach_backing(u32(RESOURCE), backing)?
     control.ok(ScanoutRequest { x: 0, y: 0, width: info.width, height: info.height, scanout: 0, resource: RESOURCE }.to_bytes())?

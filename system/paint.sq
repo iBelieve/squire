@@ -39,11 +39,11 @@ interface Paint {
     /// still has a line's height.
     fn measure(text: Str, font: Font) -> Result<TextSize, Str>
 
-    /// Draw `shapes`, and write the pixels of `area` at the start of `into`:
-    /// rows from the top, 4 bytes a pixel, red, green, blue and 255. Shapes
-    /// are in the same coordinates as `area`. An error if `area` is empty,
-    /// bigger than 4096 pixels each way or than `into`, an image is
-    /// not the size of its place or is bigger than 4096 pixels each way, or
-    /// a clip is not closed.
+    /// Draw `shapes`, and write the pixels of `area` at the start of `into`,
+    /// in a screen's order: rows from the top, 4 bytes a pixel, blue, green,
+    /// red and 255. Shapes are in the same coordinates as `area`. An error
+    /// if `area` is empty, bigger than 4096 pixels each way or than `into`,
+    /// an image is not the size of its place or is bigger than 4096 pixels
+    /// each way, or a clip is not closed.
     fn draw(area: Rect, shapes: List<Shape>, into: Memory.SharedBuffer) -> Result<Nil, Str>
 }

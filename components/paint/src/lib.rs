@@ -143,8 +143,11 @@ impl Fonts {
     }
 }
 
+/// `c` with its red and blue swapped: screens take blue first, and
+/// vello_cpu writes red first. It treats the two alike, so what it draws
+/// comes out in the screen's order with no pass over the pixels.
 fn paint(c: Colour) -> AlphaColor<Srgb> {
-    AlphaColor::from_rgb8(c.red, c.green, c.blue)
+    AlphaColor::from_rgb8(c.blue, c.green, c.red)
 }
 
 fn krect(r: &Rect) -> KRect {
@@ -235,7 +238,8 @@ fn image(
     let mut rows = Pixmap::new(width as u16, (bottom - top) as u16);
     let (to, _) = rows.data_as_u8_slice_mut().as_chunks_mut::<4>();
     for (to, from) in to.iter_mut().zip(bytes.as_chunks::<4>().0) {
-        *to = [from[0], from[1], from[2], 255];
+        // Blue first, as in `paint`.
+        *to = [from[2], from[1], from[0], 255];
     }
     Ok(Some(Mark::Image {
         x: place.x,
@@ -244,7 +248,7 @@ fn image(
     }))
 }
 
-/// The pixels of `area`, with `marks` in it.
+/// The pixels of `area`, with `marks` in it: blue, green, red and 255.
 fn draw(area: Rect, marks: Vec<Mark>) -> Result<Pixmap, String> {
     if area.width < 1 || area.height < 1 || area.width > MAX_AREA || area.height > MAX_AREA {
         return Err(format!(
@@ -409,9 +413,9 @@ mod tests {
         .unwrap();
         assert_eq!(pixels.len(), 40 * 30 * 4);
         assert_eq!(at(&pixels, 40, 5, 5), [0, 0xff, 0, 255]);
-        assert_eq!(at(&pixels, 40, 15, 5), [0xd0, 0x30, 0x30, 255]);
-        assert_eq!(at(&pixels, 40, 31, 21), [0x10, 0x20, 0x30, 255]);
-        assert_eq!(at(&pixels, 40, 35, 21), [0xd0, 0x30, 0x30, 255]);
+        assert_eq!(at(&pixels, 40, 15, 5), [0x30, 0x30, 0xd0, 255]);
+        assert_eq!(at(&pixels, 40, 31, 21), [0x30, 0x20, 0x10, 255]);
+        assert_eq!(at(&pixels, 40, 35, 21), [0x30, 0x30, 0xd0, 255]);
     }
 
     #[test]
