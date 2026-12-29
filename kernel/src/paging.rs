@@ -144,8 +144,8 @@ pub enum MapError {
     NotMapped(usize),
     /// Changing permissions cannot change the memory kind.
     KindChange(usize),
-    /// The block at this address would have to be split, but a table or
-    /// something else in use while it is briefly unmapped lies in it.
+    /// The block at this address would have to be split, but a table
+    /// in use while it is briefly unmapped lies in it.
     SplitInUse(usize),
     /// Only part of the block at this address would be unmapped.
     PartOfBlock(usize),
@@ -290,8 +290,9 @@ impl<A: TableAllocator> AddressSpace<A> {
     /// Change the permissions of the `len` bytes mapped at `va` to `perms`,
     /// keeping where they map to. A block only partly in the range is split
     /// into smaller ones first, with the mapping and permissions it had.
-    /// The memory kind cannot change, and the whole range must be mapped;
-    /// on an error, the part of the range before it may have changed.
+    /// The memory kind cannot change, and the whole range must be mapped.
+    /// An error says where it stopped as well: the part of the range before
+    /// that address changed, and nothing after.
     ///
     /// `tlb` hears of every descriptor that changed or went away, in time to
     /// drop stale TLB entries before the next change: a block being split is
@@ -299,19 +300,6 @@ impl<A: TableAllocator> AddressSpace<A> {
     /// (the architecture's break-before-make rule), so its memory is briefly
     /// unmapped, and nothing may touch it meanwhile.
     pub fn protect(
-        &mut self,
-        va: usize,
-        len: usize,
-        perms: Permissions,
-        tlb: &mut impl Tlb,
-    ) -> Result<(), MapError> {
-        self.protect_as_far_as_it_can(va, len, perms, tlb)
-            .map_err(|(_, e)| e)
-    }
-
-    /// [`AddressSpace::protect`], but an error says where it stopped as well: the
-    /// part of the range before that address changed, and nothing after.
-    pub fn protect_as_far_as_it_can(
         &mut self,
         va: usize,
         len: usize,
@@ -729,13 +717,9 @@ mod tests {
         let mut s = space();
         let mut tlb = Recorder::default();
         s.map(GIB, GIB, 2 * PAGE_SIZE, Permissions::DATA).unwrap();
-        assert_eq!(
-            s.protect(GIB, 3 * PAGE_SIZE, Permissions::CODE, &mut tlb),
-            Err(MapError::NotMapped(GIB + 2 * PAGE_SIZE))
-        );
         // The first two pages changed before it stopped.
         assert_eq!(
-            s.protect_as_far_as_it_can(GIB, 3 * PAGE_SIZE, Permissions::CODE, &mut tlb),
+            s.protect(GIB, 3 * PAGE_SIZE, Permissions::CODE, &mut tlb),
             Err((GIB + 2 * PAGE_SIZE, MapError::NotMapped(GIB + 2 * PAGE_SIZE)))
         );
         assert_eq!(
@@ -744,11 +728,11 @@ mod tests {
         );
         assert_eq!(
             s.protect(GIB, PAGE_SIZE, Permissions::DEVICE, &mut tlb),
-            Err(MapError::KindChange(GIB))
+            Err((GIB, MapError::KindChange(GIB)))
         );
         assert_eq!(
             s.protect(GIB + 1, PAGE_SIZE, Permissions::CODE, &mut tlb),
-            Err(MapError::Unaligned)
+            Err((GIB + 1, MapError::Unaligned))
         );
     }
 
