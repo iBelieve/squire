@@ -10,7 +10,7 @@ use @/prove_state/{Lent, State, Var}
 use @/prove_sum/{Sum, sum_of, whole}
 use @/prove_value/{Val, item_of}
 use @/prove_walk/{Walk, Way}
-use @/rules/KEEPER
+use @/rules/is_of_rules
 use @/tree/{CaseName, Claim, Expr, Function, Integer, Maker, Op, Param, Pattern, Stmt}
 use @/types/Ty
 
@@ -60,7 +60,7 @@ pub fn Walk.whole_function(self, def: Function, ty: Option<Ty>, s: State, keeps:
     let (params, ret) = match ty { Some(.Fn { params, ret, .. }) => (params, ret.given()), _ => ([], Ty.Nil) }
     let outer = self.ret
     self.ret = ret
-    let is_keeper = def.method_name() == KEEPER
+    let is_keeper = is_of_rules(def)
     for (i, param) in def.params.iter().enumerate() {
         let of = params.get(i).unwrap_or(.Nil)
         let val = self.any(of)

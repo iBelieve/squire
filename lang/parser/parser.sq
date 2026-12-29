@@ -102,7 +102,7 @@
 // `for (a, b) in xs { ... }` is `for item in xs { let (a, b) = item; ... }`,
 // and `for x? in xs { ... }` is `for item in xs { let x = item?; ... }`.
 use @/claims/{Claims, RESULT, interfaces, mixed_in, shown_in}
-use @/rules/{Rule, converters, crossing, keeper, own_field}
+use @/rules/{Rule, converters, crossing, holder, keeper, own_field, tried}
 use @/lexer/{Tok, Token, Piece, Pos, SyntaxError, lex, lex_code, is_keyword}
 use @/fakes/LOG
 use @/header/{as_interface, is_id, is_interface_name, is_item_name, is_module_name, is_package_name, is_version, versioned}
@@ -1553,9 +1553,6 @@ fn Parser.type_def(self) -> Result<TypeDef, SyntaxError> {
     }
     let (fields, places, defaults, invariants) = self.fields(name, keyword, ordered)?
     let rules = if keyword == .Record && self.eat_word("where") {
-        if ordered {
-            return Err(self.wrong("a record with a byte layout takes no where: check what {name}.decode gives"))
-        }
         [self.rule(name, fields)?]
     } else {
         invariants
@@ -1568,10 +1565,14 @@ fn Parser.type_def(self) -> Result<TypeDef, SyntaxError> {
     let end = self.end()
     let def = TypeDef { name: Name.of(name), generics, body, defaults, at, start, end }
     if ordered {
-        self.layout(def, places, big_endian)?
+        self.layout(def, places, big_endian, rules)?
     }
     if rules.len() > 0 {
-        self.made.push(keeper(name, generics, rules, at, start, end))
+        let checks = keeper(name, generics, rules, at, start, end)
+        self.made.push(checks)
+        if keyword == .Record {
+            self.made.push(holder(checks, name, rules[0]))
+        }
     }
     Ok(def)
 }
@@ -1747,19 +1748,30 @@ fn Parser.case_fields(self, owner: Str, name: Str) -> Result<List<FieldDef>, Syn
 
 /// Give the record `def`, whose fields are at `places`, the functions of its
 /// byte layout.
-fn Parser.layout(self, def: TypeDef, places: List<Place>, big_endian: Bool) -> Result<Nil, SyntaxError> {
+fn Parser.layout(self, def: TypeDef, places: List<Place>, big_endian: Bool, rules: List<Rule>) -> Result<Nil, SyntaxError> {
     let name = def.name.text
-    let Some(source) = functions(name, places, big_endian) else {
+    let Some(source) = functions(name, places, big_endian, has_rules: rules.len() > 0) else {
         return Err(wrong_at(def.at, "{name} has too many fields for a byte layout"))
     }
     let parser = Parser.new(source, lex(source, def.at.line)?, shared: false)
     parser.knows(self.interface_names)
     while !parser.is(.Eof) {
         // Their source is the record's.
-        self.made.push(Function { of_layout: true, start: def.start, end: def.end, ..parser.function()? })
+        let made = parser.function()?
+        self.made.push(Function { of_layout: true, start: def.start, end: def.end, body: match rules.first() { Some(rule) => made.body.iter().map(fn(stmt) { looked_at(stmt, rule) }).to_list(), None => made.body }, ..made })
         let _ = parser.eat(.Semi)
     }
     Ok(nil)
+}
+
+/// `stmt`, of a byte layout's function, with the record that it makes of bytes tried: they may
+/// break its `where`, the `rule`.
+fn looked_at(stmt: Stmt, rule: Rule) -> Stmt {
+    match stmt.kind {
+        .Let { name, ty, value: Expr { at, kind: .Record { maker, fields, base }, .. }, mutable } =>
+            Stmt { kind: .Let { name, ty, value: Expr.of(at, tried(at, .Record { maker, fields, base }, why: rule.title)), mutable }, ..stmt },
+        _ => stmt,
+    }
 }
 
 /// Where the field `name` of a byte layout is, after its type `ty`: `at 4`,

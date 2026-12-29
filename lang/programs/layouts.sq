@@ -47,3 +47,15 @@ Count { n: 5 }.write_to(b, 3)
 record Name le { name: Bytes at 2..6 }
 print(Name { name: bytes("four") }.to_bytes())
 print(Name { name: bytes("five!") }.to_bytes())
+---
+// One with a `where`: bytes that break it are an Err.
+record Run le { first: U16 at 0, last: U16 at 2, size: Int at 4 } where first <= last && size + 1 > 0
+const run = Run { first: 1, last: 2, size: 3 }
+var b = run.to_bytes()
+print(Run.from_bytes(b, 0) == Ok(run), Run.from_bytes(b, 1))
+b[0] = 9
+print(Run.from_bytes(bytes(2) + b, 2))
+b[0] = 0
+const most: Int = 0x7fff_ffff_ffff_ffff
+b.set_le(4, u64(most))
+print(Run.from_bytes(b, 0))

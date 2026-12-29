@@ -214,8 +214,12 @@ fn Machine.enter(self, closure: Closure, from: Frame, first: Int, count: Int, to
     Ok(frame)
 }
 
-/// What a call gives of a function that makes an Iter or a Stream, whose code runs later.
+/// What a call gives of a function that makes an Iter or a Stream, whose code runs later, or
+/// that never fails.
 fn Machine.started(self, closure: Closure, given: List<Value>, under: Frame) -> Result<Value, Str> {
+    if closure.code.gives is .Holds {
+        return self.holds(self.frame(closure, given, .Alone, Some(under))?)
+    }
     if closure.code.gives is .Stream {
         let frame = self.frame(closure, given, .Alone, Some(under))?
         return Ok(stream_of(frame))
@@ -225,6 +229,22 @@ fn Machine.started(self, closure: Closure, given: List<Value>, under: Frame) -> 
     let making = Making { frame, lends, has_started: false, is_done: false, made: None, done: None }
     frame.base = .Iter(making)
     Ok(.Hidden(.Iter(making)))
+}
+
+/// Whether a value keeps a rule, as the frame, of what works that out, says: not if it fails.
+fn Machine.holds(self, frame: Frame) -> Result<Value, Str> {
+    let before = take(self.failure)
+    let ended = self.run(frame)
+    self.failure = before
+    match ended {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => Err("a rule that cannot suspend did"),
+        // One that took too long ends all: that is not the value's fault.
+        Err(_) => {
+            self.charge_steps(0)?
+            Ok(bool_value(false))
+        }
+    }
 }
 
 /// Whether the Iter that a call of the function makes lends the items that it was given: one that

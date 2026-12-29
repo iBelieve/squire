@@ -125,6 +125,8 @@ pub class Changes {
     var looks: Bool,
     /// Whether it has a contract to prove, or needs one to be true.
     var proves: Bool,
+    /// Whether the program's own code in it has an index or a number that is checked.
+    var fails: Bool,
     /// The classes with `invariant`s whose objects it uses.
     var uses: Set<Str>,
     /// Whether a resource may end in it, whose `drop` changes what it can. A value of a type
@@ -133,7 +135,7 @@ pub class Changes {
 }
 
 pub fn Changes.new() -> Changes {
-    Changes { all: false, fields: Set(), globals: Set(), lists: Lists.new(), outside: false, reads: false, looks: false, proves: false, uses: Set(), ends: false }
+    Changes { all: false, fields: Set(), globals: Set(), lists: Lists.new(), outside: false, reads: false, looks: false, proves: false, fails: false, uses: Set(), ends: false }
 }
 
 /// What code that is not known can change.
@@ -145,7 +147,7 @@ pub fn anything() -> Changes {
 
 /// How much it says.
 fn Changes.size(self) -> Int {
-    let flags = [self.all, self.outside, self.ends, self.reads, self.looks, self.proves].iter().filter(fn(one) { one }).count()
+    let flags = [self.all, self.outside, self.ends, self.reads, self.looks, self.proves, self.fails].iter().filter(fn(one) { one }).count()
     flags + self.fields.len() + self.globals.len() + self.uses.len() + self.lists.size()
 }
 
@@ -161,6 +163,7 @@ pub fn Changes.add(self, other: Changes) -> Bool {
     self.reads = self.reads || other.reads
     self.looks = self.looks || other.looks
     self.proves = self.proves || other.proves
+    self.fails = self.fails || other.fails
     for one in other.fields.iter() {
         self.fields.insert(one)
     }

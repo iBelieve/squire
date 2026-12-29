@@ -9,7 +9,7 @@ use @/checker/Checker
 use @/known/TypeInfo
 use @/notes/Note
 use @/own/map_types
-use @/rules/KEEPER
+use @/rules/{KEEPER, is_holder}
 use @/run_builtins/{Known as Builtin, all_builtins}
 use @/run_code/{Code, Ending, FITS, FITS_NOT, Gives, Global, Held, Owning, Place, Places, Step, Way}
 use @/scope/owner_of
@@ -149,6 +149,7 @@ pub fn Program.code_of(self, def: Function, captured: List<(Str, Bool)>) -> Code
     let gives = match def.note.ty {
         Some(.Fn { ret: .Iter { .. }, .. }) => Gives.Iter,
         _ if def.writes_stream() is Some(_) => Gives.Stream,
+        _ if is_holder(def) => Gives.Holds,
         _ => Gives.Value,
     }
     Code.new(Some(def), shown: def.shown(), captured, gives, is_whole: def.global_name() is "Map.insert" | "Map.remove" | "Map.clear")

@@ -15,7 +15,7 @@
 use @/comptime/copy_of
 use @/lexer/Pos
 use @/package/{Placed, Problem, Sources}
-use @/rules/{kept_by, made_by}
+use @/rules/{is_check, kept_by, made_by}
 use @/scope/{is_ignored, method_parts, own_name}
 use @/tree/{CaseName, Expr, FieldDef, Function, Generic, Maker, Pattern, Stmt, StmtKind, Type, TypeDef}
 use @/types/Ty
@@ -160,7 +160,7 @@ fn owner_of(def: Function) -> Option<Str> {
 
 /// Whether code calls it without a name for it.
 fn runs_by_itself(def: Function, name: Str) -> Bool {
-    def.of_layout || kept_by(def) is Some(_) || made_by(def) is Some(_) || name.ends_with(".drop") || name.ends_with(".from_sqd")
+    def.of_layout || is_check(def) || name.ends_with(".drop") || name.ends_with(".from_sqd")
 }
 
 /// What other packages can come to of the library that `items` are of, by name: what lib.sq

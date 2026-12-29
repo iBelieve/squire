@@ -9,7 +9,8 @@
 //
 // - `Extent.size() -> Int`: up to the end of its last field.
 // - `Extent.from_bytes(raw, at) -> Result<Extent, Str>`: the one that starts
-//   at byte `at` of `raw`, or an Err if it does not fit there.
+//   at byte `at` of `raw`, or an Err if it does not fit there, or if what is
+//   there breaks the record's `where`.
 // - `extent.write_to(raw, at)`: write its fields into `raw`, from byte `at`
 //   on. It changes `raw`, as `raw.set_le` does.
 // - `extent.to_bytes() -> Bytes`: its bytes, with zeros in between fields.
@@ -50,8 +51,9 @@ pub fn Held.of(ty: Type) -> Option<Held> {
 let MOST = 1 << 18
 
 /// The functions of the record `name`, as source on one line. None if that is
-/// too much of it.
-pub fn functions(name: Str, places: List<Place>, big_endian: Bool) -> Option<Str> {
+/// too much of it. If the record `has_rules`, `from_bytes` has a `let` of the
+/// one it makes, where the parser puts a Result instead (`tried` of rules.sq).
+pub fn functions(name: Str, places: List<Place>, big_endian: Bool, has_rules: Bool) -> Option<Str> {
     let size = places.iter().map(fn(p) { p.end }).reduce(u64(0), fn(most, end) { max(most, end) })
     let order = if big_endian { "be" } else { "le" }
     let reads = StrBuilder()
@@ -64,9 +66,15 @@ pub fn functions(name: Str, places: List<Place>, big_endian: Bool) -> Option<Str
         }
     }
     let wrong = "\"{name} takes {size} bytes, which do not fit at byte {{at}} of {{raw.len()}}\""
+    let read = "{name} {{ {reads.to_str()} }}"
+    let gives = if has_rules {
+        "let read = {read}; match read {{ Ok(made) => Ok(made), Err(why) => Err(\"at byte {{at}}: {{why}}\") }}"
+    } else {
+        "Ok({read})"
+    }
     Some([
         "fn {name}.size() -> Int {{ {size} }}",
-        "fn {name}.from_bytes(raw: Bytes, at: Int) -> Result<{name}, Str> {{ if at < 0 || at > raw.len() - {size} {{ return Err({wrong}) }}; Ok({name} {{ {reads.to_str()} }}) }}",
+        "fn {name}.from_bytes(raw: Bytes, at: Int) -> Result<{name}, Str> {{ if at < 0 || at > raw.len() - {size} {{ return Err({wrong}) }}; {gives} }}",
         "fn {name}.write_to(self, raw: Bytes, at: Int) -> Nil {{ assert(at >= 0 && at <= raw.len() - {size}, {wrong}); {writes.to_str()} }}",
         "fn {name}.to_bytes(self) -> Bytes {{ var raw = bytes({size}); self.write_to(raw, 0); raw }}",
     ].join("; "))
@@ -97,7 +105,7 @@ fn Place.write(self, order: Str, of: Str) -> Str {
 
 test "a layout's functions read and write each field at its place" {
     let place = Place { name: "x", holds: .Number { bits: 16, is_signed: true }, start: 2, end: 4 }
-    let code = functions("P", [place], big_endian: true).ok_or("no functions")?
+    let code = functions("P", [place], big_endian: true, has_rules: false).ok_or("no functions")?
     for part in ["fn P.size() -> Int {{ 4 }}", "fn P.from_bytes(", "fn P.write_to(", "fn P.to_bytes("] {
         assert(code.contains(part), "{part} is not in {code}")
     }

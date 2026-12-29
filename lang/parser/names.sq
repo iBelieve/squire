@@ -6,7 +6,7 @@ use @/fakes/LOG
 use @/lexer/Pos
 use @/package/{is_test_module, Faked, Placed, Problem, Sources}
 use @/qualified/{interface_type, is_capital, short_name}
-use @/rules/{crossing, kept_by, made_by}
+use @/rules/{crossing, is_check, kept_by}
 use @/scope/{method_parts, own_name, owner_of}
 use @/tree/{Arg, CaseName, Doc, Expr, FieldDef, FieldValue, File, Function, Generic, ImplDef, ItemUse, Maker, Name}
 use @/tree/{Pattern, Stmt, StmtKind, TraitDef, Type, TypeDef}
@@ -465,7 +465,7 @@ pub fn Modules.file(self, file: Int, code: List<Placed>) {
         names.top(stmt)
         // `Port.from` is no less public than Port: a copy of another file's function with a
         // comptime type parameter calls it.
-        if let .Fn(def) = stmt.kind and let Function { receiver: Some(_), name: Some(name), .. } = def and !stmt.public && !self.faked.contains(owner_of(name.means)) && made_by(def) is None {
+        if let .Fn(def) = stmt.kind and let Function { receiver: Some(_), name: Some(name), .. } = def and !stmt.public && !self.faked.contains(owner_of(name.means)) && !is_check(def) {
             self.private.push(Private { name: name.means, file })
         }
     }

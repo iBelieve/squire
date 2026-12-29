@@ -12,3 +12,7 @@ error: assert: Count takes 4 bytes, which do not fit at byte 3 of 6
 ---
 bytes([0x00, 0x00, 0x66, 0x6f, 0x75, 0x72])
 error: assert: Name.name takes 4 bytes, not 5
+---
+true Err("Run takes 12 bytes, which do not fit at byte 1 of 12")
+Err("at byte 2: Run needs first <= last && size + 1 > 0")
+Err("at byte 0: Run needs first <= last && size + 1 > 0")

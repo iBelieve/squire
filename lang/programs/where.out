@@ -57,3 +57,13 @@ error: Span needs lo <= hi, but lo is 4 and hi is 2
 error: Pair needs n > 0, but n is 0
 ---
 1
+---
+Ok(Sum { a: 0, b: 0 }) Ok(At { items: [0, 1, 2], at: 0 }) Ok((0, 0)) Some(0) Some(0) Some(0)
+Ok(Sum { a: 1, b: 1 }) Ok(At { items: [0, 1, 2], at: 1 }) Err("1 is no Even") Some(1) None None
+Ok(Sum { a: 2, b: 2 }) Ok(At { items: [0, 1, 2], at: 2 }) Ok((2, 2)) Some(2) Some(2) None
+Ok(Sum { a: 3, b: 3 }) Err("At needs self.held() && items.len() == 3") Err("3 is no Even") Some(3) None Some(3)
+Err("Sum needs a + b < 100") Err("At needs self.held() && items.len() == 3") Err("50 is no Half") None Some(50) None
+Err("Sum needs a + b < 100") Err("At needs self.held() && items.len() == 3") Err("9223372036854775807 is no Half") None None None
+Err("Sum needs a + b < 100") Err("At needs self.held() && items.len() == 3") Err("-9223372036854775807 is no Half") None None None
+8 -1
+error: Int overflow in *

@@ -20,6 +20,7 @@
 use @/compiler/Compiler
 use @/gen/{Binding, Context, For, Gen, Inline}
 use @/joining/Joined
+use @/rules/is_holder
 use @/tree/{Arg, Expr, ExprKind, Function, Pattern, Stmt, StmtKind}
 use @/types/{Ty, WIDTHS}
 
@@ -81,7 +82,7 @@ fn Compiler.small_function(self, name: Str, copy: For) -> Option<Small> {
 
 fn Compiler.sized(self, name: Str, def: Function, copy: For) -> Option<Small> {
     // What the build worked out is its code: not the code it has.
-    if self.defs.keepers.contains(name) || self.built.contains_key(name) {
+    if self.defs.keepers.contains(name) || self.built.contains_key(name) || is_holder(def) {
         return None
     }
     let size = Size { c: self, copy, size: 0, leaves: false, types: [] }

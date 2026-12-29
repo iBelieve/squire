@@ -401,7 +401,7 @@ fn is_in_list(expr: Expr) -> Bool {
 }
 
 /// The checks of an index and a number that `node` has, none of them proved.
-fn checks_of(node: Node) -> List<BuiltIn> {
+pub fn checks_of(node: Node) -> List<BuiltIn> {
     let (at, is_index, is_math) = match node {
         .Expr(expr) => (expr.at, is_in_list(expr), match expr.runs() {
             .Binary { op, left, .. } => op.can_fail() && is_integer(left),

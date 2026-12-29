@@ -377,9 +377,9 @@ fn Program.note_rules(self) {
         // What looks at all of the object as one of them is checked cannot count on the others.
         let looks = claims.iter().any(fn(rule) { looks_at(rule.condition, None) })
         let does = self.of_code(self.scan(def.body, in_prelude: false))
-        // What proves something of its parameter takes the rules to be true, that are not known
-        // to be yet.
-        let is_unsteady = does.reads || (does.proves && looks)
+        // What proves something of its parameter, or that an index in it is right, takes the
+        // rules to be true, that are not known to be yet.
+        let is_unsteady = does.reads || ((does.proves || does.fails) && looks)
         if is_unsteady {
             self.unsteady.insert(name)
         }

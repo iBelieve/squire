@@ -412,6 +412,10 @@ fn Walk.new_object(self, s: State, ty: Ty, fields: List<(Str, Val)>) -> Val {
 fn Walk.check_made(self, s: State, expr: Expr, made: Val, ty: Ty) -> Option<Nil> {
     let .Named { name, .. } = ty else { return Some(nil) }
     let Some(rules) = self.program.rules.get(name) else { return Some(nil) }
+    // The code that made it looks, before anything can count on them.
+    if expr.note.may_break {
+        return Some(nil)
+    }
     let is_right = self.rules_hold(s, made, ty)?
     self.note_made(.Made(self.program.places.of(expr)), expr, is_right, name)
     if !is_right {

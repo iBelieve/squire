@@ -81,7 +81,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Use it: nothing in the system does yet. Programs that call web APIs are first.
 - Let a record's field have another name in JSON, such as `maxTokens` for `max_tokens`. They are the same now.
 - Read a case of an enum that the program does not know, which a web API can add at any time, as one that keeps its name. It is an error now.
-- Read records with a `where`: a text that breaks it has to be an error, but making such a record stops the program. A type made from another, such as `type Port = U16 where self != 0`, can be read.
 - Read a list in JSON as a tuple.
 - Read text of more than 100,000 values, in parts as it comes. All of a text is in memory now.
 - Read and write faster. Rust's `serde_json` reads 800 KB as a value about twice as fast, and writes it several times as fast.
@@ -123,8 +122,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Give `lang/src/rules.rs`, which works out a `where` for data files, one home with `lang/parser/fixed.sq`, which does the same for literals.
 - Let a component's exports have `requires`, giving the caller an error rather than stopping the component.
 - Let types with a `where` cross a component boundary, giving the caller an error if a value is none of the type's.
-- Let `from_sqd` read a type with a `where`, giving an error if what is in the file breaks it. Only data files read before the program runs can hold one now.
-- Let records with a byte layout have a `where`, which `from_bytes` checks and gives an error for.
 - Know before a program runs whether a literal fits a `where` that calls a function: `let l: Even = 4` has to be `Even(4)` for now. The same for `Port(0)`, which only fails when it runs.
 - Let a pattern say which values of a `where` type it leaves out: `match port { 0 => ...` is an arm that never runs, and no error.
 - Try functions that have contracts with made-up arguments compiled too. `squire test` only does so in the interpreter.

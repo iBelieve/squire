@@ -1563,6 +1563,10 @@ fn sqd_written<comptime T>(value: T) -> Str {
         },
         .List(_) => "[{value.iter().map(fn(item) { sqd_written(item) }).to_list().join(", ")}]",
         .Located(_) => sqd_written(value.value),
+        .Refined(B) => {
+            let base: B = value
+            sqd_written(base)
+        }
         .Record => "{{ {sqd_entries(value).join(", ")} }}",
         .Enum => {
             var written = ""

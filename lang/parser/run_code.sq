@@ -44,6 +44,8 @@ pub enum Gives {
     Iter,
     /// A Stream, which its code writes as it is read.
     Stream,
+    /// What its code gives, or false if that fails: whether a value keeps a rule.
+    Holds,
 }
 
 /// What code has to end as it leaves a block, by its place.

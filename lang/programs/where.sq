@@ -171,3 +171,31 @@ fn Count.reset(own self) -> Count {
     self
 }
 print(Count { n: 5 }.reset().n)
+---
+// What comes from outside may break a rule, or make looking at it fail, and stops nothing.
+record Sum { a: Int, b: Int } where a + b < 100
+record At<T> { items: List<T>, at: Int } where self.held() && items.len() == 3
+type Half = Int where self * 2 < 100
+type Even = Int where is_even(self)
+type Third = Int where self % 3 == 0
+fn is_even(n: Int) -> Bool { [true, false][n % 2] }
+fn At<T>.held(self) -> Bool { [self.items[self.at]].len() == 1 }
+fn read<comptime T>(n: Int) -> Result<T, Str> {
+    match T.kind {
+        .Int => Ok(n),
+        .Refined(_) => match T.from(n) { Some(value) => Ok(value), None => Err("{n} is no {T.name}") },
+        .List(_) => Ok([read(0)?, read(1)?, read(2)?]),
+        .Record | .Tuple => T.try_make(f, read(n)?),
+    }
+}
+fn sum(n: Int) -> Result<Sum, Str> { read(n) }
+fn at(n: Int) -> Result<At<Int>, Str> { read(n) }
+fn both(n: Int) -> Result<(Half, Even), Str> { read(n) }
+const most = 0x7fff_ffff_ffff_ffff
+for n in [0, 1, 2, 3, 50, most, -most] {
+    print(sum(n), at(n), both(n), Half.from(n), Even.from(n), Third.from(n))
+}
+fn total(n: Int) -> Int { match sum(n) { Ok(Sum { a, b }) => a + b, Err(_) => -1 } }
+print(total(4), total(most))
+// Made by the program itself, it does.
+print(Half(most))
