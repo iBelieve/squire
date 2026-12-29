@@ -10,15 +10,15 @@
 // pixels, which the GPU driver shows. It reads the keyboard and the pointer itself, so an app
 // learns only what the person did in its own windows: buttons clicked,
 // text typed into its fields, the pointer over its canvases. Text fields
-// are edited here (keys.sq), not in the app.
+// are edited here (keys.sq, fields.sq), not in the app.
 //
 // Its `run`, which init starts in the background, reads the keyboard and
 // the pointer, each in a task of its own, and acts on what comes: it moves
 // the pointer, raises and drags windows, edits text fields and queues
 // events for the apps, then shows what changed. An app's `next_events`
 // only waits for its window's events.
-use @/layout/{Box, Point, Tree, Spec, Given, Field, lay_out, TITLE_HEIGHT, MAX_TEXT, MAX_SENT}
-use @/keys/{Keys, Action}
+use @/layout/{Box, Point, Tree, Spec, Given, lay_out, TITLE_HEIGHT, FIELD_MARGIN_X}
+use @/keys/Keys
 use @/screen/{Screen, Drawn, Spot, screen_size, keys, spots, window_marks, paint_canvas, forget_canvases}
 use squire:clock/Timer
 use squire:shared/Memory
@@ -498,12 +498,10 @@ fn left_down() -> Result<Nil, Str> {
             win.pressed = Some(place)
             redraw(i)
         }
-        .Field(_) => {
-            if win.focus != Some(place) {
-                win.focus = Some(place)
-                redraw(i)?
-            }
-            Ok(nil)
+        .Field(field) => {
+            win.focus = Some(place)
+            field.click(at.x - win.tree.nodes[place].place.x - FIELD_MARGIN_X)?
+            redraw(i)
         }
         .Canvas => {
             win.pressed = Some(place)
@@ -581,37 +579,13 @@ fn key_event(code: Int, value: Int) -> Result<Nil, Str> {
                 .Field(f) => f,
                 _ => { return Ok(nil) }
             }
-            if !edit(field, action) {
-                return Ok(nil)
+            let was = field.text
+            field.edit(action)
+            if field.text != was {
+                field.note_sent()
+                send(win, .Changed { id: u32(item.id), text: field.text })
             }
-            if field.sent.len() == MAX_SENT {
-                field.sent = field.sent.slice(start: 1, end: MAX_SENT)
-            }
-            field.sent.push(field.text)
-            send(win, .Changed { id: u32(item.id), text: field.text })
         }
     }
     redraw(i)
-}
-
-// Type `action` into `field`: whether it changed.
-fn edit(field: Field, action: Action) -> Bool {
-    match action {
-        .Typed(c) => {
-            if field.text.byte_len() + c.len_utf8() > MAX_TEXT {
-                return false
-            }
-            field.text = "{field.text}{c}"
-            true
-        }
-        .Backspace => {
-            let n = field.text.char_len()
-            if n == 0 {
-                return false
-            }
-            field.text = field.text.substring(start: 0, end: n - 1)
-            true
-        }
-        _ => false,
-    }
 }

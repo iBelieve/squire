@@ -57,7 +57,8 @@
 #   and trapped when it makes its own attach request. And the test works
 #   the windows the compositor shows on the test's GPU, with QEMU's tablet
 #   and keyboard, over QMP (tools/qmp.py): it clicks counter's button twice,
-#   tabs to its text field and types a name, draws a black line on sketch's
+#   tabs to its text field and types a name (moving the cursor about with
+#   Home, End, Left and a click), draws a black line on sketch's
 #   canvas, clicks its Red button and draws a red line. Then it saves the
 #   screen and checks its pixels: the lines, the paper, the title bars, the
 #   name in the field.
@@ -542,12 +543,21 @@ painter() {
     read -r sx sy <<<"$(content_corner Sketch)"
     read -r cx cy <<<"$(content_corner Counter)"
     # Counter: "Add one" twice, then Tab to the name field, and a name.
+    # It is put together out of order: "quie", "xs" before it, a click in
+    # front of the x to delete it, and the r put in before the last letter.
     "${qmp[@]}" click $((cx + 10)) $((cy + 10)) || return 0
     wait_for_line "[counter] clicked 1 times" || return 0
     "${qmp[@]}" click $((cx + 10)) $((cy + 10)) || return 0
     wait_for_line "[counter] clicked 2 times" || return 0
     "${qmp[@]}" key tab || return 0
-    "${qmp[@]}" type squire || return 0
+    "${qmp[@]}" type quie || return 0
+    "${qmp[@]}" key home || return 0
+    "${qmp[@]}" type xs || return 0
+    "${qmp[@]}" click $((cx + 6)) $((cy + 80)) || return 0
+    "${qmp[@]}" key delete || return 0
+    "${qmp[@]}" key end || return 0
+    "${qmp[@]}" key left || return 0
+    "${qmp[@]}" type r || return 0
     wait_for_line "[counter] hello, squire" || return 0
     # Sketch: a black line, Red, a red line.
     "${qmp[@]}" drag $((sx + 100)) $((sy + 100)) $((sx + 400)) $((sy + 100)) || return 0

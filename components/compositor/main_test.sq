@@ -279,6 +279,62 @@ test "typing goes into the field clicked, and tab goes to the next" {
     assert_eq(windows[0].focus, Some(4))
 }
 
+/// The cursor and the text of the bottom window's field at `place`.
+fn field_at(place: Int) -> (Int, Str) {
+    match windows[0].tree.nodes[place].look {
+        .Field(field) => (field.cursor, field.text),
+        _ => (0, "not a field"),
+    }
+}
+
+test "keys that move the cursor tell the app nothing, and typing goes where it is" {
+    let _reading = start run([])
+    let window = controls()?
+    // Tab to the first field, Left, then x, Home, Delete, Left, End.
+    keys_coming = [tap(15) + tap(105) + tap(45) + tap(102) + tap(111) + tap(105) + tap(107)]
+    assert_eq(await window.next_events(u64(1000))?, [
+        .Changed { id: u32(5), text: "hxi" },
+        .Changed { id: u32(5), text: "xi" },
+    ])
+    assert_eq(field_at(4), (2, "xi"))
+    // Right at the end and Delete there change nothing.
+    keys_coming = [tap(106) + tap(111)]
+    assert_eq(await window.next_events(u64(1000))?, [])
+    // The app shows a text of its own: the cursor is in it.
+    window.show([node(0, None, .Column), node(5, Some(0), .TextField("h"))])?
+    assert_eq(field_at(1), (1, "h"))
+}
+
+test "a click in a field puts the cursor at the nearest letter, and draws it there" {
+    let _reading = start run([])
+    let window = controls()?
+    let place = windows[0].tree.nodes[4].place
+    let left = moved_by(middle(4), dx: FIELD_MARGIN_X - place.w / 2)
+    let second = moved_by(left, dx: 9)
+    moves = [[pointer_at(pressed(second)), pointer_at(second)]]
+    let _ = await window.next_events(u64(1000))?
+    assert_eq(field_at(4), (1, "hi"))
+    assert_eq(cursors_drawn(), [left.at.x + 8])
+    // A second click in the same field moves it.
+    moves = [[pointer_at(pressed(left)), pointer_at(left)]]
+    let _ = await window.next_events(u64(1000))?
+    assert_eq(field_at(4), (0, "hi"))
+    assert_eq(cursors_drawn(), [left.at.x])
+}
+
+/// Where the bottom window's cursors are, from the left of the screen: its
+/// fills a pixel wide.
+fn cursors_drawn() -> List<Int> {
+    var found = []
+    for mark in windows[0].drawn.marks {
+        match mark {
+            .Fill { place, .. } if place.w == 1 => found.push(place.x),
+            _ => {}
+        }
+    }
+    found
+}
+
 test "keys with no field to type into do nothing" {
     let _reading = start run([])
     keys_coming = [tap(30)]

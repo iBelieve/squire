@@ -1,0 +1,98 @@
+// Tests of fields.sq. Text is 8 pixels a character: the fake Paint of
+// main_test.sq measures it.
+
+/// A field with `text`, after `actions`: its text with `|` at the cursor.
+fn after(text: Str, actions: List<Action>) -> Str {
+    let field = Field.new(text)
+    for action in actions { field.edit(action) }
+    with_cursor(field)
+}
+
+fn with_cursor(field: Field) -> Str {
+    let end = field.text.char_len()
+    "{field.text.substring(start: 0, end: field.cursor)}|{field.text.substring(start: field.cursor, end)}"
+}
+
+test "typing, backspace and delete work at the cursor" {
+    assert_eq(after("abc", []), "abc|")
+    assert_eq(after("abc", [.Left, .Typed('x')]), "abx|c")
+    assert_eq(after("abc", [.Left, .Backspace]), "a|c")
+    assert_eq(after("abc", [.Left, .Left, .Delete]), "a|c")
+    assert_eq(after("abc", [.Home, .Delete, .Typed('x')]), "x|bc")
+    // A character is one, however many bytes it has.
+    assert_eq(after("żółw", [.Left, .Left, .Backspace, .Delete]), "ż|w")
+}
+
+test "keys stop at the ends of the text" {
+    assert_eq(after("ab", [.Right, .Delete]), "ab|")
+    assert_eq(after("ab", [.Home, .Left, .Backspace]), "|ab")
+    assert_eq(after("ab", [.Home, .Right]), "a|b")
+    assert_eq(after("ab", [.Home, .End]), "ab|")
+    assert_eq(after("", [.Left, .Right, .Delete, .Backspace]), "|")
+    assert_eq(after("ab", [.Left, .NextField, .Nothing]), "a|b")
+}
+
+test "a full field takes no more" {
+    let full = "a".repeat(MAX_TEXT)
+    assert_eq(after(full, [.Home, .Typed('b')]), "|{full}")
+}
+
+test "a text the app sets leaves the cursor in it, and an echo leaves it alone" {
+    let field = Field.new("hello")
+    field.edit(.Typed('!'))
+    field.note_sent()
+    // At the end, it stays at the end.
+    assert_eq(with_cursor(field.shown("hello world")), "hello world|")
+    field.edit(.Home)
+    field.edit(.Right)
+    field.edit(.Right)
+    assert_eq(with_cursor(field.shown("hello")), "he|llo!")
+    assert_eq(with_cursor(field.shown("hello!")), "he|llo!")
+    assert_eq(with_cursor(field.shown("HELLO!")), "HE|LLO!")
+    assert_eq(with_cursor(field.shown("h")), "h|")
+    assert_eq(with_cursor(field.shown("")), "|")
+}
+
+test "a field remembers the last texts it sent" {
+    let field = Field.new("")
+    for _ in 0..MAX_SENT + 1 {
+        field.edit(.Typed('a'))
+        field.note_sent()
+    }
+    assert_eq(field.sent.len(), MAX_SENT)
+    assert_eq(field.sent[0], "aa")
+}
+
+test "a wide text scrolls only as far as the cursor needs" {
+    // 160 pixels of text in 80.
+    let field = Field.new("a".repeat(20))
+    assert_eq((field.follow_cursor(80)?, field.scroll), (160, 80))
+    // It stays while the cursor moves in view, then follows it.
+    for _ in 0..10 { field.edit(.Left) }
+    assert_eq((field.follow_cursor(80)?, field.scroll), (80, 80))
+    field.edit(.Left)
+    assert_eq((field.follow_cursor(80)?, field.scroll), (72, 72))
+    field.edit(.Home)
+    assert_eq((field.follow_cursor(80)?, field.scroll), (0, 0))
+    field.edit(.End)
+    assert_eq((field.follow_cursor(80)?, field.scroll), (160, 80))
+    // A shorter text fills the room again.
+    field.edit(.Backspace)
+    assert_eq((field.follow_cursor(80)?, field.scroll), (152, 72))
+}
+
+test "a click puts the cursor at the nearest place" {
+    let field = Field.new("abcdef")
+    for (x, place) in [(0 - 20, 0), (0, 0), (3, 0), (4, 1), (8, 1), (11, 1), (13, 2), (47, 6), (500, 6)] {
+        field.click(x)?
+        assert_eq((x, field.cursor), (x, place))
+    }
+    // In a text that is scrolled, from what is in view.
+    let wide = Field.new("a".repeat(20))
+    let _ = wide.follow_cursor(80)?
+    wide.click(16)?
+    assert_eq(wide.cursor, 12)
+    let empty = Field.new("")
+    empty.click(30)?
+    assert_eq(empty.cursor, 0)
+}

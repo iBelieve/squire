@@ -75,8 +75,8 @@ interface paint {
     pixels: borrow<shared-buffer>,
   }
 
-  /// How much room `text` takes on one line in `font`. An empty line
-  /// still has a line's height.
+  /// How much room `text` takes on one line in `font`, with any spaces at
+  /// its end. An empty line still has a line's height.
   measure: func(text: string, font: font) -> result<text-size, string>;
 
   /// Draw `shapes`, and write the pixels of `area` at the start of `into`,

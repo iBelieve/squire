@@ -3,7 +3,14 @@
 // What a key does in a text field.
 pub enum Action {
     Typed(Char),
+    // Take the character before the cursor, or after it.
     Backspace,
+    Delete,
+    // Move the cursor: by a character, or to an end of the text.
+    Left,
+    Right,
+    Home,
+    End,
     // To the window's next text field.
     NextField,
     Nothing,
@@ -18,6 +25,11 @@ const KEY_LEFTALT = 56
 const KEY_SPACE = 57
 const KEY_RIGHTCTRL = 97
 const KEY_RIGHTALT = 100
+const KEY_HOME = 102
+const KEY_LEFT = 105
+const KEY_RIGHT = 106
+const KEY_END = 107
+const KEY_DELETE = 111
 
 // A row of keys, by its first code: unshifted, shifted.
 record KeyRow { first: Int, plain: List<Char>, shifted: List<Char> }
@@ -54,13 +66,20 @@ pub fn Keys.key(self, code: Int, value: Int) -> Action {
     if !down || self.ctrl.len() > 0 || self.alt.len() > 0 {
         return .Nothing
     }
-    if code == KEY_BACKSPACE {
-        return .Backspace
+    match code {
+        KEY_BACKSPACE => .Backspace,
+        KEY_DELETE => .Delete,
+        KEY_LEFT => .Left,
+        KEY_RIGHT => .Right,
+        KEY_HOME => .Home,
+        KEY_END => .End,
+        KEY_TAB => .NextField,
+        _ => typed(code, shifted: self.shift.len() > 0),
     }
-    if code == KEY_TAB {
-        return .NextField
-    }
-    let shifted = self.shift.len() > 0
+}
+
+// What the key `code` types, if it types anything.
+fn typed(code: Int, shifted: Bool) -> Action {
     for row in ROWS {
         let at = code - row.first
         let keys = if shifted { row.shifted } else { row.plain }
