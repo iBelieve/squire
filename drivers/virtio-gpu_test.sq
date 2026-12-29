@@ -111,7 +111,7 @@ test "it shows a resource the size of the first screen" {
     assert_eq(Display.size()?, Display.Dimensions { width: u32(64), height: u32(48) })
     assert_eq(kinds(0), [GET_DISPLAY_INFO, RESOURCE_CREATE_2D, SET_SCANOUT, TRANSFER_TO_HOST_2D, RESOURCE_FLUSH])
     assert_eq(attached, [int(RESOURCE)])
-    assert_eq(CreateRequest.from_bytes(requests[1], 0)?, CreateRequest { resource: RESOURCE, format: FORMAT_R8G8B8X8, width: 64, height: 48 })
+    assert_eq(CreateRequest.from_bytes(requests[1], 0)?, CreateRequest { resource: RESOURCE, format: FORMAT_B8G8R8X8, width: 64, height: 48 })
     assert_eq(requests[1].len(), CreateRequest.size())
     assert_eq(ScanoutRequest.from_bytes(requests[2], 0)?, ScanoutRequest { x: 0, y: 0, width: 64, height: 48, scanout: 0, resource: RESOURCE })
 }

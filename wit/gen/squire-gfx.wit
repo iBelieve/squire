@@ -29,7 +29,7 @@ interface display {
   size: func() -> result<dimensions, string>;
 
   /// Show the pixels at the start of `pixels` in `area`: rows from the
-  /// top, each from the left, 4 bytes a pixel: red, green, blue, and one
+  /// top, each from the left, 4 bytes a pixel: blue, green, red, and one
   /// that is ignored. An error if the area is empty, goes off the screen,
   /// or takes more bytes than `pixels` has.
   draw: func(area: area, pixels: borrow<shared-buffer>) -> result<_, string>;
