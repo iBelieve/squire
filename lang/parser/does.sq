@@ -40,6 +40,9 @@ enum What {
     /// read: what a closure is given for a parameter of such a type. Changing it is still
     /// changing what is outside.
     OutsideData,
+    /// What the closure of this number is given for a parameter of this type, from anywhere,
+    /// and whether that can hold a function.
+    Passed { of: Int, ty: Ty, can_run: Bool },
     /// What the expression (or statement) of this number makes, and which of the things
     /// it makes.
     Made { node: Int, which: Int },
@@ -76,10 +79,13 @@ class Doing {
     changes: Reasons,
     calls: Reasons,
     pulls: Reasons,
+    /// The things that were there before the function was called, and that it surely can
+    /// change. What it may do that nothing here tells is not in it, unlike in `does`.
+    alters: Reasons,
     var result: Things,
 }
 
-fn Doing.new() -> Doing { Doing { does: None, changes: Reasons.new(), calls: Reasons.new(), pulls: Reasons.new(), result: NOTHING } }
+fn Doing.new() -> Doing { Doing { does: None, changes: Reasons.new(), calls: Reasons.new(), pulls: Reasons.new(), alters: Reasons.new(), result: NOTHING } }
 
 /// Why something is done to each of the things it is done to.
 class Reasons { var by_thing: Map<Int, Why> }
@@ -125,6 +131,10 @@ pub class Walk {
     var bodies: List<Returned>,
     var doing: Map<Int, Doing>,
     var at: Pos,
+    /// How many of the variables are those that an expression on its own can use.
+    var given: Int,
+    /// The arguments of the call that it is at, with their types.
+    var passed: List<(Things, Option<Ty>)>,
     /// Whether anything was found since this was last false.
     var grew: Bool,
 }
@@ -144,6 +154,8 @@ pub fn Walk.new(pass: Purity, name: Option<Str>, params: List<Ty>) -> Walk {
         bodies: [],
         doing: Map(),
         at: Pos { line: 1, col: 1 },
+        given: 0,
+        passed: [],
         grew: false,
     }
 }
@@ -167,9 +179,10 @@ pub fn Walk.of_function(self, def: Function) -> Summary {
     self.summary(def)
 }
 
-/// Why `expr` is not pure, by what is known so far. `names` are those that it can use
-/// besides the globals, with their types.
-pub fn Walk.of_expr(self, names: List<(Str, Ty)>, expr: Expr) -> Option<Why> {
+/// Why `expr` is not pure, by what is known so far, or, if `only_changes`, why it changes
+/// something. `names` are those that it can use besides the globals, with their types.
+pub fn Walk.of_expr(self, names: List<(Str, Ty)>, expr: Expr, only_changes: Bool) -> Option<Why> {
+    self.given = names.len()
     self.until_known(fn() {
         for (i, (name, ty)) in names.iter().enumerate() {
             self.define(name, self.fitting(only(self.thing(.Param(i))), ty))
@@ -177,6 +190,9 @@ pub fn Walk.of_expr(self, names: List<(Str, Ty)>, expr: Expr) -> Option<Why> {
         let _ = self.expr(expr)
     })
     let doing = self.here()
+    if only_changes {
+        return doing.alters.in_order().first().map(fn(one) { one.1 })
+    }
     if let Some(why) = doing.does {
         return Some(why)
     }
@@ -222,7 +238,7 @@ fn Walk.thing(self, what: What) -> Int {
         .Param(i) => {
             self.things[n].holds = only(self.thing(.Within(i)))
         }
-        .Within(_) | .Outside | .OutsideData => {
+        .Within(_) | .Outside | .OutsideData | .Passed { .. } => {
             self.things[n].holds = only(n)
         }
         _ => {}
@@ -352,10 +368,34 @@ fn Walk.note(self, found: Reasons, thing: Int, why: Why) {
     }
 }
 
+/// Whether the thing was there before the function that is walked was called.
+fn Walk.was_there(self, thing: Int) -> Bool { self.things[thing].what is .Param(_) | .Within(_) | .Outside | .OutsideData | .Passed { .. } }
+
+/// The code surely can change those of `things` that were there before.
+fn Walk.alter(self, things: Things, why: Why) {
+    for thing in things.numbers() {
+        if self.was_there(thing) {
+            self.note(self.here().alters, thing, why)
+        }
+    }
+}
+
+/// The code calls a function that changes what it is given for a parameter of type `ty`:
+/// that can be any of the arguments of the call which can hold such a thing.
+fn Walk.alter_passed(self, ty: Ty, why: Why) {
+    for (things, of) in self.passed {
+        if of is None || of.map(fn(held) { self.pass.can_give(ty: held, wanted: ty) }) == Some(true) {
+            let is_data = fn(thing: Thing) { if thing.what is .Closure(_) | .Function(_) | .Other(_) { NOTHING } else { thing.holds.and(thing.parts) } }
+            self.alter(self.fitting(self.reach(things, is_data), ty), why)
+        }
+    }
+}
+
 /// The code changes `things`.
 fn Walk.change(self, things: Things, why: Why) {
+    self.alter(things, why)
     for thing in things.numbers() {
-        if self.things[thing].what is .Outside | .OutsideData {
+        if (self.things[thing].what is .Outside | .OutsideData | .Passed { .. }) {
             self.does(why)
         } else {
             self.note(self.here().changes, thing, why)
@@ -380,7 +420,7 @@ fn Walk.run(self, node: Int, functions: Things, args: Things, why: Why) -> Thing
                     self.note(self.here().calls, function, why)
                     result = result.and(self.all_in(only(function)))
                 },
-                .Outside => {
+                .Outside | .Passed { can_run: true, .. } => {
                     self.does(why)
                     result = result.and(only(function))
                 }
@@ -398,19 +438,33 @@ fn Walk.run(self, node: Int, functions: Things, args: Things, why: Why) -> Thing
                     result = result.and(self.run_closure(of))
                 }
                 .Function(name) => {
-                    if let Some(first) = self.ask(name).why_ever() {
-                        self.does(first.through(self.at, name))
-                    }
+                    self.run_function(name)
                     result = result.and(self.all_in(only(function)))
                 }
                 // Its type holds no function.
-                .Var(_) | .OutsideData => {}
+                .Var(_) | .OutsideData | .Passed { .. } => {}
             }
         }
         next = more.without(seen)
         seen = seen.and(next)
     }
     result.and(self.made(node, which: GIVEN_BACK, result))
+}
+
+/// The code runs the global function `name`, which it has as a value.
+fn Walk.run_function(self, name: Str) {
+    let summary = self.ask(name)
+    if let Some(first) = summary.why_ever() {
+        self.does(first.through(self.at, name))
+    }
+    let params = match self.pass.checker.known.code_of(name) { Some(def) => def.taken(), None => [] }
+    for (seen, why) in in_order(summary.alters) {
+        let first = why.through(self.at, name)
+        match seen {
+            .Param(i) | .Within(i) => self.alter_passed(params[i], first),
+            _ => self.alter(self.outside(), first),
+        }
+    }
 }
 
 /// The code runs the closure `of`, which is written in it (or in a function around it): it
@@ -431,6 +485,12 @@ fn Walk.run_closure(self, of: Int) -> Things {
     for (thing, why) in closure.pulls.in_order() {
         self.pull(only(thing), why)
     }
+    for (thing, why) in closure.alters.in_order() {
+        match self.things[thing].what {
+            .Passed { of: whose, ty, .. } if whose == of => self.alter_passed(ty, why),
+            _ => self.alter(only(thing), why),
+        }
+    }
     result
 }
 
@@ -442,7 +502,7 @@ fn Walk.pull(self, iters: Things, why: Why) {
             .Param(i) | .Within(i) => if self.can_run(i) {
                 self.note(self.here().pulls, iter, why)
             },
-            .Outside => self.does(why),
+            .Outside | .Passed { can_run: true, .. } => self.does(why),
             _ => {}
         }
     }
@@ -459,6 +519,9 @@ fn Walk.call(self, node: Int, name: Str, args: List<Things>) -> Things {
     }
     for (seen, why) in in_order(summary.changes) {
         self.change(self.at_call(node, seen, args), why.through(at, name))
+    }
+    for (seen, why) in in_order(summary.alters) {
+        self.alter(self.at_call(node, seen, args), why.through(at, name))
     }
     let all = any_of(args)
     var result = NOTHING
@@ -548,6 +611,7 @@ fn Walk.seen(self, things: Things) -> Set<Seen> {
             .Within(i) => seen.insert(.Within(i)),
             .Outside => seen.insert(.Outside),
             .OutsideData => seen.insert(.OutsideData),
+            .Passed { can_run, .. } => seen.insert(if can_run { .Outside } else { .OutsideData }),
             .Function(name) => seen.insert(.Function(name)),
             .Other(does) => seen.insert(.Closure(does)),
             .Made { .. } => seen.insert(.New),
@@ -607,29 +671,34 @@ fn Walk.summary(self, def: Function) -> Summary {
             parts = parts.and(thing.parts)
         }
     }
-    let of_params = fn(found: Reasons) {
+    let to_callers = fn(found: Reasons) {
         var seen: Map<Seen, Why> = Map()
         for (thing, why) in found.in_order() {
             match self.things[thing].what {
                 .Param(i) => seen.insert(.Param(i), why),
                 .Within(i) => seen.insert(.Within(i), why),
+                .Outside | .OutsideData => if !seen.contains_key(.Outside) { seen.insert(.Outside, why) },
                 _ => {}
             }
         }
         seen
     }
-    var changes = of_params(doing.changes)
+    var changes = to_callers(doing.changes)
+    // What stands in for another component does what that would, which nothing here sees.
+    var alters = if self.pass.fakes.contains(def.title()) { Map() } else { to_callers(doing.alters) }
     for i in 0..def.params.len() {
         if self.is_mine(def, i) {
             let _ = changes.remove(.Param(i))
+            let _ = alters.remove(.Param(i))
         }
     }
     let ends_any = def.params.iter().zip(self.params).any(fn(one) { one.0.owned && self.pass.holds(one.1).has_any })
     Summary {
         does: doing.does,
         changes,
-        calls: of_params(doing.calls),
-        pulls: of_params(doing.pulls),
+        calls: to_callers(doing.calls),
+        pulls: to_callers(doing.pulls),
+        alters,
         ends_any,
         result: self.seen(doing.result),
         new_holds: self.seen(holds),
@@ -731,14 +800,12 @@ fn Walk.returns(self, value: Things) {
     }
 }
 
-/// What a closure may be given for a parameter of type `ty`, from anywhere.
-fn Walk.given_to_closure(self, ty: Ty) -> Things {
+/// What the closure `of` may be given for a parameter of type `ty`, from anywhere.
+fn Walk.given_to_closure(self, of: Int, ty: Ty) -> Things {
     let holds = self.pass.holds(ty)
-    if holds.has_functions {
-        self.fitting(self.outside(), ty)
-    } else if holds.has_state {
+    if holds.has_functions || holds.has_state {
         // What holds no code cannot run any as it is read.
-        only(self.thing(.OutsideData))
+        only(self.thing(.Passed { of, ty, can_run: holds.has_functions }))
     } else {
         // Nor can a plain value change where anyone sees it.
         NOTHING
@@ -753,7 +820,7 @@ fn Walk.closure(self, def: Function, of: Int) -> Things {
     self.scopes.push(Map())
     for (i, param) in def.params.iter().enumerate() {
         let given = match def.note.ty {
-            Some(.Fn { params, .. }) => self.given_to_closure(params[i]),
+            Some(.Fn { params, .. }) => self.given_to_closure(of, ty: params[i]),
             _ => self.outside(),
         }
         self.define(param.name, given)
@@ -849,7 +916,10 @@ fn Walk.assignment(self, target: Expr, value: Expr, is_joined: Bool) {
 
 fn Walk.assign_name(self, name: Str, value: Things, is_joined: Bool) {
     let why = Why.new(self.at, "changes {own_name(name)}")
-    let Some(n) = self.local(name) else { return self.does(why) }
+    let Some(n) = self.local(name) else {
+        self.alter(self.outside(), why)
+        return self.does(why)
+    }
     if is_joined {
         // A list in it may grow where it is.
         let into = self.read(n)
@@ -857,8 +927,12 @@ fn Walk.assign_name(self, name: Str, value: Things, is_joined: Bool) {
         self.put(into, value: self.held(value), is_part: false)
     }
     self.assign(n, value)
-    // A closure changes a variable of the code around it.
     let owner = self.variables[n].owner
+    if owner == NO_FUNCTION && n < self.given {
+        // So does an expression on its own.
+        self.change(only(self.thing(.Param(n))), why)
+    }
+    // A closure changes a variable of the code around it.
     if self.function_here() != owner {
         let variable = self.thing(.Var(n))
         self.things[variable].owner = owner
@@ -1069,6 +1143,7 @@ fn Walk.args(self, expr: Expr, args: List<Arg>, receiver: Option<Expr> = None) -
         all.insert(0, on)
     }
     let given = self.each(all)
+    self.passed = given.iter().zip(all).map(fn(one) { (one.0, one.1.note.ty) }).to_list()
     self.at = expr.at
     given
 }

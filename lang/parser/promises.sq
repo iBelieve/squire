@@ -1,31 +1,39 @@
 // The checks that need to know which functions are pure (purity.sq): that a contract
-// only looks at values, and a class's `eq` too, that what runs as the program is built
+// only looks at values, and a class's `eq` too, that the condition of an `await until`
+// changes nothing, that what runs as the program is built
 // only works with values, and which methods can change an object that has `invariant`s. They come last, once an input is right in every other way and
 // the types in its notes are solved.
 use @/known/{Known, TypeInfo}
 use @/lexer/Pos
 use @/own/collection
 use @/package/Problem
-use @/purity/{Purity, Why}
+use @/purity/Purity
 use @/scope/{method_parts, own_name}
 use @/tree/{Claim, Expr, Function, Stmt}
 use @/types/Ty
 use @/walk/{any_in, any_node, yields}
 
-/// An expression of a contract, with what to call it in an error.
-record Look { of: Str, expr: Expr }
+/// An expression that only looks.
+enum Look {
+    /// One of a contract, with what to call it in an error.
+    Contract { of: Str, expr: Expr },
+    /// The condition of an `await until`.
+    Until(Expr),
+}
 
-/// The conditions and the `old(...)`s of the contracts in `body`.
+/// The conditions and the `old(...)`s of the contracts in `body`, and what it waits for.
 fn looks_in(body: List<Stmt>) -> List<Look> {
     var looks: List<Look> = []
     let _ = any_node(body, into_functions: true, fn(node) {
         match node {
             .Stmt(Stmt { kind: .Contract(claim), .. }) => {
                 let of = claim.title.split(" ")[0]
-                looks.push(Look { of: "that of {of}", expr: claim.condition })
+                looks.push(.Contract { of: "that of {of}", expr: claim.condition })
             }
             // No name in the source is like it.
-            .Stmt(Stmt { kind: .Let { name, value, .. }, .. }) if name.means.contains("(") => looks.push(Look { of: name.means, expr: value }),
+            .Stmt(Stmt { kind: .Let { name, value, .. }, .. }) if name.means.contains("(") => looks.push(.Contract { of: name.means, expr: value }),
+            // The checker notes what only an until's can use.
+            .Expr(Expr { kind: .While { cond, .. }, .. }) if cond.note.looks is Some(_) => looks.push(.Until(cond)),
             _ => {}
         }
         false
@@ -48,7 +56,7 @@ fn functions_of(program: List<Stmt>) -> List<Function> {
     all
 }
 
-/// The contracts that `program` has.
+/// The contracts that `program` has, and what it waits for.
 fn looks_of(program: List<Stmt>) -> List<Look> {
     var looks = looks_in(program)
     for stmt in program {
@@ -90,7 +98,7 @@ pub fn Purity.keepers(self, program: List<Stmt>) -> Result<List<Str>, Problem> {
     // Its functions can change what those from before do.
     let changes = known.is_changed_by(program)
     known.add_code(program)
-    self.contracts_are_pure(program, changes)?
+    self.looks_only_look(program, changes)?
     self.consts_are_pure(program)?
     self.eqs_are_pure(program)?
     for stmt in program {
@@ -114,26 +122,38 @@ fn Known.is_changed_by(self, program: List<Stmt>) -> Bool {
     program.iter().any(fn(stmt) { match stmt.kind { .Fn(def) => self.code.contains_key(def.title()), .Impl(_) => true, _ => false } })
 }
 
-/// Fail if a contract in `program` is not pure, or, if `with_known`, one from before is
-/// not any more.
-fn Purity.contracts_are_pure(self, program: List<Stmt>, with_known: Bool) -> Result<Nil, Problem> {
+/// Fail if a contract in `program` is not pure or the condition of an `await until` changes
+/// something, or, if `with_known`, one from before does now.
+fn Purity.looks_only_look(self, program: List<Stmt>, with_known: Bool) -> Result<Nil, Problem> {
     for look in looks_of(program) {
-        if let Some(why) = self.why_not_look(look) {
-            return Err(wrong(why.at, "a contract only looks at values, but {look.of} {why.text()}"))
+        if let Some(problem) = self.wrong_look(look) {
+            return Err(problem)
         }
     }
     if !with_known {
         return Ok(nil)
     }
     for look in self.checker.known.looks() {
-        if let Some(why) = self.why_not_look(look) {
-            return Err(wrong(end_of(program, why.at), "a contract only looks at values, but {look.of} {why.text()}"))
+        if let Some(problem) = self.wrong_look(look) {
+            return Err(Problem { at: end_of(program, problem.at), ..problem })
         }
     }
     Ok(nil)
 }
 
-fn Purity.why_not_look(self, look: Look) -> Option<Why> { self.why_not(look.expr.note.looks?, look.expr) }
+/// What is wrong with `look`, if it does more than look.
+fn Purity.wrong_look(self, look: Look) -> Option<Problem> {
+    match look {
+        .Contract { of, expr } => {
+            let why = self.why_not(expr.note.looks?, expr)?
+            Some(wrong(why.at, "a contract only looks at values, but {of} {why.text()}"))
+        }
+        .Until(condition) => {
+            let why = self.why_changes(condition.note.looks?, condition)?
+            Some(wrong(why.at, "the condition of an until only looks, but this {why.text()}: it runs at every look, and other tasks that wait do not hear of the change"))
+        }
+    }
+}
 
 /// Fail if a `const` or a `comptime assert` in `program` is not pure: it is worked out as
 /// the program is built. consts.sq saw that it reads only other consts, and holds only

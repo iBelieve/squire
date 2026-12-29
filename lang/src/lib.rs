@@ -37,6 +37,7 @@
 //! and change the program's globals, at any `await` and nowhere else.
 //!
 //! `await until ready` waits for other tasks and calls to make something true,
+//! and may read anything for that but change nothing (`lang/parser/promises.sq`),
 //! and a `Lock` holds what one task at a time may use, also as it waits.
 //! Both look again each time code ran that may have changed something
 //! (`$look` in rt.wat). Code that has a lock cannot take another, which the

@@ -199,7 +199,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Let a Stream between components hold any type, not only bytes, and end with any error, not only a Str or none. Records and resources need a patch to Wasmtime.
 - Wait with giving a resource away to another component until nothing uses it. When one task passes on a handle that another uses in a call, or that a call still uses which `within` or `first_of` stopped waiting for, the component model ends the program.
 - Notice code that takes a second lock in a function it was passed as a value or gets from a field. The checker follows only calls it knows by name. Two tasks that do this can wait for each other forever.
-- Refuse a condition of `await until` that changes something. Other tasks that wait do not hear of the change.
 - Wake only the tasks whose condition may have changed. Now each task in an `await until` or waiting for a `Lock` looks again after each turn of another task.
 - `squire fix` leaves a dropped value of one of the program's own functions as it is, even if the function changes something: the value may say how that went, and nothing in the code tells which do. A way for a function to say that its value may be dropped would.
 - Say why a variable of a `fake` cannot use a top-level `let` of the file: it is set before them, since they can call the fake. The error only says that the `let` is not defined, or has no value yet.

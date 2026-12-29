@@ -745,7 +745,7 @@ fn Set<T>.is_subset(self, other: Set<T>) -> Bool {
 
 // Waiting. await until ready waits for other tasks and calls to make ready
 // true. Nothing else runs between that and the code after it. ready only
-// looks: what it changes, others may not hear of.
+// looks: it can read anything, but change nothing.
 //
 //     await until letters.len() > 0
 //     let letter = letters.pop()

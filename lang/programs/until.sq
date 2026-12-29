@@ -46,8 +46,7 @@ print(order)
 // Nothing makes it true.
 await until false
 ---
-var tries = 0
-let _ = await at_once([fn() { await until false }, fn() { await until { tries += 1; false } }])
+let _ = await at_once([fn() { await until false }, fn() { await until [1].len() > 1 }])
 ---
 class Account { var balance: Int }
 let account = Lock.new(Account { balance: 100 })
