@@ -14,7 +14,10 @@ pub enum Zone {
 pub const ZONES = "/squire/zones"
 
 /// The longest path of a place.
-const MAX_PATH = 3000
+pub const MAX_PATH = 3000
+
+/// The longest name in one.
+pub const MAX_NAME = 255
 
 /// A folder or file in a zone, which may not exist.
 pub record Place {
@@ -82,8 +85,8 @@ fn check_name(name: Str) -> Result<Nil, Str> {
     if name == "" || name == "." || name == ".." {
         return Err("'{name}' is not a name for a file or folder")
     }
-    if name.byte_len() > 255 {
-        return Err("a name is at most 255 bytes")
+    if name.byte_len() > MAX_NAME {
+        return Err("a name is at most {MAX_NAME} bytes")
     }
     if name.contains("/") || name.contains("\0") {
         return Err("a name cannot have / or NUL in it")

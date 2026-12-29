@@ -610,6 +610,23 @@ fn folders_move_and_files_are_replaced() {
     store.rename(User, "a/b", "d/e", false).unwrap();
     assert_eq!(store.read(User, "d/e/c/deep", Some(1)).unwrap(), b"one");
     assert!(store.entries(User, "a").unwrap().is_empty());
+    // Not to where nobody could open what is in it: 3,000 bytes are the most.
+    let long = ["x"; 14].map(|x| x.repeat(200));
+    for i in 0..long.len() {
+        store.create_folder(User, &long[..=i].join("/")).unwrap();
+    }
+    let to = |name: usize| format!("{}/{}", long.join("/"), "y".repeat(name));
+    let before = data.lock().unwrap().clone();
+    let e = store.rename(User, "d/e", &to(165), false).unwrap_err();
+    assert!(e.contains("'e' cannot move there"), "{e}");
+    assert!(*data.lock().unwrap() == before, "something changed");
+    let fits = 3000 - format!("/squire/zones/user/{}//c/deep", long.join("/")).len();
+    assert!(store.rename(User, "d/e", &to(fits + 1), false).is_err());
+    store.rename(User, "d/e", &to(fits), false).unwrap();
+    let deep = format!("{}/c/deep", to(fits));
+    assert_eq!(store.read(User, &deep, None).unwrap(), b"two");
+    store.rename(User, &to(fits), "d/e", false).unwrap();
+
     // It can go on to a folder that was above it, but not into itself.
     store.rename(User, "d/e/c", "a/c", false).unwrap();
     store.rename(User, "a", "d/e/a", false).unwrap();
@@ -852,6 +869,81 @@ fn old_versions_go() {
     drop(store);
     judges.check(&data.lock().unwrap(), false, "after 75 versions");
     judges.check_blobs(&data.lock().unwrap(), "after 75 versions");
+}
+
+/// A reader of a version that a save drops meanwhile gets all of it. Its
+/// room is free again once the reader is done or left, and after a crash.
+#[test]
+fn a_version_that_goes_is_read_to_its_end() {
+    use Zone::User;
+    let Some(judges) = judges("read-while-dropped") else {
+        return;
+    };
+    let old = bytes((2 << 20) + 5000, 3);
+    let base = Arc::new(Mutex::new(judges.mkfs()));
+    let mut store = open(&base, &Arc::default());
+    NOW.set(1_800_000_000);
+    store.write(User, "note", &old).unwrap();
+    for i in 2..=20 {
+        store.write(User, "note", format!("text {i}").as_bytes()).unwrap();
+    }
+    drop(store);
+    let base = base.lock().unwrap().clone();
+    let free = |image: &[u8]| {
+        // The superblock's count of free blocks.
+        u32::from_le_bytes(image[1024 + 0xc..1024 + 0x10].try_into().unwrap())
+    };
+    for leaves in [false, true] {
+        let data = Arc::new(Mutex::new(base.clone()));
+        let log = Arc::default();
+        let mut store = open(&data, &log);
+        let read = store
+            .read_while_saved(User, "note", 1, b"text 21", leaves)
+            .unwrap();
+        if leaves {
+            assert!(
+                read.len() < old.len() && old.starts_with(&read),
+                "{} bytes",
+                read.len()
+            );
+        } else {
+            assert!(read == old, "{} bytes", read.len());
+        }
+        assert_eq!(numbers(&mut store, "note"), Vec::from_iter(2..=21));
+        assert_eq!(store.read(User, "note", None).unwrap(), b"text 21");
+        let what = format!("after it was read (left: {leaves})");
+        judges.check(&data.lock().unwrap(), false, &what);
+        judges.check_blobs(&data.lock().unwrap(), &what);
+        let after = free(&data.lock().unwrap());
+        assert!(after >= free(&base) + 500, "{what}: 2 MiB are free again");
+        // The same contents can come back.
+        store.write(User, "note", &old).unwrap();
+        assert!(store.read(User, "note", None).unwrap() == old);
+        drop(store);
+
+        // A crash at each flush, also while it was read.
+        let mut image = base.clone();
+        let mut aside = 0;
+        for (i, op) in log.lock().unwrap().iter().enumerate() {
+            let Op::Write(sector, bytes) = op else {
+                let what = format!("a crash at flush {i} (left: {leaves})");
+                let disk = judges.dir.join("crashed.img");
+                write_sparse(&disk, &image);
+                aside += judges.names_in(&disk, "/squire/tmp").len();
+                judges.check(&image, true, &what);
+                let crashed = Arc::new(Mutex::new(image.clone()));
+                let mut store = open(&crashed, &Arc::default());
+                numbers(&mut store, "note");
+                let image = crashed.lock().unwrap();
+                judges.check(&image, false, &what);
+                judges.check_blobs(&image, &what);
+                continue;
+            };
+            let at = *sector as usize * SECTOR_SIZE;
+            image[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        assert!(aside > 0, "no crash came while it was set aside");
+    }
 }
 
 /// What only a deleted file has stays on the disk for 30 days.
