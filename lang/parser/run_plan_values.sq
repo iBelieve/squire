@@ -1,7 +1,7 @@
 // The steps of values: names, literals, operators, and what makes a list, a record or a
 // function.
 use @/notes/Note
-use @/run_code/{IN, PAST, Place}
+use @/run_code/{IN, PAST, Place, Places}
 use @/run_plan/{Known, Plan, hidden}
 use @/run_value/{Shape, Value, case_with}
 use @/tree/{CaseName, Expr, ExprKind, FieldValue, Function, Maker, Op as Sign, Part}
@@ -224,7 +224,7 @@ fn Plan.empty_field(self, expr: Expr, taken: Int) -> Result<Nil, Str> {
     }
     if let Some(name) = at.variable() and let Some(Known { at: root, is_boxed: false, holding, .. }) = self.lookup(name) {
         if !(holding is .Lent) {
-            self.emit(.Make(.Without { of: root, path: path.reverse(), taken }))
+            self.emit(.Make(.Without { of: root, path: Places { all: path.reverse() }, taken }))
         }
     }
     Ok(nil)
@@ -263,7 +263,7 @@ pub fn Plan.function(self, def: Function, to: Int) {
             captures.push(at)
         }
     }
-    self.emit(.Make(.Function { code: self.program.code_of(def, captured), captures, to }))
+    self.emit(.Make(.Function { code: self.program.code_of(def, captured), captures: Places { all: captures }, to }))
 }
 
 // Fields and items.
@@ -421,7 +421,7 @@ fn Plan.interpolated(self, parts: List<Part>, to: Int) -> Result<Nil, Str> {
                     let made = self.place()
                     self.emit(.Copy { from: shown, to: made })
                     self.emit(.Make(.Shown(shown)))
-                    self.emit(.Change(.Keep(.Drop([made]))))
+                    self.drop_places([made])
                     self.next = made
                 } else {
                     self.emit(.Make(.Shown(shown)))

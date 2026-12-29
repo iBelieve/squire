@@ -1,0 +1,13 @@
+[package]
+name = "squire-fuzz"
+version = "0.1.0"
+description = "Feeds made-up and damaged bytes to the Squire code that reads what comes from the network"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lang = { path = "../../lang", default-features = false }
+wasm-encoder = { workspace = true, features = ["wasmparser"] }
+wasmparser = { workspace = true }
+wasmtime = { workspace = true, features = ["cranelift", "parallel-compilation", "runtime", "gc", "gc-copying", "std"] }

@@ -2,6 +2,7 @@
 // case.
 use @/gen/Gen
 use @/ops/{DROP, ELSE, I32_EQ, I32_EQZ, I32_GE_S, I32_GT_S, I32_GT_U, I32_GE_U, I32_LE_S, I32_LE_U, I32_LT_S, I32_LT_U, I32_AND, I32_OR, F64_GT, F64_LT, I64_ADD, Op, REF_EQ, UNREACHABLE}
+use @/concrete/lent
 use @/constants/literal_numbers
 use @/matching/{case_fields, case_named}
 use @/numbers/float_bits
@@ -26,6 +27,9 @@ pub fn Gen.expr(self, expr: Expr) -> Result<Nil, Str> {
 pub fn Gen.shared_value(self, expr: Expr) -> Result<Nil, Str> {
     self.value(expr)?
     let note = expr.note
+    if note.is_new {
+        return self.lend_new(expr)
+    }
     // A part of a value lends it before that ends.
     if note.borrows && !(expr.runs() is .Field { .. } | .Index { .. }) && self.c.checker.is_affine(self.ty(expr)) {
         return self.borrow(expr)
@@ -50,6 +54,16 @@ fn Gen.borrow(self, expr: Expr) -> Result<Nil, Str> {
     let ty = self.ty(expr)
     if self.c.checker.is_affine(ty) {
         self.keep_calling(ty, Some(self.c.in_use(ty, ends: false)?))
+    }
+    Ok(nil)
+}
+
+/// Note that the value of `expr`, which is on the stack, was made to be lent, and is, and leave it
+/// there. What is in a list that is written out is lent too.
+fn Gen.lend_new(self, expr: Expr) -> Result<Nil, Str> {
+    let ty = match (self.ty(expr), expr.runs()) { (.List(item), .List(_)) if self.c.checker.is_affine(item) => Ty.List(lent(item)), (ty, _) => ty }
+    if self.c.checker.is_affine(ty) {
+        self.keep_calling(ty, Some(self.c.lend_new(ty)?))
     }
     Ok(nil)
 }

@@ -1,0 +1,255 @@
+// The virtio input driver, written in Squire: a keyboard's keys and a
+// tablet's pointer, from an ordinary untrusted component (the graphics
+// milestone).
+//
+// It gets the console and two virtio input devices, a keyboard and a
+// tablet: each `use` line says which it is for, and the kernel, which tells
+// them apart, links nothing else to it. It keeps each device's event
+// queue full of small buffers; the device writes an event into each, and
+// the driver hands the events out and the buffers back. Input events carry
+// no addresses, so the kernel checks nothing but the usual rules of its
+// queues.
+//
+// It serves `squire:input/Keyboard` and `squire:input/Pointer`
+// (system/input.sq), and sets both devices up as it starts.
+package squire:virtio-input@0.1.0
+use squire:virtio/Device as KeyboardDevice for "virtio:input/keyboard"
+use squire:virtio/Device as TabletDevice for "virtio:input/tablet"
+use squire:virtio/Dma
+use squire:virtio/Virtqueue
+
+// How many events a device can have waiting for the driver: buffers in its
+// event queue, as many as QEMU's queue holds. A device with no buffers for
+// a group of events drops the whole group, and the driver gives buffers
+// back only when it is called, so the more there are, the longer its
+// caller can be busy without losing keys. Each takes a page of the
+// driver's DMA budget.
+const EVENTS = 64
+
+// An event, as the device writes it.
+record Event le { kind: U16 at 0, code: U16 at 2, value: S32 at 4 }
+
+// The configuration space (virtio 1.2, 5.8.4): what to show (`select`,
+// `subsel`), how big it is, and what it is from byte 8.
+const SELECT = 0
+const SUBSEL = 1
+const SIZE = 2
+const DATA = 8
+
+// `select` values: the name, and an absolute axis's range.
+const ID_NAME = 0x01
+const ABS_INFO = 0x12
+
+// Event types, and the codes the driver reads.
+const EV_SYN = 0
+const EV_KEY = 1
+const EV_ABS = 3
+const ABS_X = 0
+const ABS_Y = 1
+const BTN_LEFT = 0x110
+const BTN_RIGHT = 0x111
+const BTN_MIDDLE = 0x112
+
+// The pointer's coordinates go from 0 to this.
+const SCALE = 65535
+
+// The longest a call waits, whatever it is asked.
+const MAX_WAIT_NS = u64(50_000_000)
+
+// The tablet's absolute axes: where its positions lie.
+record Axis { min: Int, max: Int }
+
+// A device's event queue, which the driver keeps full.
+resource Events {
+    queue: Virtqueue.Queue,
+}
+
+resource Tablet {
+    events: Events,
+    x_axis: Axis,
+    y_axis: Axis,
+    // Where it was and which buttons were down, as of the last group.
+    var x: Int,
+    var y: Int,
+    var buttons: Int,
+}
+
+let keyboard = open(is_tablet: false)?
+let tablet = open_tablet()?
+
+provide squire:input/Keyboard {
+    fn read(timeout_ns: U64) -> Result<List<Keyboard.KeyEvent>, Str> {
+        var keys = []
+        for e in await keyboard.read(timeout_ns) {
+            if int(e.kind) == EV_KEY {
+                keys.push(Keyboard.KeyEvent { code: e.code, value: u8(min(int(e.value), 2)) })
+            }
+        }
+        Ok(keys)
+    }
+}
+
+provide squire:input/Pointer {
+    fn read(timeout_ns: U64) -> Result<List<Pointer.PointerEvent>, Str> {
+        Ok(await tablet.read(timeout_ns))
+    }
+}
+
+// Whichever device: the tablet or the keyboard. A function per device import
+// keeps the rest of the driver the same for both.
+fn start(is_tablet: Bool) -> Result<List<Virtqueue.Queue>, Str> {
+    // The event queue only: the status queue (keyboard lights) is optional
+    // for a driver.
+    if is_tablet { TabletDevice.start(u64(0), [u16(EVENTS)]) } else { KeyboardDevice.start(u64(0), [u16(EVENTS)]) }
+}
+
+fn read_config(is_tablet: Bool, offset: Int, width: Int) -> Int {
+    int(if is_tablet { TabletDevice.read_config(u32(offset), u8(width)) } else { KeyboardDevice.read_config(u32(offset), u8(width)) })
+}
+
+fn write_config(is_tablet: Bool, offset: Int, value: Int) {
+    if is_tablet {
+        TabletDevice.write_config(u32(offset), u8(1), u32(value))
+    } else {
+        KeyboardDevice.write_config(u32(offset), u8(1), u32(value))
+    }
+}
+
+// Show `what`/`sub` in the device's configuration space, and return its
+// size.
+fn select(is_tablet: Bool, what: Int, sub: Int) -> Int {
+    write_config(is_tablet, offset: SELECT, value: what)
+    write_config(is_tablet, offset: SUBSEL, value: sub)
+    read_config(is_tablet, offset: SIZE, width: 1)
+}
+
+// The device's name.
+fn name(is_tablet: Bool) -> Str {
+    var text = bytes(0)
+    for i in 0..select(is_tablet, what: ID_NAME, sub: 0) {
+        let b = read_config(is_tablet, offset: DATA + i, width: 1)
+        // QEMU counts the name's closing NUL.
+        if b == 0 {
+            break
+        }
+        text.push(u8(b))
+    }
+    match text.utf8() {
+        Some(name) => name,
+        None => "a device whose name is not UTF-8",
+    }
+}
+
+// Start the device, with its event queue full of buffers.
+fn open(is_tablet: Bool) -> Result<Events, Str> {
+    var queues = start(is_tablet)?
+    let events = Events { queue: queues.pop() }
+    for _ in 0..EVENTS {
+        events.give(Dma.allocate(u32(Event.size()))?)
+    }
+    print("virtio-input driver ready: {name(is_tablet)}")
+    Ok(events)
+}
+
+fn open_tablet() -> Result<Tablet, Str> {
+    let x_axis = axis(ABS_X)?
+    let y_axis = axis(ABS_Y)?
+    Ok(Tablet { events: open(is_tablet: true)?, x_axis: x_axis, y_axis: y_axis, x: 0, y: 0, buttons: 0 })
+}
+
+// The range of the absolute axis `code`: ABS_INFO gives its min, max,
+// fuzz, flat and resolution.
+fn axis(code: Int) -> Result<Axis, Str> {
+    if select(is_tablet: true, what: ABS_INFO, sub: code) < 8 {
+        return Err("the pointer has no axis {code}")
+    }
+    let low = signed32(read_config(is_tablet: true, offset: DATA, width: 4))
+    let high = signed32(read_config(is_tablet: true, offset: DATA + 4, width: 4))
+    if high <= low {
+        return Err("the pointer's axis {code} goes from {low} to {high}")
+    }
+    Ok(Axis { min: low, max: high })
+}
+
+// Hand `buffer` to the device for an event.
+fn Events.give(self, own buffer: Dma.Buffer) {
+    let _ = self.queue.submit([Virtqueue.Part { buffer: buffer, len: u32(Event.size()), device_writes: true }])
+}
+
+// The events that came, or if none has, those that come within
+// `timeout_ns` (at most `MAX_WAIT_NS`).
+fn Events.read(self, timeout_ns: U64) -> List<Event> {
+    var events = self.arrived()
+    if events.len() == 0 && timeout_ns > u64(0) {
+        await self.queue.wait_up_to(min(timeout_ns, MAX_WAIT_NS))
+        events = self.arrived()
+    }
+    events
+}
+
+// The events that have come, without waiting: at most a queue of them.
+fn Events.arrived(self) -> List<Event> {
+    var events = []
+    for _ in 0..EVENTS {
+        match self.queue.poll() {
+            Some(used) => { events = events + self.take(used) }
+            None => { return events }
+        }
+    }
+    events
+}
+
+// The event in `used`, if the device wrote one, and its buffer back to the
+// device.
+fn Events.take(self, own used: Virtqueue.Used) -> List<Event> {
+    let written = used.written
+    var buffers = used.buffers
+    let buffer = buffers.pop()
+    let size = Event.size()
+    let events = if int(written) >= size { [Event.from_bytes(buffer.read(offset: u32(0), len: u32(size)), 0).expect("it fits")] } else { [] }
+    self.give(buffer)
+    events
+}
+
+// The tablet's state after each group of events that came.
+fn Tablet.read(self, timeout_ns: U64) -> List<Pointer.PointerEvent> {
+    var states = []
+    for event in await self.events.read(timeout_ns) {
+        let (kind, code, value) = (int(event.kind), int(event.code), int(event.value))
+        if kind == EV_ABS && code == ABS_X {
+            self.x = scale(value, self.x_axis)
+        } else if kind == EV_ABS && code == ABS_Y {
+            self.y = scale(value, self.y_axis)
+        } else if kind == EV_KEY {
+            let bit = button_bit(code)
+            self.buttons = if value == 0 { self.buttons - (self.buttons & bit) } else { self.buttons | bit }
+        } else if kind == EV_SYN && code == 0 {
+            states.push(Pointer.PointerEvent { x: u16(self.x), y: u16(self.y), buttons: u8(self.buttons) })
+        }
+    }
+    states
+}
+
+// The pointer button bit for the key code `code`, 0 if it is no button.
+fn button_bit(code: Int) -> Int {
+    if code == BTN_LEFT {
+        1
+    } else if code == BTN_RIGHT {
+        2
+    } else if code == BTN_MIDDLE {
+        4
+    } else {
+        0
+    }
+}
+
+// `value` on `axis`, from 0 to `SCALE`.
+fn scale(value: Int, axis: Axis) -> Int {
+    let v = min(max(value, axis.min), axis.max)
+    (v - axis.min) * SCALE / (axis.max - axis.min)
+}
+
+// The 32 bits `x` as a signed number.
+fn signed32(x: Int) -> Int {
+    if x >= 0x8000_0000 { x - 0x1_0000_0000 } else { x }
+}

@@ -617,7 +617,7 @@ fn api_of(file: &str, source: &Source, checked: &Checked) -> (Result<Api, Vec<Di
     };
     let module = source.own_files().skip(1).find(|path| same(path, file));
     let (checker, errors) = match checked {
-        Ok(checked) => (Some(&checked.checker), 0),
+        Ok(checked) => (Some(&*checked.checker), 0),
         Err(errors) => (None, errors.len()),
     };
     let found = source.api(module, checker).map_err(|wrong| wrong.diagnostics());
@@ -928,7 +928,8 @@ mod tests {
 
     /// The repository's own Squire files (not the test programs, which
     /// hold errors on purpose, or the prelude, which the language's own
-    /// tests check): every error, duplicate code included.
+    /// tests check, or those of crates/fuzz, whose tests add the modules that
+    /// they use and compile them): every error, duplicate code included.
     #[test]
     fn the_repository_checks_clean() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -940,6 +941,7 @@ mod tests {
             "lang/worlds",
             "lang/packages",
             "lang/src",
+            "crates/fuzz/programs",
         ];
         let skip = |path: &Path| skip.iter().any(|s| path == root.join(s));
         let files = lang::package::sources(&root, &skip).unwrap();

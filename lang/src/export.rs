@@ -248,6 +248,11 @@ struct Contract<'a> {
     /// What the interface that is being written calls types of others, where that is
     /// not their own name, as it has something of that name itself.
     renamed: HashMap<String, String>,
+    /// The types holding resources that a function is lent: what they hold
+    /// is borrowed in WIT, where one definition says that for all of them.
+    lent: BTreeSet<String>,
+    /// Those that a function is given or gives for good, each with one.
+    given: HashMap<String, String>,
 }
 
 impl<'a> Contract<'a> {
@@ -279,14 +284,54 @@ impl<'a> Contract<'a> {
                 _ => {}
             }
         }
-        Contract {
+        let mut contract = Contract {
             exports,
             used,
             types,
             fns,
             defined,
             renamed: HashMap::new(),
+            lent: BTreeSet::new(),
+            given: HashMap::new(),
+        };
+        contract.sort_types();
+        contract
+    }
+
+    /// Note which types its functions are lent, and which go for good.
+    fn sort_types(&mut self) {
+        let blocks = self.exports.interfaces.iter().filter(|block| block.generated());
+        for block in blocks {
+            let fns = block.fns.iter().map(|(f, _)| format!("{}.{f}", block.name));
+            let methods = block.methods.iter().map(|(ty, f, _)| format!("{ty}.{f}"));
+            for full in fns.chain(methods) {
+                let Some(def) = self.fns.get(full.as_str()) else {
+                    continue;
+                };
+                for p in &def.params {
+                    let Some(ty) = &p.ty else { continue };
+                    let held = self.holding(ty);
+                    match p.own {
+                        true => self.given.extend(held.map(|name| (name, full.clone()))),
+                        false => self.lent.extend(held),
+                    }
+                }
+                let held = def.ret.iter().flat_map(|ty| self.holding(ty)).collect::<Vec<_>>();
+                self.given
+                    .extend(held.into_iter().map(|name| (name, full.clone())));
+            }
         }
+    }
+
+    /// The exported types, but for the resources, that `ty` is or holds, and
+    /// that hold a resource themselves.
+    fn holding(&self, ty: &TypeExpr) -> impl Iterator<Item = String> + use<> {
+        let mut held: Vec<String> = self.reaches(ty).into_iter().collect();
+        held.retain(|name| {
+            let ty = TypeExpr::Named(name.as_str().into(), Vec::new());
+            self.resource(&ty).is_none() && self.holds_resource(&ty)
+        });
+        held.into_iter()
     }
 
     /// The interface that has the resource `name`, if it is not the file's own
@@ -389,8 +434,9 @@ impl<'a> Contract<'a> {
         }
     }
 
-    /// `ty` in WIT, for what `context` says.
-    fn wit_type(&self, ty: &TypeExpr, context: &str) -> Result<String, String> {
+    /// `ty` in WIT, for what `context` says. If a call `lends` it, so are the
+    /// resources in it.
+    fn wit_type(&self, ty: &TypeExpr, lends: bool, context: &str) -> Result<String, String> {
         let wrong = |why: &str| Err(format!("{context}: {why}"));
         match ty {
             TypeExpr::Fn(..) => wrong("a function value cannot cross a component boundary"),
@@ -400,7 +446,7 @@ impl<'a> Contract<'a> {
             TypeExpr::Tuple(parts) => {
                 let parts: Vec<String> = parts
                     .iter()
-                    .map(|t| self.wit_type(t, context))
+                    .map(|t| self.wit_type(t, lends, context))
                     .collect::<Result<_, _>>()?;
                 Ok(format!("tuple<{}>", parts.join(", ")))
             }
@@ -408,7 +454,7 @@ impl<'a> Contract<'a> {
                 let arg = |i: usize| -> Result<String, String> {
                     match args.get(i) {
                         Some(TypeExpr::Named(n, a)) if &**n == "Nil" && a.is_empty() => Ok("_".into()),
-                        Some(t) => self.wit_type(t, context),
+                        Some(t) => self.wit_type(t, lends, context),
                         None => Err(format!("{context}: {name} needs its type arguments")),
                     }
                 };
@@ -428,11 +474,11 @@ impl<'a> Contract<'a> {
                     ("Bytes", 0) => "list<u8>".into(),
                     ("Nil", 0) => return wrong("Nil is no value to pass: leave it out"),
                     ("List", 1) => {
-                        let item = self.wit_type(&args[0], context)?;
+                        let item = self.wit_type(&args[0], lends, context)?;
                         format!("list<{item}>")
                     }
                     ("Option", 1) => {
-                        let item = self.wit_type(&args[0], context)?;
+                        let item = self.wit_type(&args[0], lends, context)?;
                         format!("option<{item}>")
                     }
                     ("Result", 2) => match (arg(0)?.as_str(), arg(1)?.as_str()) {
@@ -461,7 +507,11 @@ impl<'a> Contract<'a> {
                         );
                     }
                     (name, 0) if self.types.contains_key(name) || self.used(name).is_some() => {
-                        self.type_name(name)?
+                        let here = self.type_name(name)?;
+                        match lends && self.resource(ty).is_some() && self.holds_resource(ty) {
+                            true => format!("borrow<{here}>"),
+                            false => here,
+                        }
                     }
                     (name, 0) if self.defined.contains(name) && name.contains('/') => {
                         let own = own_name(name);
@@ -518,12 +568,13 @@ impl<'a> Contract<'a> {
         out: &mut String,
         of: &str,
         fields: &[(Rc<str>, TypeExpr)],
+        lends: bool,
         indent: &str,
     ) -> Result<(), String> {
         for (field, ty) in fields {
             let member = format!("{of}.{field}");
             self.doc(out, &member, indent);
-            let ty = self.wit_type(ty, &member)?;
+            let ty = self.wit_type(ty, lends, &member)?;
             _ = writeln!(out, "{indent}{}: {ty},", wit_name(field)?);
         }
         Ok(())
@@ -550,6 +601,7 @@ impl<'a> Contract<'a> {
         }
         self.doc(out, name, indent);
         let member = |m: &str| format!("{name}.{m}");
+        let lends = self.lent.contains(name);
         let inner = format!("{indent}  ");
         let placed = |e: String| format!("line {}: {e}", def.pos.line);
         // The records of an enum's cases with named fields, after it.
@@ -561,7 +613,7 @@ impl<'a> Contract<'a> {
                     return Err(format!("record {name}: a WIT record needs a field"));
                 }
                 _ = writeln!(out, "{indent}record {} {{", type_wit_name(name)?);
-                self.fields(out, name, fields, &inner).map_err(placed)?;
+                self.fields(out, name, fields, lends, &inner).map_err(placed)?;
             }
             TypeBody::Enum(cases) => {
                 // WIT's cases have no named fields: a record holds them,
@@ -583,7 +635,7 @@ impl<'a> Contract<'a> {
                                 wit_name(case)?
                             );
                             _ = writeln!(records, "{indent}record {} {{", type_wit_name(&record)?);
-                            self.fields(&mut records, &member(case), fields, &inner)
+                            self.fields(&mut records, &member(case), fields, lends, &inner)
                                 .map_err(placed)?;
                             _ = writeln!(records, "{indent}}}");
                         }
@@ -603,7 +655,7 @@ impl<'a> Contract<'a> {
                     self.doc(out, &member(case), &inner);
                     match holds {
                         Holds::One(ty) => {
-                            let ty = self.wit_type(ty, &member(case)).map_err(placed)?;
+                            let ty = self.wit_type(ty, lends, &member(case)).map_err(placed)?;
                             _ = writeln!(out, "{inner}{}({ty}),", wit_name(case)?);
                         }
                         Holds::Fields(_) => {
@@ -720,7 +772,7 @@ impl<'a> Contract<'a> {
     }
 
     /// A function's WIT parameters (but `self`) and result (` -> ...`, or
-    /// nothing). A class or resource it lends is a `borrow`; one it takes
+    /// nothing). A class or resource it is lent is a `borrow`; one it takes
     /// (`own`) and one it returns, a handle of its own.
     fn signature(&self, def: &FnDef, full: &str, line: u32) -> Result<(String, String), String> {
         let at = |why: String| format!("line {line}: {full}: {why}");
@@ -740,9 +792,9 @@ impl<'a> Contract<'a> {
                     p.name
                 )));
             };
-            // What the function lends is a borrow; a resource it takes,
-            // or a list or option of them, it takes for good (`own`). A
-            // class is shared, so it is only ever lent.
+            // What the function is lent is a borrow, and so is a resource in
+            // a list or a record that it is lent; what it takes for good
+            // (`own`) is not. A class is shared, so it is only ever lent.
             let name = &p.name;
             let ty = match (self.resource(ty), p.own) {
                 (Some(_), true) if !self.holds_resource(ty) => {
@@ -756,20 +808,26 @@ impl<'a> Contract<'a> {
                     let stream = self.has_stream(ty, &mut BTreeSet::new());
                     // What writes a Stream keeps all it is passed.
                     let keeps = own && crate::ast::writes_stream(def).is_some();
-                    if !keeps && own != (stream || self.holds_resource(ty)) {
-                        return Err(at(match own {
-                            true => {
-                                format!("{name} is own, so it holds resources of this package's contracts")
-                            }
-                            false if stream => {
-                                format!("{name} is or holds a Stream, which a call gives away: mark it own")
-                            }
-                            false => format!(
-                                "{name} holds resources, which a call cannot lend inside another value: mark it own"
-                            ),
-                        }));
+                    let holds = stream || self.holds_resource(ty);
+                    if own && !holds && !keeps {
+                        return Err(at(format!(
+                            "{name} is own, so it holds resources of this package's contracts"
+                        )));
                     }
-                    self.wit_type(ty, &format!("line {line}: {full}'s {name}"))?
+                    if !own && stream {
+                        return Err(at(format!(
+                            "{name} is or holds a Stream, which a call gives away: mark it own"
+                        )));
+                    }
+                    let both = self
+                        .holding(ty)
+                        .find_map(|t| Some((self.given.get(&t)?, t)).filter(|(_, t)| self.lent.contains(t)));
+                    if let Some((other, held)) = both.filter(|_| !own) {
+                        return Err(at(format!(
+                            "{name} lends the resources in a {held}, and {other} gives them away in one: a type of a contract does only one of these, so mark {name} own, or define another type"
+                        )));
+                    }
+                    self.wit_type(ty, !own, &format!("line {line}: {full}'s {name}"))?
                 }
             };
             params.push(format!("{}: {ty}", wit_name(&p.name)?));
@@ -779,7 +837,7 @@ impl<'a> Contract<'a> {
             Some(TypeExpr::Named(n, a)) if &**n == "Nil" && a.is_empty() => String::new(),
             Some(ty) => format!(
                 " -> {}",
-                self.wit_type(ty, &format!("line {line}: {full}'s result"))?
+                self.wit_type(ty, false, &format!("line {line}: {full}'s result"))?
             ),
         };
         Ok((params.join(", "), result))

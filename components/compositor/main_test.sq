@@ -1,0 +1,362 @@
+// Tests of the compositor, through what apps call and the devices it reads.
+use squire:gfx/Display
+use squire:input/{Keyboard, Pointer}
+use squire:paint/Paint
+use @/screen/Size
+
+// A screen whose sides are a whole number of the pointer's steps, so each
+// pixel has a pointer position: 65535 = 51 × 1285 = 85 × 771.
+const WIDE = 1286
+const HIGH = 772
+
+fake Display {
+    var display_works = true
+    // Each rectangle drawn.
+    var drawn: List<Box> = []
+
+    fn size() -> Result<Display.Dimensions, Str> { Ok(Display.Dimensions { width: u32(WIDE), height: u32(HIGH) }) }
+
+    fn draw(area: Display.Area, pixels: Memory.SharedBuffer) -> Result<Nil, Str> {
+        if !display_works { return Err("it went") }
+        let b = Box { x: int(area.x), y: int(area.y), w: int(area.width), h: int(area.height) }
+        assert(int(pixels.size()) >= b.w * b.h * 4, "room for {b}")
+        drawn.push(b)
+        Ok(nil)
+    }
+}
+
+// Text is 8 pixels a character, and 4 more than its size high.
+fake Paint {
+    var paint_works = true
+    // The images of the last draw: their places, and the first byte of each.
+    var images: List<(Paint.Rect, U8)> = []
+
+    fn measure(text: Str, font: Paint.Font) -> Result<Paint.TextSize, Str> {
+        Ok(Paint.TextSize { width: s32(8 * text.char_len()), height: s32(int(font.size) + 4) })
+    }
+
+    fn draw(area: Rect, shapes: List<Shape>, into: Memory.SharedBuffer) -> Result<Nil, Str> {
+        if !paint_works { return Err("it trapped") }
+        assert(int(into.size()) >= int(area.width) * int(area.height) * 4, "room for {area}")
+        images = []
+        for shape in shapes {
+            match shape {
+                .Image { place, pixels } => {
+                    assert_eq(pixels.size(), u32(int(place.width) * int(place.height) * 4))
+                    images.push((place, pixels.read(offset: u32(0), len: u32(1))[0]))
+                }
+                _ => {}
+            }
+        }
+        Ok(nil)
+    }
+}
+
+fake Memory {
+    var memory_left = 1 << 30
+    // How many buffers that `allocate` made are there.
+    var allocated = 0
+
+    resource SharedBuffer { var bytes: Bytes, allocated: Bool }
+
+    fn allocate(size: U32) -> Result<SharedBuffer, Str> {
+        if int(size) > memory_left { return Err("no room") }
+        allocated += 1
+        Ok(SharedBuffer { bytes: bytes([0].repeat(int(size))), allocated: true })
+    }
+
+    fn SharedBuffer.drop(self) {
+        if self.allocated { allocated -= 1 }
+    }
+
+    fn SharedBuffer.size(self) -> U32 { u32(self.bytes.len()) }
+
+    fn SharedBuffer.read(self, offset: U32, len: U32) -> Bytes { self.bytes[int(offset)..int(offset) + int(len)] }
+
+    fn SharedBuffer.write(self, offset: U32, bytes: Bytes) {
+        self.bytes = self.bytes[0..int(offset)] + bytes + self.bytes[int(offset) + bytes.len()..self.bytes.len()]
+    }
+}
+
+// A buffer of `size` bytes, each `shade`.
+fn buffer(size: Int, shade: Int = 0) -> Memory.SharedBuffer { Memory.SharedBuffer { bytes: bytes([u8(shade)].repeat(size)), allocated: false } }
+
+// How many canvases have a copy of what was painted on them: the buffers the
+// compositor made, but the one it draws into.
+fn painted_canvases() -> Int { allocated - 1 }
+
+// Devices that hand out what is `coming`, a batch a read.
+fake Keyboard {
+    var keys_coming: List<List<Keyboard.KeyEvent>> = []
+
+    fn read(_timeout_ns: U64) -> Result<List<Keyboard.KeyEvent>, Str> {
+        await yield_now()
+        if keys_coming.len() == 0 { Ok([]) } else { Ok(keys_coming.pop_first()) }
+    }
+}
+
+fake Pointer {
+    var pointer_works = true
+    var moves: List<List<Pointer.PointerEvent>> = []
+
+    fn read(_timeout_ns: U64) -> Result<List<Pointer.PointerEvent>, Str> {
+        if !pointer_works { return Err("it went") }
+        await yield_now()
+        if moves.len() == 0 { Ok([]) } else { Ok(moves.pop_first()) }
+    }
+}
+
+// Time goes by in turns of the other tasks: long enough for the devices
+// to be read a few times.
+fake Timer {
+    fn wait_for(_ns: U64) {
+        for _ in 0..50 { await yield_now() }
+    }
+}
+
+/// The pointer at `spot`, as the tablet says it.
+fn pointer_at(spot: Spot) -> Pointer.PointerEvent {
+    Pointer.PointerEvent { x: u16(spot.at.x * 51), y: u16(spot.at.y * 85), buttons: u8(spot.buttons) }
+}
+
+/// The middle of the node at `place` in the bottom window, on the screen.
+fn middle(place: Int) -> Spot {
+    let win = windows[0]
+    let r = win.tree.nodes[place].place
+    Spot { at: Point { x: win.corner.x + r.x + r.w / 2, y: win.corner.y + r.y + r.h / 2 }, buttons: 0 }
+}
+
+fn pressed(s: Spot) -> Spot { Spot { buttons: 1, ..s } }
+
+fn moved_by(s: Spot, dx: Int) -> Spot { Spot { at: Point { x: s.at.x + dx, y: s.at.y }, ..s } }
+
+fn node(id: Int, parent: Option<Int>, kind: Windows.Kind) -> Windows.Node {
+    Windows.Node { id: u32(id), parent: parent.map(fn(p) { u32(p) }), kind }
+}
+
+/// A window with a button (7), a text field (5) and a canvas (3) of
+/// 100x50, in a column.
+fn controls() -> Result<Windows.Window, Str> {
+    let window = Windows.open("Controls")?
+    window.show([
+        node(0, None, .Column),
+        node(1, Some(0), .Row),
+        node(7, Some(1), .Button("Go")),
+        node(8, Some(1), .Text("a label")),
+        node(5, Some(0), .TextField("hi")),
+        node(3, Some(0), .Canvas(Windows.Size { width: u32(100), height: u32(50) })),
+        node(9, Some(0), .TextField("")),
+    ])?
+    Ok(window)
+}
+
+/// A key `code` going down then up.
+fn tap(code: Int) -> List<Keyboard.KeyEvent> {
+    [Keyboard.KeyEvent { code: u16(code), value: u8(1) }, Keyboard.KeyEvent { code: u16(code), value: u8(0) }]
+}
+
+test "the whole screen is drawn first, in bands" {
+    assert_eq(size, Size { width: WIDE, height: HIGH })
+    flush()
+    // A megabyte at most a band.
+    let rows = 1024 * 1024 / (WIDE * 4)
+    assert_eq(drawn[0], Box { x: 0, y: 0, w: WIDE, h: rows })
+    assert_eq(drawn.iter().map(fn(b) { b.h }).sum(), HIGH)
+}
+
+test "windows open in the free quarters of the screen, then step from the top one" {
+    var opened = []
+    for n in 0..MAX_WINDOWS {
+        opened.push(Windows.open("Window {n}")?)
+    }
+    let corners = windows.iter().map(fn(w) { (w.corner.x, w.corner.y) }).to_list()
+    assert_eq(corners[0..4], [(24, 24), (WIDE / 2 + 24, 24), (24, HIGH / 2 + 24), (WIDE / 2 + 24, HIGH / 2 + 24)])
+    assert_eq(corners[4], ((WIDE / 2 + 24 + 32) % (WIDE / 2), (HIGH / 2 + 24 + 32) % (HIGH / 2)))
+    assert_eq(Windows.open("one more").map(fn(_) { nil }), Err("there are 16 windows already"))
+    assert_eq(Windows.open("a".repeat(MAX_TITLE + 1)).map(fn(_) { nil }), Err("a title is at most 200 bytes"))
+}
+
+test "a click on a button is an event for its app" {
+    let _reading = start run([])
+    let window = controls()?
+    let go = middle(2)
+    moves = [[pointer_at(go), pointer_at(pressed(go))], [pointer_at(go)]]
+    // It waits for the button to go up.
+    assert_eq(await window.next_events(u64(1000))?, [.Clicked(u32(7))])
+    assert_eq(windows[0].pressed, None)
+}
+
+test "a press that leaves the button before it goes up is no click" {
+    let _reading = start run([])
+    let window = controls()?
+    let go = middle(2)
+    moves = [[pointer_at(pressed(go)), pointer_at(pressed(moved_by(go, dx: 200))), pointer_at(moved_by(go, dx: 200))]]
+    assert_eq(await window.next_events(u64(1000))?, [])
+}
+
+test "the pointer over a canvas, and held after a press on it" {
+    let _reading = start run([])
+    let window = controls()?
+    let canvas = middle(5)
+    moves = [[
+        pointer_at(canvas),
+        pointer_at(pressed(canvas)),
+        pointer_at(pressed(moved_by(canvas, dx: 10))),
+        pointer_at(pressed(moved_by(canvas, dx: 20))),
+        pointer_at(pressed(moved_by(canvas, dx: 400))),
+        pointer_at(moved_by(canvas, dx: 400)),
+        pointer_at(moved_by(canvas, dx: 500)),
+    ]]
+    let at = fn(x: Int, buttons: Int) -> Windows.Event { .Pointer { id: u32(3), x: s32(x), y: s32(25), buttons: u32(buttons) } }
+    // A move with the same buttons as the two before it takes the last one's place.
+    assert_eq(await window.next_events(u64(1000))?, [at(50, 0), at(50, 1), at(450, 1), at(450, 0)])
+}
+
+test "a painted canvas must be the canvas's size" {
+    let window = controls()?
+    window.paint(u32(3), buffer(100 * 50 * 4))?
+    assert_eq(window.paint(u32(3), buffer(10)), Err("canvas 3 is 100x50, which takes 20000 bytes, not 10"))
+    assert_eq(window.paint(u32(7), buffer(10)), Err("node 7 is not a canvas in the window"))
+    assert_eq(window.paint(u32(70), buffer(10)), Err("node 70 is not a canvas in the window"))
+}
+
+// Where the top window's canvas `id` is on the screen.
+fn canvas_on_screen(id: Int) -> Paint.Rect {
+    let win = windows[windows.len() - 1]
+    let b = win.tree.nodes[win.tree.place_of(id).expect("a canvas")].place.moved(win.corner)
+    Paint.Rect { x: s32(b.x), y: s32(b.y), width: s32(b.w), height: s32(b.h) }
+}
+
+test "paint is lent a copy of what was painted on a canvas, until the canvas goes" {
+    let window = controls()?
+    let image = canvas_on_screen(3)
+    window.paint(u32(3), buffer(100 * 50 * 4, shade: 7))?
+    assert_eq(images, [(image, u8(7))])
+    // Painted again, the copy changes, and is drawn where it changed.
+    window.paint(u32(3), buffer(100 * 50 * 4, shade: 9))?
+    assert_eq(images, [(image, u8(9))])
+    assert_eq(painted_canvases(), 1)
+    // It stays while the app shows a tree with the same canvas.
+    window.show([node(0, None, .Column), node(3, Some(0), .Canvas(Windows.Size { width: u32(100), height: u32(50) }))])?
+    flush()
+    assert_eq(images, [(canvas_on_screen(3), u8(9))])
+    // And goes with one of another size, which is white until painted.
+    window.show([node(0, None, .Column), node(3, Some(0), .Canvas(Windows.Size { width: u32(10), height: u32(5) }))])?
+    flush()
+    assert_eq((images, painted_canvases()), ([], 0))
+    window.paint(u32(3), buffer(10 * 5 * 4, shade: 1))?
+    assert_eq(painted_canvases(), 1)
+    // Or with the window.
+    close(windows[0].id)
+    assert_eq(painted_canvases(), 0)
+}
+
+test "a canvas with no memory for its copy stays as it was" {
+    let window = controls()?
+    memory_left = 100
+    assert_eq(window.paint(u32(3), buffer(100 * 50 * 4)), Err("no memory for canvas 3: no room"))
+    memory_left = 1 << 30
+    assert_eq((images, painted_canvases()), ([], 0))
+}
+
+test "typing goes into the field clicked, and tab goes to the next" {
+    let _reading = start run([])
+    let window = controls()?
+    let field = middle(4)
+    moves = [[pointer_at(pressed(field)), pointer_at(field)]]
+    // Shift and a, backspace twice, then tab and b.
+    keys_coming = [[Keyboard.KeyEvent { code: u16(42), value: u8(1) }] + tap(30) + [Keyboard.KeyEvent { code: u16(42), value: u8(0) }] + tap(14) + tap(14) + tap(15) + tap(48)]
+    assert_eq(await window.next_events(u64(1000))?, [
+        .Changed { id: u32(5), text: "hiA" },
+        .Changed { id: u32(5), text: "hi" },
+        .Changed { id: u32(5), text: "h" },
+        .Changed { id: u32(9), text: "b" },
+    ])
+    assert_eq(windows[0].focus, Some(6))
+    // Tab goes round to the first field.
+    keys_coming = [tap(15)]
+    let _ = await window.next_events(u64(1000))?
+    assert_eq(windows[0].focus, Some(4))
+}
+
+test "keys with no field to type into do nothing" {
+    let _reading = start run([])
+    keys_coming = [tap(30)]
+    let window = Windows.open("Empty")?
+    let _ = await window.next_events(u64(1000))?
+    keys_coming = [tap(30), tap(15)]
+    assert_eq(await window.next_events(u64(1000))?, [])
+    let full = controls()?
+    // No field has the keyboard yet.
+    keys_coming = [tap(30), tap(14)]
+    assert_eq(await full.next_events(u64(1000))?, [])
+}
+
+test "a window dragged by its title bar moves, and a click raises a window" {
+    let _reading = start run([])
+    let first = controls()?
+    let second = Windows.open("Second")?
+    let title = Spot { at: Point { x: windows[0].corner.x + 50, y: windows[0].corner.y + 10 }, buttons: 0 }
+    moves = [[pointer_at(pressed(title)), pointer_at(pressed(moved_by(title, dx: 100))), pointer_at(moved_by(title, dx: 100))]]
+    let _ = await second.next_events(u64(1000))?
+    // The first window is on top now, 100 pixels to the right.
+    assert_eq(windows.iter().map(fn(w) { w.title }).to_list(), ["Second", "Controls"])
+    assert_eq(windows[1].corner, Point { x: 124, y: 24 })
+    let _ = await first.next_events(u64(1000))?
+}
+
+test "a closed window's place is drawn again, and its calls are errors" {
+    let _reading = start run([])
+    let first = controls()?
+    let second = Windows.open("Second")?
+    let id = windows[1].id
+    dragging = Some(Drag { id, grip: Point { x: 0, y: 0 } })
+    close(id)
+    assert_eq(windows.len(), 1)
+    assert_eq(dragging, None)
+    assert_eq(second.show([node(0, None, .Column)]), Err("the window is closed"))
+    assert_eq(await second.next_events(u64(1000)), Err("the window is closed"))
+    close(id)
+    let _ = await first.next_events(u64(1000))?
+}
+
+test "a tree the layout refuses is an error, and the window keeps its tree" {
+    let window = controls()?
+    assert_eq(window.show([node(0, None, .Column), node(0, Some(0), .Row)]), Err("two nodes have the id 0"))
+    assert_eq(windows[0].tree.nodes.len(), 7)
+}
+
+test "a device that fails is no app's error: its windows wait for the next one" {
+    let _reading = start run([])
+    let window = controls()?
+    pointer_works = false
+    assert_eq(await window.next_events(u64(1000)), Ok([]))
+    pointer_works = true
+}
+
+test "a window opens and changes when drawing fails, and is drawn whole later" {
+    let window = controls()?
+    display_works = false
+    let other = Windows.open("Second")?
+    window.show([node(0, None, .Column)])?
+    paint_works = false
+    display_works = true
+    window.show([node(0, None, .Column), node(1, Some(0), .Text("hi"))])?
+    assert_eq(windows.len(), 2)
+    paint_works = true
+    drawn = []
+    flush()
+    assert_eq(drawn.iter().map(fn(b) { b.w * b.h }).sum(), WIDE * HIGH)
+    let _ = other
+}
+
+test "calls that wait together each get their own window's events" {
+    let _reading = start run([])
+    let first = controls()?
+    let second = Windows.open("Second")?
+    let go = middle(2)
+    moves = [[], [pointer_at(pressed(go)), pointer_at(go)]]
+    let waiting = start second.next_events(u64(1000))
+    assert_eq(await first.next_events(u64(1000))?, [.Clicked(u32(7))])
+    assert_eq(await waiting.result(), Ok([]))
+}

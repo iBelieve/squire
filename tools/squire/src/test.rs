@@ -237,7 +237,7 @@ fn test_file(
 ) -> Result<(), String> {
     let source = Source::load(path)?;
     let in_file = |e: String| format!("{}: {e}", path.display());
-    let checked = match checked_source(&source, &options.wit, false).map_err(in_file)? {
+    let mut checked = match checked_source(&source, &options.wit, false).map_err(in_file)? {
         Ok(checked) => checked,
         Err(errors) => {
             totals.broken += 1;
@@ -245,7 +245,10 @@ fn test_file(
             return Ok(());
         }
     };
-    let suite = suite(&source, &options.wit).map_err(in_file)?;
+    let suite = match checked.suite() {
+        Some(suite) => suite,
+        None => suite(&source, &options.wit).map_err(in_file)?,
+    };
     let chosen: Vec<usize> = suite
         .tests()
         .enumerate()

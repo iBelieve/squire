@@ -169,6 +169,7 @@ pub fn Expr.code(self, depth: Int) -> Str {
         .Str(s) => in_quotes(s),
         .List(items) => "[{all_code(items, depth)}]",
         .Var(name) | .Argument(name) => short(name.means),
+        .TypeOf(ty) => ty.code(short),
         .Case(case) => case.shown(),
         .Negative(value) => "-{value.base(depth)}",
         .Not(value) => "!{value.base(depth)}",

@@ -42,7 +42,7 @@ pub fn Machine.keep(self, frame: Frame, owner: Owner) -> Result<Nil, Str> {
         .Lend(at) => { frame.places[at] = frame.places[at].seen().lent() }
         .Drop(places) => {
             var first: Result<Nil, Str> = Ok(nil)
-            for at in places.rev() {
+            for at in places.all.rev() {
                 let value = replace(frame.places[at], .Nil)
                 first = earlier(first, then: self.drop_value(value))
             }
@@ -355,7 +355,11 @@ pub fn Machine.next(self, frame: Frame, over: Value, to: Int, done: Place) -> Re
     }
     walk.at += 1
     frame.places[to] = match walk.of {
-        .List(listed) => walk.was.unwrap_or(listed).at(if walk.backwards { walk.count - 1 - at } else { at }),
+        .List(listed) => {
+            let item = walk.was.unwrap_or(listed).at(if walk.backwards { walk.count - 1 - at } else { at })
+            // An item may be a loan, which stays the list's.
+            if listed.owns { item.seen() } else { item }
+        }
         .Text(text) => {
             let ch = text.char_at_byte(at)
             walk.at = at + utf8_size(ch)
@@ -478,6 +482,14 @@ fn Machine.let_go(self, value: Value) {
             }
         },
         .Case { holds: .One(inner), .. } => if inner.owns() { self.let_go(inner) },
+        // Of what is in a list, only what others lent to it is theirs.
+        .List(listed) => if listed.owns {
+            for item in listed.of.all {
+                if item.has_loan() {
+                    self.let_go(item)
+                }
+            }
+        },
         _ => {}
     }
 }

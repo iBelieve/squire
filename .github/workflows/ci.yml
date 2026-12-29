@@ -195,6 +195,12 @@ jobs:
         with:
           manifest-path: Cargo.toml
           command: check
+      # It does not look at the crates of our Wasmtime fork.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: security problems of Wasmtime
+        run: tools/fork-advisories.sh
 
   shellcheck:
     name: shellcheck

@@ -14,7 +14,7 @@ use @/walk/{in_arms, stmts, uses_name}
 /// a field, a global or a lent variable. Otherwise it takes the value.
 fn Gen.lends(self, expr: Expr) -> Bool {
     match expr.runs() {
-        .Var(name) | .Argument(name) => match self.lookup(name.means) { Some(.Local(local)) => self.lent.contains(local), _ => true },
+        .Var(name) | .Argument(name) => match self.lookup(name.means) { Some(.Local(local)) => self.lent.contains(local) || self.loans.contains(local), _ => true },
         _ => expr.stays(),
     }
 }

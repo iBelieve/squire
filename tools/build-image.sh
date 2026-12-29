@@ -69,6 +69,7 @@ mkdir -p "$(dirname "$out")"
 # the folder decides what a component may use (tools/wiring/main.sq).
 components=(
     rogue-driver=system/tests/rogue-driver.wasm
+    rogue-gpu=system/tests/rogue-gpu.wasm
 )
 
 # The TypeScript apps (tools/js/build.mjs): path in the image, world, main
@@ -143,6 +144,11 @@ squire_files=(
     services/ssh/sftp.wasm=components/sftp
     services/ssh/ssh.wasm=components/ssh
     services/terminal/terminal.wasm=system/terminal.sq
+    services/graphics/drivers/virtio-gpu.wasm=drivers/virtio-gpu.sq
+    services/graphics/drivers/virtio-input.wasm=drivers/virtio-input.sq
+    services/graphics/compositor.wasm=components/compositor
+    services/sketch/sketch.wasm=apps/sketch.sq
+    services/counter/counter.wasm=apps/counter.sq
 )
 for file in "${squire_files[@]}"; do
     files+=("${file%%=*}=$root/${file#*=}")

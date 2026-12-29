@@ -111,3 +111,21 @@ test "unify is given only unknowns of its own" {
     let waiting = Ty.Fn { params: [], ret: .Nil, eff: .Node(0) }
     assert_eq((known.knows(pure_fn), known.knows(waiting)), (true, false))
 }
+
+test "a copy gives back functions that suspend if those of its function do" {
+    let known = Unknowns.new()
+    let effects = known.effects
+    // fn plain(f: fn()) -> fn(), and a copy, whose code gives back f.
+    let passed = fn(n: Int) { Ty.Fn { params: [], ret: .Nil, eff: .Node(n) } }
+    let (f, back, own_node) = (effects.labelled("plain", 0), effects.fresh(), effects.fresh())
+    let plain = Ty.Fn { params: [passed(f)], ret: passed(back), eff: .Node(own_node) }
+    effects.define("plain", Provisional { params: [f], own_node })
+    let (g, given, copy_node) = (effects.labelled("plain for Int", 0), effects.fresh(), effects.fresh())
+    let copy = Ty.Fn { params: [passed(g)], ret: passed(given), eff: .Node(copy_node) }
+    effects.define("plain for Int", Provisional { params: [g], own_node: copy_node })
+    known.as_one(original: ("plain", plain), copy: ("plain for Int", copy))
+    effects.union(a: given, with: g)
+    effects.solve().map_err(fn(e) { e.0 })?
+    assert_eq(known.generalize("plain", plain), known.generalize("plain for Int", copy))
+    assert_eq(effects.settled(back, labels: true), .Params([0]))
+}

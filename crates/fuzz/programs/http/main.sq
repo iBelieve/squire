@@ -1,0 +1,38 @@
+// A server's response, which can come cut anywhere: whatever it is, all of it at
+// once has to come to the same as its parts.
+use @/feed/Feed
+use http/{ResponseReader, Url}
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    let feed = Feed(args[0])
+    let method = ["GET", "HEAD", "POST"][feed.byte() % 3]
+    let size = feed.byte() + 1
+    let sent = feed.rest()
+    let whole = read(method, [sent])
+    assert_eq(read(method, sent.chunks(size).to_list()), whole)
+    if let Some(text) = sent.utf8() and let Ok(url) = Url.parse(text) {
+        assert(url.port > 0, "the port of {text}")
+    }
+    Ok(nil)
+}
+
+/// What comes of a response in these parts, as text.
+fn read(method: Str, parts: List<Bytes>) -> Str {
+    let reader = ResponseReader(method)
+    var body = bytes(0)
+    for part in parts {
+        let result = reader.add(Some(part))
+        body.push_bytes(reader.take())
+        if result is Err(_) { return "an error after {body.len()} bytes" }
+        // The caller stops there.
+        if reader.is_done() { return shown(reader, body) }
+    }
+    if reader.add(None) is Err(_) { return "an error at the end after {body.len()} bytes" }
+    body.push_bytes(reader.take())
+    shown(reader, body)
+}
+
+fn shown(reader: ResponseReader, body: Bytes) -> Str {
+    let Some(head) = reader.head() else { return "no head" }
+    "{head.status} {head.reason} {head.headers} {reader.stays_open_for()} {body.hex()}"
+}

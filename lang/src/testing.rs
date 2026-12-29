@@ -111,14 +111,15 @@ use crate::check::Checker;
 use crate::diag::Diagnostic;
 use crate::front::wire::{Findings, Making, Risk, Tried};
 use crate::module::{Descriptor, FuncKind, type_name};
-use crate::package::Source;
+use crate::package::{Faked, Source};
 use std::collections::HashSet;
+use std::rc::Rc;
 
 /// The tests of a file or a package (not its libraries', which are run
 /// with the library), checked.
 pub struct Suite {
     source: Source,
-    checker: Checker,
+    checker: Rc<Checker>,
     /// The prelude, the code for a world's imports if it has one, and the
     /// file.
     blocks: Vec<Block>,
@@ -217,12 +218,31 @@ pub fn world_proofs(desc: &Descriptor) -> Result<Findings, String> {
     crate::compile::prove(&checked.checker, &desc.called_by_glue(), true)
 }
 
+/// Code that was checked with its tests ([`crate::diag::Checked`]).
+pub(crate) struct TestCode {
+    pub source: Source,
+    /// As a [`Suite`] has them.
+    pub blocks: Vec<Block>,
+    /// For a world's file: what that is, and its fakes.
+    pub world: Option<(Descriptor, Vec<Faked>)>,
+}
+
+impl TestCode {
+    /// Its tests, with what checked it.
+    pub fn suite(self, checker: Rc<Checker>) -> Suite {
+        match self.world {
+            Some((desc, fakes)) => Suite::in_world(&desc, &fakes, checker, self.blocks),
+            None => Suite::new(&self.source, checker, self.blocks),
+        }
+    }
+}
+
 impl Suite {
     /// The tests of a program or a library.
     pub fn of_program(source: &Source) -> Result<Suite, String> {
         let source = source.for_tests();
         let (checker, blocks) = program(&source)?;
-        Ok(Suite::new(&source, checker, blocks))
+        Ok(Suite::new(&source, Rc::new(checker), blocks))
     }
 
     /// The tests of a world's file.
@@ -230,6 +250,16 @@ impl Suite {
         desc.source = desc.source.for_tests();
         let checked = crate::module::check_world(&desc).map_err(|e| desc.source.locate(e))?;
         let fakes = &checked.read.faked.fakes;
+        Ok(Suite::in_world(
+            &desc,
+            fakes,
+            Rc::new(checked.checker),
+            checked.blocks,
+        ))
+    }
+
+    /// The tests of the file of `desc`, whose fakes are `fakes`, checked.
+    fn in_world(desc: &Descriptor, fakes: &[Faked], checker: Rc<Checker>, blocks: Vec<Block>) -> Suite {
         let errors: Vec<String> = desc
             .imports
             .iter()
@@ -251,16 +281,16 @@ impl Suite {
             .exports
             .iter()
             .filter(|f| !matches!(f.kind, FuncKind::Drop(_)));
-        let suite = Suite::new(&desc.source, checked.checker, checked.blocks);
-        Ok(Suite {
-            making: crate::compile::given::tests(&suite.tests, Some(&desc), &errors),
+        let suite = Suite::new(&desc.source, checker, blocks);
+        Suite {
+            making: crate::compile::given::tests(&suite.tests, Some(desc), &errors),
             unavailable: errors,
             exports: exports.map(|f| desc.export_name(f)).collect(),
             ..suite
-        })
+        }
     }
 
-    fn new(source: &Source, checker: Checker, blocks: Vec<Block>) -> Suite {
+    fn new(source: &Source, checker: Rc<Checker>, blocks: Vec<Block>) -> Suite {
         let file = blocks.last().expect("the file");
         let mut tests: Vec<usize> = (0..file.stmts.len())
             .filter(|&i| {

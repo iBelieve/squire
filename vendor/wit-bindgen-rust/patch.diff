@@ -1,0 +1,20 @@
+--- a/src/bindgen.rs
++++ b/src/bindgen.rs
+@@ -412,11 +412,14 @@
+                     )
+                 } else {
+                     let tmp = format!("handle{}", self.tmp());
+-                    self.handle_decls.push(format!("let {tmp};"));
++                    let (vec, boxed) = (self.r#gen.path_to_vec(), self.r#gen.path_to_box());
++                    self.handle_decls.push(format!("let {tmp} = ::core::cell::RefCell::new({vec}::new());"));
+                     format!(
+                         "{{\n
+-                            {tmp} = {name}::from_handle({op} as u32);
+-                            &{tmp}
++                            let one = {boxed}::new({name}::from_handle({op} as u32));
++                            let at: *const {name} = &*one;
++                            {tmp}.borrow_mut().push(one);
++                            &*at
+                         }}"
+                     )
+                 };

@@ -46,6 +46,8 @@ pub class Local {
     var lent_from: Option<List<Place>>,
     /// Whether a function lent it: it could be anything in those.
     var by_call: Bool,
+    /// Whether what it was lent is all that is there, and not some part of it.
+    var is_whole: Bool,
     /// Whether code reads it: a local nothing reads is an error.
     var is_used: Bool,
     /// Whether code changes it (assigns it, or changes the list or Bytes in it):
@@ -90,6 +92,7 @@ pub fn Local.new(ty: Ty, kind: Kind, at: Pos) -> Local {
         is_lent: false,
         lent_from: None,
         by_call: false,
+        is_whole: false,
         is_used: false,
         is_changed: false,
         is_owned: false,
@@ -226,6 +229,7 @@ pub fn Checker.close_scope(self, is_checked: Bool) {
     }
     let _ = self.scopes.pop()
     self.moved.close(depth)
+    self.end_kept_loans(depth)
     self.forget_names(depth)
 }
 
@@ -327,6 +331,11 @@ pub fn Checker.scheme_of(self, name: Str) -> Option<Scheme> {
     if let Some((_, local)) = self.local(name) {
         return Some(mono(local.ty))
     }
+    self.global_scheme(name)
+}
+
+/// The type of the global `name`, whatever locals there are, for a use of it.
+pub fn Checker.global_scheme(self, name: Str) -> Option<Scheme> {
     let global = self.known.globals.get(name)?
     // Code outside functions runs once, now: only functions read the global again
     // later.

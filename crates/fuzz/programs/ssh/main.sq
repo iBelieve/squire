@@ -1,0 +1,101 @@
+// A client that says what the input does. The first byte says how far all is well
+// before that:
+//
+//  0  not at all: the input is what comes over the network
+//  1  there are keys, and nobody is logged in
+//  2  somebody is, with a channel
+//
+// In the last two, the rest is messages, and what the shells do meanwhile.
+use @/client/{Client, toy_config, toy_crypto}
+use @/feed/Feed
+use @/kinds/{OPEN, REQUEST}
+use @/packets/Cipher
+use @/session/Session
+use @/wire/{bool, number, text}
+
+/// The most that may wait to be sent: a few packets more than `MAX_UNSENT`, and a
+/// last word.
+const MOST_SENT = 200_000
+
+/// The most messages that one client says: each costs a while here.
+const MOST_MESSAGES = 200
+
+fn run(args: List<Str>) -> Result<Nil, Str> {
+    let feed = Feed(args[0])
+    let how = feed.byte()
+    let cipher = Cipher.cases()[how / 4 % 3]
+    match how % 4 {
+        0 => {
+            let session = Session(toy_config(), toy_crypto())
+            let size = how / 4 + 1
+            for part in feed.rest().chunks(size) {
+                let is_good = session.take_in(part) is Ok(_)
+                look_at(session)
+                if !is_good { break }
+            }
+            assert(session.user is None, "logged in without a key")
+        }
+        1 => {
+            let client = Client()
+            client.exchange(.Curve, cipher)?
+            talk(client, feed, is_quiet: how >= 128)
+            assert(client.session.user is None, "logged in without a key")
+        }
+        _ => {
+            let client = Client.logged_in(way: .Curve, cipher)?
+            client.say(OPEN, text("session") + number(5) + number(1 << 20) + number(1 << 15))?
+            if how >= 64 { client.say(REQUEST, number(0) + text("shell") + bool(true))? }
+            talk(client, feed, is_quiet: how >= 128)
+        }
+    }
+    Ok(nil)
+}
+
+/// Do what the input says, until the session is over. A client that `is_quiet` takes
+/// nothing of what the server sends.
+fn talk(client: Client, feed: Feed, is_quiet: Bool) {
+    let session = client.session
+    let shown = bytes(500)
+    var said = 0
+    while !feed.is_over() {
+        // The server takes no more from a client that takes nothing.
+        if session.is_full() { let _ = session.take_outgoing() }
+        let kind = feed.byte()
+        match kind {
+            // The shells: not from the network.
+            200..=209 => session.channels.show(kind - 200, shown),
+            210..=219 => session.channels.finish(number: kind - 210, status: 0),
+            220..=229 => { let _ = session.channels.take_input(kind - 220) }
+            _ => {
+                let is_known = kind < 128
+                let part = feed.part()
+                let count = if is_known { 1 } else { feed.byte() % 16 + 1 }
+                for _ in 0..count {
+                    if session.is_full() || said >= MOST_MESSAGES { break }
+                    said += 1
+                    if client.say(kind % 128, part) is Err(_) {
+                        assert(session.is_over, "it goes on after an error")
+                        return nil
+                    }
+                }
+            }
+        }
+        for (channel, _) in session.channels.take_requests() {
+            assert(session.user is Some(_), "a shell without a login")
+            assert(!session.is_closed(channel) || session.channels.unshown(channel) == 0, "a closed channel shows something")
+        }
+        if !is_quiet { look_at(session) }
+    }
+}
+
+/// Take what the server sends.
+fn look_at(session: Session) {
+    var count = 0
+    while session.has_outgoing() {
+        let sent = session.take_outgoing()
+        assert(sent.len() < MOST_SENT, "{sent.len()} bytes to send at once")
+        // `main.sq` asks again as long as there is something.
+        count += 1
+        assert(count < 1000 && (sent.len() > 0 || !session.has_outgoing()), "it has something to send, but does not")
+    }
+}

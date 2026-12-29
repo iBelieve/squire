@@ -1,0 +1,167 @@
+// Tests of virtio-gpu.sq.
+
+// Request types, as the requests' records have them.
+const GET_DISPLAY_INFO = 0x0100
+const RESOURCE_CREATE_2D = 0x0101
+const SET_SCANOUT = 0x0103
+const RESOURCE_FLUSH = 0x0104
+const TRANSFER_TO_HOST_2D = 0x0105
+
+// A GPU with one screen, which answers each request as the driver waits for
+// it. It keeps the requests it got, and fails the one of type `fails`.
+fake Device {
+    var width = 64
+    var height = 48
+    var enabled = 1
+    var fails = 0
+    var requests: List<Bytes> = []
+
+    fn start(_features: U64, queue_sizes: List<U16>) -> Result<List<Virtqueue.Queue>, Str> {
+        assert_eq(queue_sizes, [QUEUE_SIZE])
+        Ok([Virtqueue.Queue { chain: [] }])
+    }
+}
+
+fake Virtqueue {
+    resource Queue { var chain: List<Part> }
+
+    fn Queue.submit(self, own chain: List<Part>) -> U32 {
+        self.chain = chain
+        u32(1)
+    }
+
+    fn Queue.wait(self) -> Used {
+        var chain = take(self.chain)
+        let reply = chain.pop()
+        let request = chain.pop()
+        assert_eq(reply.device_writes, true)
+        let sent = request.buffer.read(offset: u32(0), len: request.len)
+        requests.push(sent)
+        let kind = int(sent.u32_le(0))
+        var answer = bytes(int(reply.len))
+        if kind == fails {
+            answer.set_le(0, u32(0x1200))
+        } else if kind == GET_DISPLAY_INFO {
+            DisplayInfo { kind: u32(OK_DISPLAY_INFO), x: 0, y: 0, width: u32(width), height: u32(height), enabled: u32(enabled), flags: 0 }.write_to(answer, 0)
+        } else {
+            answer.set_le(0, u32(OK_NODATA))
+        }
+        reply.buffer.write(u32(0), answer)
+        Used { token: u32(1), written: reply.len, buffers: [request.buffer, reply.buffer] }
+    }
+}
+
+fake Dma {
+    resource Buffer { var bytes: Bytes }
+
+    fn allocate(size: U32) -> Result<Dma.Buffer, Str> { Ok(Dma.Buffer { bytes: bytes(int(size)) }) }
+
+    fn Buffer.read(self, offset: U32, len: U32) -> Bytes { self.bytes[int(offset)..int(offset + len)] }
+
+    fn Buffer.write(self, offset: U32, data: Bytes) { self.bytes.set_bytes(int(offset), data) }
+}
+
+// The kernel's side: backings of at most `budget` bytes, attached to
+// `attached`.
+fake Gpu {
+    var budget = 1 << 20
+    var attached: List<Int> = []
+
+    resource Backing { var pixels: Bytes }
+
+    fn allocate_backing(size: U32) -> Result<Gpu.Backing, Str> {
+        if int(size) > budget { return Err("too big") }
+        Ok(Gpu.Backing { pixels: bytes(int(size)) })
+    }
+
+    fn attach_backing(resource_id: U32, _backing: Gpu.Backing) -> Result<Nil, Str> {
+        attached.push(int(resource_id))
+        Ok(nil)
+    }
+
+    fn Backing.copy_rows(self, offset: U32, stride: U32, row_len: U32, rows: U32, pixels: Memory.SharedBuffer) {
+        for row in 0..int(rows) {
+            let from = pixels.read(offset: u32(row) * row_len, len: row_len)
+            self.pixels.set_bytes(int(offset) + row * int(stride), from)
+        }
+    }
+}
+
+fake Memory {
+    resource SharedBuffer { var bytes: Bytes }
+
+    fn allocate(size: U32) -> Result<SharedBuffer, Str> { Ok(SharedBuffer { bytes: bytes(int(size)) }) }
+
+    fn SharedBuffer.size(self) -> U32 { u32(self.bytes.len()) }
+
+    fn SharedBuffer.read(self, offset: U32, len: U32) -> Bytes { self.bytes[int(offset)..int(offset + len)] }
+
+    fn SharedBuffer.write(self, offset: U32, data: Bytes) { self.bytes.set_bytes(int(offset), data) }
+}
+
+/// A buffer with `pixels` in it.
+fn shared(pixels: Bytes) -> Memory.SharedBuffer { Memory.SharedBuffer { bytes: bytes(pixels) } }
+
+/// The type of each request the GPU got, after the first `skip`.
+fn kinds(skip: Int) -> List<Int> {
+    requests[skip..requests.len()].iter().map(fn(r) { int(r.u32_le(0)) }).to_list()
+}
+
+test "it shows a resource the size of the first screen" {
+    assert_eq(Display.size()?, Display.Dimensions { width: u32(64), height: u32(48) })
+    assert_eq(kinds(0), [GET_DISPLAY_INFO, RESOURCE_CREATE_2D, SET_SCANOUT, TRANSFER_TO_HOST_2D, RESOURCE_FLUSH])
+    assert_eq(attached, [int(RESOURCE)])
+    assert_eq(CreateRequest.from_bytes(requests[1], 0)?, CreateRequest { resource: RESOURCE, format: FORMAT_B8G8R8X8, width: 64, height: 48 })
+    assert_eq(requests[1].len(), CreateRequest.size())
+    assert_eq(ScanoutRequest.from_bytes(requests[2], 0)?, ScanoutRequest { x: 0, y: 0, width: 64, height: 48, scanout: 0, resource: RESOURCE })
+}
+
+test "a drawn rectangle lands in its rows and is copied and shown" {
+    let _ = Display.size()?
+    let before = requests.len()
+    var pixels = bytes(2 * 3 * BPP + 5)
+    for i in 0..pixels.len() { pixels[i] = u8(i + 1) }
+    Display.draw(Display.Area { x: 5, y: 7, width: 2, height: 3 }, shared(pixels))?
+    assert_eq(kinds(before), [TRANSFER_TO_HOST_2D, RESOURCE_FLUSH])
+    let offset = u64((7 * 64 + 5) * BPP)
+    assert_eq(TransferRequest.from_bytes(requests[before], 0)?, TransferRequest { x: 5, y: 7, width: 2, height: 3, offset, resource: RESOURCE, padding: 0 })
+    assert_eq(FlushRequest.from_bytes(requests[before + 1], 0)?, FlushRequest { x: 5, y: 7, width: 2, height: 3, resource: RESOURCE, padding: 0 })
+    let row = 64 * BPP
+    let page = screen.backing.pixels
+    assert_eq(page[(7 * 64 + 5) * BPP..(7 * 64 + 7) * BPP], pixels[0..8])
+    assert_eq(page[row + (7 * 64 + 5) * BPP..row + (7 * 64 + 7) * BPP], pixels[8..16])
+    assert_eq(int(page[(7 * 64 + 4) * BPP]), 0)
+}
+
+test "a rectangle off the screen, empty or of the wrong size never reaches the GPU" {
+    let _ = Display.size()?
+    let before = requests.len()
+    for (x, y, w, h) in [(60, 0, 8, 1), (0, 47, 1, 2), (0, 0, 0, 1), (0, 0, 1, 0)] {
+        match Display.draw(Display.Area { x: u32(x), y: u32(y), width: u32(w), height: u32(h) }, shared(bytes(w * h * BPP))) {
+            Ok(_) => assert(false, "{w}x{h} at ({x}, {y})"),
+            Err(e) => assert(e.contains("is not on a 64x48 screen"), e),
+        }
+    }
+    assert_eq(Display.draw(Display.Area { x: 0, y: 0, width: 2, height: 2 }, shared(bytes(15))), Err("15 bytes for a 2x2 rectangle (4 bytes a pixel)"))
+    assert_eq(requests.len(), before)
+}
+
+test "a screen that is off, or of no size, fails the start" {
+    enabled = 0
+    assert_eq(open().map(fn(_) { nil }), Err("the GPU's first screen is off"))
+    enabled = 1
+    width = 0
+    assert_eq(open().map(fn(_) { nil }), Err("the GPU's first screen is off"))
+}
+
+test "a request the GPU refuses fails the start" {
+    for kind in [GET_DISPLAY_INFO, RESOURCE_CREATE_2D, SET_SCANOUT, TRANSFER_TO_HOST_2D, RESOURCE_FLUSH] {
+        fails = kind
+        assert_eq(open().map(fn(_) { nil }), Err("the GPU replied 00001200 to request {u32(kind).hex()}"))
+    }
+}
+
+test "a screen too big for the kernel's budget fails the start" {
+    budget = 64 * 48 * BPP - 1
+    assert_eq(open().map(fn(_) { nil }), Err("too big"))
+}

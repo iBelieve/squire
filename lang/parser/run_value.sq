@@ -78,7 +78,9 @@ pub class Items { var all: List<Value>, var is_shared: Bool }
 pub class Shape { name: Str, names: List<Str>, is_resource: Bool }
 
 /// The values of a record's fields, or a tuple's parts, and whether one is or holds a resource.
-pub record Fields { shape: Shape, values: List<Value>, owns: Bool }
+/// They never change. It is a class so that a value is given another name for nothing: a list
+/// right in one would be marked each time, as more than one name has it.
+pub class Fields { shape: Shape, values: List<Value>, owns: Bool }
 
 pub class Object {
     shape: Shape,

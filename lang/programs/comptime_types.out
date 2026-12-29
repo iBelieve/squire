@@ -12,3 +12,17 @@ true Pair<Int, Str> Flag List<Pair<Int, Str>> Int
 Empty(0):  One(1): n=5
 ---
 Int 2 1 Str 1 a
+---
+3 3
+a
+1
+1
+1
+5 9
+b
+1
+9
+1
+c
+2.5
+4 5 3

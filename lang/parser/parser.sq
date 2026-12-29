@@ -121,7 +121,7 @@ use @/timed/never_stops
 use @/defers/{leaves_cleanup, waits, with_defers}
 use @/walk/any_in
 
-let COMPTIME_IN_METHOD = "only a function that is no method takes a comptime type parameter"
+let COMPTIME_IN_METHOD = "a method takes no comptime type parameter, but for one of every type: fn T.show<comptime T>(self) -> Str"
 
 /// How deeply expressions and blocks may nest, so that parsing (and
 /// running) the program stays within the stack.
@@ -1421,7 +1421,7 @@ fn Parser.const_stmt(self) -> Result<StmtKind, SyntaxError> {
 /// `name: Type = value`, or `name = value`, after `let`, `var` or `const`.
 fn Parser.defined(self) -> Result<(Str, Option<Type>, Expr), SyntaxError> {
     let name = self.value_name()?
-    let ty = if self.eat(.Colon) { Some(self.ty()?) } else { None }
+    let ty = if self.eat(.Colon) { Some(self.maybe_lent()?) } else { None }
     self.expect(.Assign)?
     self.skip_newlines()
     Ok((name, ty, self.expr()?))
@@ -1868,18 +1868,37 @@ fn Parser.type_args(self) -> Result<List<Type>, SyntaxError> {
     Ok(args)
 }
 
+/// Whether what is here is the `<A, B>` of a type in an expression, not a comparison: a
+/// function of the type comes after it, as in `List<Str>.f()`.
+fn Parser.at_type_args(self) -> Bool {
+    if !self.is(.Lt) {
+        return false
+    }
+    var open = 1
+    var i = 1
+    while open > 0 {
+        match self.ahead(i) {
+            .Lt => { open += 1 }
+            .Gt => { open -= 1 }
+            .Shr => { open -= 2 }
+            .Name(_) | .Comma | .LParen | .RParen => {}
+            _ => return false,
+        }
+        i += 1
+    }
+    open == 0 && self.ahead(i) == .Dot
+}
+
 /// `-> type` or `-> lent type`, if there.
-fn Parser.ret(self) -> Result<Option<Type>, SyntaxError> {
-    if !self.eat(.Arrow) {
-        return Ok(None)
+fn Parser.ret(self) -> Result<Option<Type>, SyntaxError> { if self.eat(.Arrow) { Ok(Some(self.maybe_lent()?)) } else { Ok(None) } }
+
+/// `type`, or `lent type`: a word only here, like `sync`.
+fn Parser.maybe_lent(self) -> Result<Type, SyntaxError> {
+    if !self.is_word("lent") {
+        return self.ty()
     }
-    // A word only here, like `sync`.
-    let is_lent = self.is_word("lent")
-    if is_lent {
-        self.at += 1
-    }
-    let ty = self.ty()?
-    Ok(Some(if is_lent { .Lent(ty) } else { ty }))
+    self.at += 1
+    Ok(.Lent(self.ty()?))
 }
 
 /// `before`, and the type parameters `<T, U: Show + Eq>`, if there, none of them
@@ -2022,6 +2041,7 @@ fn Parser.signature(self) -> Result<Function, SyntaxError> {
     var receiver: Option<Type> = None
     var is_named = false
     var is_method = false
+    var for_all = false
     if let Some(first) = name {
         is_named = true
         var args: List<Type> = []
@@ -2034,18 +2054,29 @@ fn Parser.signature(self) -> Result<Function, SyntaxError> {
         }
         if self.eat(.Dot) {
             is_method = true
-            receiver = Some(.Named { name: Name.of(first), args })
-            name = Some("{first}.{self.function_name()?}")
-            generics = self.plain_type_params(generics)?
+            let own_name = self.function_name()?
+            if args.len() == 0 && self.is(.Lt) && self.ahead(1) == .Name("comptime") && self.ahead(2) == .Name(first) {
+                // `fn T.to_json<comptime T>(self)`: of every type, not of one named T.
+                for_all = true
+                name = Some(own_name)
+                generics = self.type_params([])?
+            } else {
+                receiver = Some(.Named { name: Name.of(first), args })
+                name = Some("{first}.{own_name}")
+                generics = self.plain_type_params(generics)?
+            }
         } else {
             self.lowercase(first)?
         }
     }
-    let params = self.params(method: is_method, need_self: false, named: is_named)?
+    var params = self.params(method: is_method, need_self: false, named: is_named)?
+    if for_all && params.len() > 0 && params[0].name == "self" && params[0].ty is None {
+        params[0] = Param { ty: Some(named_type(generics[0].name)), ..params[0] }
+    }
     let ret = self.ret()?
     let symmetric = self.symmetric(params)?
     Ok(Function {
-        name: optional_name(name), receiver, generics, params, ret, symmetric, requires: [], body: [], of_layout: false, builtin: None,
+        name: optional_name(name), receiver, generics, params, ret, symmetric, requires: [], body: [], of_layout: false, builtin: None, for_all,
         note: FunctionNote.new(), at, start,
         end: self.end(),
     })
@@ -2869,6 +2900,9 @@ fn Parser.primary(self) -> Result<Expr, SyntaxError> {
             self.at += 1
             if !self.no_record && is_capital(name) && self.eat(.LBrace) {
                 return Ok(Expr.of(at, self.record(.Record(Name.of(name)))?))
+            }
+            if is_capital(name) && self.at_type_args() {
+                return Ok(Expr.of(at, .TypeOf(.Named { name: Name.of(name), args: self.type_args()? })))
             }
             return Ok(self.named(name, at))
         }

@@ -1,2 +1,3 @@
 target/
 tools/js/node_modules/
+__pycache__/

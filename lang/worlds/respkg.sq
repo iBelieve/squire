@@ -49,6 +49,12 @@ provide Store {
         "closed {f.name}"
     }
 
+    /// What is open, and where: the files are lent for the call.
+    fn names(open: List<(File, U32)>, last: Option<File>) -> Str {
+        let names = open.iter().map(fn(one) { "{one.0.name} at {one.1}" }).to_list()
+        "{names.join(", ")}, {match last { Some(file) => file.name, None => "nothing" }}"
+    }
+
     /// Close files, given for good: how many.
     fn close_all(own fs: List<File>) -> U32 {
         u32(fs.len())
