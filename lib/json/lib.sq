@@ -19,7 +19,8 @@
 // - Any other enum is an object whose field `type` says the case. What the
 //   case holds is beside it: its fields, or those of the one record in it.
 //   `Text { text: Str }` is `{"type": "text", "text": "hi"}`.
-// - A number has to fit its type, and a type with a `where` is checked.
+// - A number has to fit its type, and what breaks the `where` of a type, a
+//   record's too, is an error.
 //   Writing a Float that is infinite or NaN, which JSON does not have, stops
 //   the program.
 //

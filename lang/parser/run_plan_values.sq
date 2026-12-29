@@ -471,7 +471,9 @@ fn Plan.record(self, expr: Expr, maker: Maker, given: List<FieldValue>, base: Op
         .Record(name) => {
             let is_class = match self.program.checker.known.types.get(name.means) { Some(info) => info.is_class, None => false }
             self.emit(.Make(if is_class { .Object { shape, first, to } } else { .Record { shape, first, to } }))
-            self.keep_rules(name.means, at: to)
+            if !expr.note.may_break {
+                self.keep_rules(name.means, at: to)
+            }
         }
     }
     Ok(nil)

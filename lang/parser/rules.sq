@@ -12,6 +12,7 @@
 //
 // ```text
 // fn Span.(rules)(self) { self.lo <= self.hi }
+// fn Span.(holds)(self) -> Bool { self.lo <= self.hi }
 // fn Port.new(value: U16) -> Port { let self = value; self != 0; value }
 // fn Port.from(value: U16) -> Option<Port> {
 //     let self = value
@@ -22,7 +23,11 @@
 //
 // The names that they give things are ones no program can write. Making a
 // Span calls the first, as does each method of a class that changes it, at
-// its end. Only these functions make a Port of a U16.
+// its end. The second, which only a record has, is for code that makes one of
+// what comes from outside (`tried`): both engines take a condition that fails
+// in it, as `lo + 1` can, for one that is false. If that of a Port could, it
+// would have a `(holds)` too, for `from`. Only the last two make a Port of a
+// U16.
 use @/claims/shown_in
 use @/lexer/Pos
 use @/notes/FunctionNote
@@ -33,9 +38,15 @@ use @/tree/Type
 /// The method that fails if an object of the type breaks its rules.
 pub let KEEPER = "(rules)"
 
+/// The function that says whether a value keeps the rule of a type. It never fails.
+pub let HOLDS = "(holds)"
+
 /// What a type's value is given as, and is called once it is known to be one.
 let GIVEN = "the value"
 let KNOWN = "the checked value"
+
+/// What `(holds)` is given, if that is not one of the type yet.
+let ASKED = "the value to look at"
 
 /// Why the type `ty` cannot be in a `provide` or `interface` block.
 pub fn crossing(ty: Str) -> Str {
@@ -57,7 +68,19 @@ pub fn made_by(def: Function) -> Option<Str> {
 }
 
 /// Whether `def` comes with a type, to check its rules: no one wrote it.
-pub fn is_check(def: Function) -> Bool { kept_by(def) is Some(_) || made_by(def) is Some(_) }
+pub fn is_check(def: Function) -> Bool { is_of_rules(def) || made_by(def) is Some(_) }
+
+/// Whether `def` is what looks whether its `self` keeps the rules of its type, so that it
+/// cannot count on them.
+pub fn is_of_rules(def: Function) -> Bool {
+    match def.name.and_then(fn(name) { method_parts(name.means) }) {
+        Some((_, name)) => name == KEEPER || name == HOLDS,
+        None => false,
+    }
+}
+
+/// Whether `def` is one that never fails: it gives false instead.
+pub fn is_holder(def: Function) -> Bool { is_of_rules(def) && kept_by(def) is None }
 
 /// What the function `def` checks.
 pub fn claims_of(def: Function) -> List<Claim> {
@@ -115,6 +138,56 @@ pub fn keeper(owner: Str, generics: List<Generic>, rules: List<Rule>, at: Pos, s
     }
 }
 
+/// The method that says whether a record of the type that `keeper` is for keeps `rule`.
+pub fn holder(keeper: Function, owner: Str, rule: Rule) -> Function {
+    Function {
+        name: Some(Name.of("{owner}.{HOLDS}")),
+        ret: Some(named_type("Bool", [])),
+        body: [rule.around(.Expr(rule.condition))],
+        note: FunctionNote.new(),
+        ..keeper
+    }
+}
+
+/// `made`, the making of a record of a type with a `where`, as a `Result` of it, whose error
+/// is `why`: what comes from outside may break it, which is no fault of the program's.
+///
+/// ```text
+/// { let made = Span { lo, hi }; if made.(holds)() { Ok(made) } else { Err(why) } }
+/// ```
+pub fn tried(at: Pos, made: ExprKind, why: Str) -> ExprKind {
+    let expr = fn(kind: ExprKind) { Expr.of(at, kind) }
+    let stmt = fn(kind: StmtKind) { Stmt { at, end: at.line, public: false, kind } }
+    let result = fn(case: Str, holds: ExprKind) {
+        let callee = expr(.Case(CaseName { name: case, owner: Name.of("Result"), bare: true }))
+        stmt(.Expr(expr(.Call { callee, args: [Arg { name: None, value: expr(holds) }] })))
+    }
+    let unchecked = expr(made)
+    unchecked.note.may_break = true
+    let cond = expr(.Method { base: expr(.Var(Name.of(KNOWN))), name: HOLDS, args: [] })
+    let broken = expr(.Block([result("Err", .Str(why))]))
+    .Block([
+        stmt(.Let { name: Name.of(KNOWN), ty: None, value: unchecked, mutable: false }),
+        stmt(.Expr(expr(.If { cond, then: [result("Ok", .Var(Name.of(KNOWN)))], otherwise: Some(broken) }))),
+    ])
+}
+
+/// Whether working out `condition`, the rule of a type made from a number, a Char or a Str,
+/// may fail: a sum may be too big, and what it calls may do anything.
+fn may_fail(condition: Expr) -> Bool {
+    let parts = match condition.kind {
+        .Var(_) | .Int(_) | .Float(_) | .Char(_) | .Str(_) | .Bool(_) => [],
+        .Negative(inner) if inner.kind is .Int(_) | .Float(_) => [],
+        .Not(inner) => [inner],
+        .Match { subject, form: .Is, .. } => [subject],
+        .Binary { op: .Equal | .NotEqual | .Less | .LessOrEqual | .Greater | .GreaterOrEqual | .And | .Or | .BitAnd, left, right } => [left, right],
+        .Binary { op: .Rem | .Div, left, right: Expr { kind: .Int(by), .. } } if by.size > 0 => [left],
+        .Method { base, name: "char_len" | "byte_len" | "contains" | "starts_with" | "ends_with", args } => [base] + args.iter().map(fn(arg) { arg.value }).to_list(),
+        _ => return true,
+    }
+    parts.iter().any(may_fail)
+}
+
 /// `new` and `from` of the type `name`, whose values are those of `base` that
 /// `rule` is true of.
 pub fn converters(name: Str, base: Type, rule: Rule, at: Pos, start: U32, end: U32) -> List<Function> {
@@ -125,7 +198,10 @@ pub fn converters(name: Str, base: Type, rule: Rule, at: Pos, start: U32, end: U
     let some = rule.expr(.Case(prelude_case("Some")))
     let holds = rule.expr(.Call { callee: some, args: [Arg { name: None, value: rule.expr(.Var(Name.of(KNOWN))) }] })
     let none = rule.expr(.Block([rule.around(.Expr(rule.expr(.Case(prelude_case("None")))))]))
-    let choice = rule.expr(.If { cond: rule.condition, then: [rule.around(.Expr(holds))], otherwise: Some(none) })
+    let can_fail = may_fail(rule.condition)
+    // What is no value of the type if looking at it fails.
+    let cond = if can_fail { rule.expr(.Method { base: rule.expr(.Var(Name.of(name))), name: HOLDS, args: [Arg { name: None, value: given }] }) } else { rule.condition }
+    let choice = rule.expr(.If { cond, then: [rule.around(.Expr(holds))], otherwise: Some(none) })
     let converter = Function {
         name: None,
         receiver: Some(made),
@@ -142,7 +218,15 @@ pub fn converters(name: Str, base: Type, rule: Rule, at: Pos, start: U32, end: U
         start,
         end,
     }
-    [
+    let holding = Function {
+        name: Some(Name.of("{name}.{HOLDS}")),
+        params: [Param { name: ASKED, ty: Some(base), owned: false, default: None }],
+        ret: Some(named_type("Bool", [])),
+        body: [rule.around(.Let { name: Name.of("self"), ty: None, value: rule.expr(.Var(Name.of(ASKED))), mutable: false }), rule.around(.Expr(rule.condition))],
+        note: FunctionNote.new(),
+        ..converter
+    }
+    let makers = [
         Function {
             name: Some(Name.of("{name}.new")),
             ret: Some(made),
@@ -153,10 +237,11 @@ pub fn converters(name: Str, base: Type, rule: Rule, at: Pos, start: U32, end: U
         Function {
             name: Some(Name.of("{name}.from")),
             ret: Some(named_type("Option", [made])),
-            body: [its_self, known, rule.around(.Expr(choice))],
+            body: if can_fail { [known, rule.around(.Expr(choice))] } else { [its_self, known, rule.around(.Expr(choice))] },
             ..converter
         },
     ]
+    if can_fail { makers + [holding] } else { makers }
 }
 
 /// An expression that is where the rule is.

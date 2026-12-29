@@ -220,6 +220,8 @@ const CODES: List<Code> = [
             "names 2 types that it holds",
             "takes the name of each field and what to make it",
             "which is made of no fields: only a record",
+            "here: only a record or a tuple is made with",
+            "which has no where: ask",
             "goes inside if ",
             "a case that comptime for gives has",
             "which has no cases: only an enum's",

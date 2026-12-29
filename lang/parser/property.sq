@@ -105,7 +105,7 @@ pub fn properties(program: List<Placed>, purity: Purity) -> List<Property> {
             _ => {}
         }
     }
-    defs.iter().filter(fn(def) { !is_check(def) && !def.is_copy() }).map(fn(def) { property(def, purity) }).flatten().to_list().sort_by(fn(one) { one.def.at })
+    defs.iter().filter(fn(def) { !def.of_layout && !is_check(def) && !def.is_copy() }).map(fn(def) { property(def, purity) }).flatten().to_list().sort_by(fn(one) { one.def.at })
 }
 
 /// Its name, as its file calls it.

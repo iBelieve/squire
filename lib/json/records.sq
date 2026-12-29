@@ -87,13 +87,12 @@ fn read<comptime T>(scan: Scan, n: Int) -> Result<T, Str> {
 }
 
 fn read_record<comptime T>(scan: Scan, n: Int) -> Result<T, Str> {
-    comptime assert(!T.has_rules, "{T.name} has a where, and a text that breaks it would stop the program: read a record without one, and check it")
     let end = scan.object_end(n)?
     // Most texts have the fields in the record's order, so each is looked for
     // after the one before.
     var next = n + 1
     var is_in_order = true
-    let made = T.make(f, {
+    let made = match T.try_make(f, {
         let at = scan.find(f.name, from: next, start: n + 1, end)?
         if let Some(found) = at {
             is_in_order = is_in_order && found == next
@@ -107,7 +106,10 @@ fn read_record<comptime T>(scan: Scan, n: Int) -> Result<T, Str> {
         } else {
             read_needed(scan, at, f.name)?
         }
-    })
+    }) {
+        Ok(made) => made,
+        Err(why) => return Err(": {why}"),
+    }
     if !is_in_order || next != end {
         // There are others, which may have one of the names again.
         comptime for f in T.fields {

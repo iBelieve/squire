@@ -3399,10 +3399,6 @@ fn types_say_what_is_true_of_their_values() {
             "type error: a contract's condition should be Bool, not Int",
         ),
         (
-            "record S le { a: U8 at 0 } where a > 0",
-            "syntax error: a record with a byte layout takes no where: check what S.decode gives",
-        ),
-        (
             "class C { var n: Int, invariant n > 0, var m: Int }",
             "syntax error: an invariant goes after all the fields of C",
         ),

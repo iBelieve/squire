@@ -10,7 +10,6 @@
 // calls `from_sqd` on, `with_readers` adds that function to the program, and one
 // that reads each type it holds, all in terms of lang/src/sqd.sq, which it adds
 // too. A program that has no such call gets none of it.
-use @/rules/kept_by
 use @/lexer/Pos
 use @/notes/FunctionNote
 use @/package/{Package, Placed, Problem, Source, Sources, parsed}
@@ -89,8 +88,6 @@ fn Type.text(self) -> Str {
 class Readers {
     /// The program's types.
     var types: Map<Str, TypeDef>,
-    /// Those of them that say what is true of their values.
-    var ruled: Set<Str>,
     /// The types known to be data so far, by how they are written.
     var checked: Set<Str>,
     var functions: List<Stmt>,
@@ -146,11 +143,9 @@ fn Readers.of_type(self, name: Str) -> Result<Nil, Str> {
     if def.generics.len() > 0 {
         return Err("{short} has type parameters")
     }
-    // What a file says can break it, which is no fault of the program's.
-    if self.ruled.contains(name) || def.body is .Refined(_) {
-        return Err("{short} has a where, which what is in the file may break: read a plain value, and check it")
-    }
     match def.body {
+        // What is in a file can break the type's `where`: sqd.sq gives an error then.
+        .Refined(base) => self.check(base),
         .Record(fields) => self.fields(fields),
         .Enum(cases) => {
             if cases.len() == 0 {
@@ -165,7 +160,7 @@ fn Readers.of_type(self, name: Str) -> Result<Nil, Str> {
             }
             Ok(nil)
         }
-        .Class(_) | .Resource(_) | .Refined(_) => Err("a {short} is not data"),
+        .Class(_) | .Resource(_) => Err("a {short} is not data"),
     }
 }
 
@@ -197,17 +192,12 @@ pub fn with_readers(code: List<Placed>, package: Option<Str>, source: Str, file:
     if calls.len() == 0 {
         return Ok(code)
     }
-    let readers = Readers { types: Map(), ruled: Set(), checked: Set(), functions: [] }
+    let readers = Readers { types: Map(), checked: Set(), functions: [] }
     var defined: Set<Str> = Set()
     for one in code {
         match one.stmt.kind {
             .Type(def) => { readers.types.insert(def.name.means, def) }
-            .Fn(def) => {
-                defined.insert(def.title())
-                if let Some(of) = kept_by(def) {
-                    readers.ruled.insert(of)
-                }
-            }
+            .Fn(def) => { defined.insert(def.title()) }
             _ => {}
         }
     }

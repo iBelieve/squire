@@ -4,6 +4,7 @@ use @/builtins/{Builtin, is_place_form}
 use @/calls/HOST
 use @/notes/Callee
 use @/own/collection
+use @/prove/checks_of
 use @/prove_changes/{Doing, is_list}
 use @/prove_given/before_code
 use @/prove_nodes/each_node
@@ -141,6 +142,8 @@ pub fn Program.is_steady(self, condition: Expr, in_prelude: Bool) -> Bool {
 }
 
 fn Program.scan_node(self, node: Node, in_prelude: Bool, does: Doing) {
+    let its = does.own_changes
+    its.fails = its.fails || (!in_prelude && checks_of(node).len() > 0)
     match node {
         .Stmt(stmt) => if let .Assign { target, op, .. } = stmt.kind {
             self.scan_target(target, has_op: op is Some(_), does)

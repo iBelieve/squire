@@ -39,9 +39,12 @@
 // - `T.make(f, value)` makes a T, and `c.make(f, value)` the case: `value` is the
 //   field's, once for each field, with `f` that field. Like a comptime for's body, it
 //   is in the function's code: a `?` or `return` in it is the function's.
+// - `T.try_make(f, value)` is the same for values that come from outside, as a
+//   `Result<T, Str>`: what they break of a record's `where` is an Err that says so
+//   (`Span needs lo <= hi`), where `T.make` stops the program.
 // - `f.has_default` says whether a record's field can be left out, and `f.default` is
-//   what it is then; `T.has_rules` whether the type has a `where` or `invariant`;
-//   `T.min` and `T.max` are the least and greatest of an integer type.
+//   what it is then; `T.has_rules` whether the type has a `where` or `invariant`,
+//   and `T.rule` what the first one says (`Port needs self != 0`); `T.min` and `T.max` are the least and greatest of an integer type.
 // - `T.from(x)`, and any other function of the type, is that type's.
 // - `comptime assert(condition, "message")` in the code fails the copy, with that
 //   message, if the condition is false.
@@ -51,7 +54,8 @@
 use @/comptime/{Copier, Given, without_modules}
 use @/known/Held
 use @/lexer/Pos
-use @/tree/{Arg, Arm, CaseName, Expr, ExprKind, FieldPattern, FieldValue, Name, Pattern, Stmt, StmtKind}
+use @/rules/tried
+use @/tree/{Arg, Arm, CaseName, Claim, Expr, ExprKind, FieldPattern, FieldValue, Name, Pattern, Stmt, StmtKind}
 use @/types/Ty
 use @/walk/{stmts, uses_name}
 
@@ -338,14 +342,18 @@ pub fn Copier.field(self, at: Pos, base: Expr, name: Str) -> ExprKind {
 fn Copier.of_type(self, at: Pos, of: Str, ty: Ty, name: Str) -> ExprKind {
     match name {
         "name" => .Str(self.shown_type(ty)),
-        "has_rules" => .Bool(match ty { .Named { name: known, .. } => self.checker.known.types.get(known).map(fn(info) { info.rules.len() > 0 }).unwrap_or(false), _ => false }),
+        "has_rules" => .Bool(self.rules_of(ty).len() > 0),
+        "rule" => match self.rules_of(ty).first() {
+            Some(rule) => .Str(rule.title),
+            None => self.fail(at, "{of} is {self.shown_type(ty)} here, which has no where: ask {of}.has_rules first"),
+        },
         "min" | "max" => match ty {
             .Integer(width) => Given { value: .Int(if name == "min" { width.min() } else { width.max() }), width: Some(width) }.code(at),
             _ => self.fail(at, "{of} is {self.shown_type(ty)} here, which is no integer type, so it has no {name}"),
         },
         "fields" | "cases" => self.fail(at, "{of}.{name} are for a comptime for: comptime for f in {of}.{name} {{ ... }}"),
         "kind" => self.fail(at, "{of}.kind is for a match: match {of}.kind {{ .Int => ..., _ => ... }}"),
-        _ => self.fail(at, "a type gives {of}.name, {of}.kind, {of}.has_rules, {of}.min and {of}.max, not {of}.{name}"),
+        _ => self.fail(at, "a type gives {of}.name, {of}.kind, {of}.has_rules, {of}.rule, {of}.min and {of}.max, not {of}.{name}"),
     }
 }
 
@@ -354,7 +362,11 @@ fn Copier.of_type(self, at: Pos, of: Str, ty: Ty, name: Str) -> ExprKind {
 pub fn Copier.method(self, at: Pos, base: Expr, name: Str, args: List<Arg>) -> ExprKind {
     if let .Var(of) = base.kind {
         if let Some(ty) = self.types.get(of.text) {
-            return if name == "make" { self.made(at, of.text, args, ty) } else { self.type_function(base, ty, name, args) }
+            return match name {
+                "make" => self.made(at, of.text, args, ty),
+                "try_make" => self.try_made(at, of.text, args, ty),
+                _ => self.type_function(base, ty, name, args),
+            }
         }
         if let Some(case) = self.cases.get(of.text) {
             return if name == "make" { self.case_made(at, of.text, case, args) } else { self.fail(at, "a case that comptime for gives has {of.text}.make(f, value), not {of.text}.{name}(...)") }
@@ -431,6 +443,27 @@ fn Copier.made(self, at: Pos, of: Str, args: List<Arg>, ty: Ty) -> ExprKind {
     let Some(values) = self.field_values_for(at, fields, args, made: of) else { return .Nil }
     let .Named { name, .. } = ty else { return .Tuple(values.iter().map(fn(v) { v.1 }).to_list()) }
     .Record { maker: .Record(Name.meaning(text: without_modules(name), means: name)), fields: values.iter().map(fn(v) { FieldValue { name: v.0, value: v.1 } }).to_list(), base: None }
+}
+
+/// `T.try_make(f, value)`: what `T.make` gives as an Ok, or an Err if that would break the
+/// record's `where`.
+fn Copier.try_made(self, at: Pos, of: Str, args: List<Arg>, ty: Ty) -> ExprKind {
+    let (kind, _) = self.kind(ty)
+    if !["Record", "Located", "Tuple"].contains(kind) {
+        return self.fail(at, "{of} is {self.shown_type(ty)} here: only a record or a tuple is made with {of}.try_make")
+    }
+    let made = self.made(at, of, args, ty)
+    // A record has one, its `where`.
+    if let Some(rule) = self.rules_of(ty).first() {
+        return tried(at, made, why: rule.title)
+    }
+    .Call { callee: Expr.of(at, .Case(CaseName { name: "Ok", owner: Name.of("Result"), bare: true })), args: [Arg { name: None, value: Expr.of(at, made) }] }
+}
+
+/// What the type's `where` or `invariant`s say.
+fn Copier.rules_of(self, ty: Ty) -> List<Claim> {
+    let .Named { name, .. } = ty else { return [] }
+    match self.checker.known.types.get(name) { Some(info) => info.rules, None => [] }
 }
 
 /// `c.make(f, value)`: the case.

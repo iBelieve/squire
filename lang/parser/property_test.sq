@@ -56,6 +56,11 @@ test "values of types with rules keep them" {
     ])
 }
 
+test "what comes with a type is not tried" {
+    let types = "record Run le {{ first: U16 at 0, last: U16 at 2 }} where first <= last\ntype Half = Int where self * 2 < 9"
+    all_come_to([(types, []), ("{types}\nfn Run.len(self) -> Int ensures result >= 0 {{ int(self.last - self.first) }}", ["held"])])
+}
+
 test "a class with no rules is made with its new" {
     all_come_to([
         ("class Count {{ var n: Int }}\nfn Count.new(from: Int) -> Count {{ Count {{ n: from }} }}\nfn Count.up(self) -> Int ensures result != 4 {{ self.n += 1; self.n }}", ["Count.new(from: 3).up(): Count.up ensures result != 4, but result is 4"]),

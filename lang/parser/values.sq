@@ -314,7 +314,7 @@ fn Gen.record_value(self, expr: Expr, maker: Maker, given: List<FieldValue>, bas
         }
     }
     self.emit(.New(made))
-    if maker is .Record(_) && !expr.note.is_proved { self.keep_rules(ty) } else { Ok(nil) }
+    if maker is .Record(_) && !expr.note.is_proved && !expr.note.may_break { self.keep_rules(ty) } else { Ok(nil) }
 }
 
 /// Make the case `name` of the enum `ty`, holding the value of `holds`.

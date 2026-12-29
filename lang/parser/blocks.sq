@@ -7,7 +7,7 @@ use @/compiler/ENDED
 use @/ops/{DROP, I32_EQZ, I32_NE, UNREACHABLE, Val}
 use @/sites/Cleanup
 use @/own/map_types
-use @/rules/KEEPER
+use @/rules/{KEEPER, is_holder}
 use @/tree/{Claim, Expr, Function, Name, Op as Sign, Stmt, StmtKind}
 use @/types/{INT, Ty}
 use @/gen/For
@@ -24,6 +24,8 @@ pub fn Gen.function_body(self, def: Function, params: List<Ty>, captures: Option
     self.resumable(sites: false, None, fn() { self.begin_function(def, params, captures) })?
     if self.c.defs.keepers.contains(def.global_name()) {
         self.keeping(def.body, params[0])?
+    } else if is_holder(def) {
+        self.holding(def.body)?
     } else {
         self.block_in_scope(def.body)?
     }
@@ -96,6 +98,19 @@ pub fn Gen.keeping(self, body: List<Stmt>, ty: Ty) -> Result<Nil, Str> {
     self.get(self.lookup("self").ok_or("a method without a self")?)
     self.keep_rules(ty)?
     self.emit(DROP)
+    Ok(nil)
+}
+
+/// The code of what says whether a value keeps a rule: false if that fails.
+fn Gen.holding(self, body: List<Stmt>) -> Result<Nil, Str> {
+    let holds = self.local(.I32)
+    let failure = self.local(.Ref(self.c.m.rt_type("bytes")))
+    self.guarded(first: failure, fn() {
+        self.block_in_scope(body)?
+        self.emit(.LocalSet(holds))
+        Ok(nil)
+    })?
+    self.emit(.LocalGet(holds))
     Ok(nil)
 }
 

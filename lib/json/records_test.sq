@@ -5,6 +5,10 @@ type Port = U16 where self != 0
 
 enum Role { User, ToolUse }
 
+record Window { low: Int, high: Int } where low + 1 < high
+
+enum Shape { Named { window: Window, port: Port }, Open(Window) }
+
 record Image { url: Str, width: Option<Int> }
 
 /// What a message holds, as web APIs write it: `{"type": "text", ...}`.
@@ -96,6 +100,36 @@ test "what does not fit says where" {
     }
     let maps = Map<Str, Map<Str, Bool>>.from_json(r#"{"a/b": {"~": 1}}"#)
     assert_eq(maps, Err("/a~1b/~0: expected true or false, found 1"))
+}
+
+/// Read a Window of these numbers. `squire test` also calls this with ones
+/// that it makes up: they are read as they were, or break the `where`.
+fn window_of(low: Int, high: Int) -> Result<Window, Str>
+    ensures (result is Ok(_)) == (low < high && low + 1 < high)
+    ensures result is Err(_) || result.map(fn(window) { (window.low, window.high) }) == Ok((low, high))
+{
+    Window.from_json("{{\"low\": {low}, \"high\": {high}}}")
+}
+
+test "what breaks a where is an error" {
+    assert_eq(window_of(low: 1, high: 3), Ok(Window { low: 1, high: 3 }))
+    let windows = List<Option<Window>>.from_json(r#"[{"high": 3, "low": 1}, null]"#)?
+    assert_eq(windows, [Some(Window { low: 1, high: 3 }), None])
+    assert_eq(windows.to_json(), r#"[{"low":1,"high":3},null]"#)
+    let shapes = List<Shape>.from_json(r#"[{"type": "open", "low": 1, "high": 3}, {"type": "named", "window": {"low": 1, "high": 3}, "port": 1}]"#)?
+    assert_eq(shapes, [.Open(Window { low: 1, high: 3 }), .Named { window: Window { low: 1, high: 3 }, port: 1 }])
+    assert_eq(Window.from_json(r#"{"low": 1, "high": 2}"#), Err("the value: Window needs low + 1 < high"))
+    // The sum is too big for an Int.
+    assert_eq(Window.from_json(r#"{"low": 9223372036854775807, "high": 2}"#), Err("the value: Window needs low + 1 < high"))
+    for (text, why) in [
+        (r#"{"a": [{"type": "open", "low": 1, "high": 3}, {"type": "open", "low": 3, "high": 3}]}"#, "/a/1: Window needs low + 1 < high"),
+        (r#"{"a": [{"type": "named", "window": {"low": 4, "high": 3}, "port": 1}]}"#, "/a/0/window: Window needs low + 1 < high"),
+        (r#"{"a": [{"type": "named", "window": {"low": 1, "high": 3}, "port": 0}]}"#, "/a/0/port: expected a Port, found 0"),
+        (r#"{"a": [{"type": "open", "low": 3, "high": "3"}]}"#, "/a/0/high: expected a whole number that fits in an Int, found \"3\""),
+    ] {
+        let read = Map<Str, List<Shape>>.from_json(text)
+        assert_eq(read, Err(why))
+    }
 }
 
 test "numbers that do not fit are errors" {

@@ -317,11 +317,6 @@ mod tests {
             ("record T { a: (Int, Int) }", "a tuple is not data"),
             ("record T { a: Map<Str, Int> }", "a Map is not data"),
             ("record T { a: U }\nclass U { b: Int }", "a U is not data"),
-            (
-                "record T { a: U }\ntype U = Int where self > 0",
-                "U has a where, which",
-            ),
-            ("record T { a: Int } where a > 0", "T has a where, which"),
             ("record T { a: Located<fn() -> Int> }", "a function is not data"),
             (
                 "record U<A> { a: A }\nrecord T { a: U<Int> }",
@@ -359,6 +354,47 @@ mod tests {
                 assert_eq(read, T { one: .Only, held: .Only(2), named: .Only { n: 3 }, empty: Empty {} })
                 assert(Empty.from_sqd(\"\") is Ok(_), \"it is empty\")
             }",
+        );
+    }
+
+    /// The same as the tools say (`a_file_s_values_keep_their_types_rules`).
+    #[test]
+    fn what_breaks_a_where_is_an_error() {
+        passes(
+            r#"type Port = U16 where self != 0
+            type Host = Str where self.contains(".")
+            type Double = Int where self * 2 > self
+            record Span { lo: Int, hi: Int = 9 } where lo + 1 <= hi
+            enum On { All, One(Port), Some_ { spans: List<Span>, at: Port } }
+            record T {
+                port: Port = 80, host: List<Host> = [], double: Option<Double> = None
+                span: List<Span> = [], on: On = .All, where_: Option<Located<Span>> = None
+            } where span.len() < 3
+            test "read" {
+                let whole = "port: 1\nhost \"a.b\"\nhost \"c.d\"\ndouble: 3\nspan {{ lo: 1 }}\non: .Some_ {{ spans {{ lo: 2, hi: 3 }}, at: 4 }}\nwhere_: {{ lo: 0 }}"
+                let read = T.from_sqd(whole)?
+                assert_eq(read, T {
+                    port: 1, host: ["a.b", "c.d"], double: Some(Double(3)), span: [Span { lo: 1 }]
+                    on: .Some_ { spans: [Span { lo: 2, hi: 3 }], at: 4 }
+                    where_: Some(Located { line: 7, value: Span { lo: 0 } })
+                })
+                assert_eq(T.from_sqd(to_sqd(read)).map(fn(again) { again.span }), Ok(read.span))
+                for (text, why) in [
+                    ("\nport: 0", "line 2: this is not so: Port needs self != 0"),
+                    ("port: 65536", "line 1: 65536 does not fit in a U16"),
+                    ("host \"a.b\"\nhost c", "line 2: this is not so: Host needs self.contains(\".\")"),
+                    ("double: -1", "line 1: this is not so: Double needs self * 2 > self"),
+                    ("double: 9223372036854775807", "line 1: this is not so: Double needs self * 2 > self"),
+                    ("span {{ lo: 1 }}\nspan {{\nlo: 9 }}", "line 2: this is not so: Span needs lo + 1 <= hi"),
+                    ("span {{ lo: 9223372036854775807 }}", "line 1: this is not so: Span needs lo + 1 <= hi"),
+                    ("on: .One(0)", "line 1: this is not so: Port needs self != 0"),
+                    ("on: .Some_ {{ spans {{ lo: 3, hi: 3 }}, at: 4 }}", "line 1: this is not so: Span needs lo + 1 <= hi"),
+                    ("port: 1\nwhere_: {{ lo: 10 }}", "line 2: this is not so: Span needs lo + 1 <= hi"),
+                    ("span {{ lo: 1 }}\nspan {{ lo: 1 }}\nspan {{ lo: 1 }}", "line 1: this is not so: T needs span.len() < 3"),
+                ] {
+                    assert_eq(T.from_sqd(text).map(fn(_) { 0 }), Err(why))
+                }
+            }"#,
         );
     }
 

@@ -1211,6 +1211,19 @@ fn a_rule_that_takes_itself_to_be_true() {
     needs_more("type P = Int where need(self) > 0\nfn f(n: Int) -> P { P(n) }\nprint(f(0))");
 }
 
+/// What a rule calls with the whole value may not take the rule to be true.
+#[test]
+fn an_index_in_what_a_rule_calls() {
+    let made = "fn at(n: Int) -> At { At { items: [0, 1, 2], at: n } }\nprint(at(1).at)";
+    let rule = "record At { items: List<Int>, at: Int } where self.is_held() && at >= 0 && at < items.len()";
+    let index = format!("{rule}\nfn At.is_held(self) -> Bool {{ self.items[self.at] >= 0 }}\n{made}");
+    assert_eq!(built_in(&index), [(0, 1), (0, 0)]);
+    let number = format!("{rule}\nfn At.is_held(self) -> Bool {{ self.at + 1 > 0 }}\n{made}");
+    assert_eq!(built_in(&number), [(0, 0), (0, 1)]);
+    let added = format!("{rule}\nfn At.is_held(self) -> Bool {{ var n = self.at\nn += 1\nn > 0 }}\n{made}");
+    assert_eq!(built_in(&added), [(0, 0), (0, 1)]);
+}
+
 #[test]
 fn objects_that_are_compared() {
     let eq = "class K { var n: Int, invariant n > 0 }\n\

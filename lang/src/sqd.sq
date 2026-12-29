@@ -398,6 +398,9 @@ fn SqdValue.wrong(self, wanted: Str) -> Str {
     self.error("{self.field} should be {wanted}, not {found}")
 }
 
+// That the value breaks `rule`, what a type says of its values.
+fn SqdValue.breaks(self, rule: Str) -> Str { self.error("this is not so: {rule}") }
+
 // The one value that is here, if not a record's.
 fn SqdValue.plain(self) -> Result<SqdValue, Str> {
     match self.node {
@@ -609,6 +612,13 @@ fn sqd_value<comptime T>(value: SqdValue) -> Result<T, Str> {
         .Option(_) => sqd_option(value, fn(held) { sqd_value(held) }),
         .List(_) => sqd_list(value, fn(item) { sqd_value(item) }),
         .Located(_) => sqd_located(value, fn(held) { sqd_value(held) }),
+        .Refined(B) => {
+            let base: B = sqd_value(value)?
+            match T.from(base) {
+                Some(checked) => Ok(checked),
+                None => Err(value.breaks(T.rule)),
+            }
+        }
         .Record => sqd_record(value),
         .Enum => sqd_case(value),
     }
@@ -648,7 +658,10 @@ fn sqd_record<comptime T>(value: SqdValue) -> Result<T, Str> {
         names.push(f.name)
     }
     let fields = value.fields(T.name, names)?
-    Ok(T.make(f, if f.has_default { if fields.has(f.name) { sqd_field(fields, f.name)? } else { f.default } } else { sqd_field(fields, f.name)? }))
+    match T.try_make(f, if f.has_default { if fields.has(f.name) { sqd_field(fields, f.name)? } else { f.default } } else { sqd_field(fields, f.name)? }) {
+        Ok(made) => Ok(made),
+        Err(rule) => Err(value.breaks(rule)),
+    }
 }
 
 // The case of the enum `T` that the value is.
