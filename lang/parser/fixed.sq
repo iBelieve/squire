@@ -29,6 +29,15 @@ pub fn ExprKind.literal(self) -> Option<Fixed> {
     }
 }
 
+/// What a string shows for it, if it is a number as code writes one.
+pub fn ExprKind.number_text(self) -> Option<Str> {
+    match self.literal()? {
+        .Int(n) => Some(n.shown()),
+        .Float(x) => Some("{x}"),
+        _ => None,
+    }
+}
+
 /// Whether the condition is true of `value`, its `self`. None if telling takes running
 /// code: a call of a function, or a sum of whole numbers, which can be too big.
 pub fn Expr.holds_for(self, value: Fixed) -> Option<Bool> { match self.worked_out(value)? { .Bool(b) => Some(b), _ => None } }

@@ -234,6 +234,19 @@ test "cases get their dot: not always" {
     ])
 }
 
+test "a number in a string loses its braces unless it could be a pattern" {
+    all_fixed([
+        ("print(\"{{2}} b {{ 1_000 }}, {{0x10}}\", \"é {{2.50}} {{-3}} {{ -1.5 }}\")", "print(\"2 b 1000, 16\", \"é 2.5 -3 -1.5\")"),
+        ("print(\"a{{\"{{7}}\"}}\")", "print(\"a{{\"7\"}}\")"),
+    ])
+    all_left([
+        ("print(\"a{{2}}\")", "number-in-string"),
+        ("print(\"[a-z]{{2}} b\")", "number-in-string"),
+        ("print(\"\\\"{{2}}\")", "number-in-string"),
+        ("print(\"{{(2)}}\")", "number-in-string"),
+    ])
+}
+
 test "use lines come and go" {
     let a = "pub fn f() -> Int {{ 1 }}\npub fn g() -> Int {{ 2 }}\npub fn h() -> Int {{ 3 }}\npub fn i() -> Int {{ 4 }}\n"
     let session = begun()

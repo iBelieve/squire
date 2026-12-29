@@ -118,7 +118,6 @@ Known limits and bugs that we want to fix later. Each is one line that says what
 - Make the prover faster still for large programs: the store takes 7 seconds to check, most of it in proofs that it gives up on. It took 5 before the prover was written in Squire. No one part stands out any more: what is left is reading lists, copying what is known where the code branches, and marking lists that got a second name.
 - Use raw strings (`r"\d{4}"`) in the tests of `lang/parser`, once the seed is made from a parser that knows them. They hold code in ordinary strings now, with each `"`, `{` and `}` escaped.
 - Let a string go over several lines. An ordinary one and a raw one both have to end on their line.
-- Say so when all a string's `{ }` holds is a number, as in `"a{2}"`. It means `a2`, but was likely a pattern that should be a raw string.
 - Use contracts, `where` and `invariant` in `lang/parser` and the prelude. The seed is made by a compiler that knows them now.
 - Give `lang/src/rules.rs`, which works out a `where` for data files, one home with `lang/parser/fixed.sq`, which does the same for literals.
 - Let a component's exports have `requires`, giving the caller an error rather than stopping the component.

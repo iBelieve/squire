@@ -96,15 +96,16 @@ print(page.out.to_str(), page.pushes, c.n)
 print(either(a: "{c.next()}a", b: "{c.next()}b", true), either(a: "x{c.next()}", b: "y{c.next()}z", false), size("{c.next()}é{c.next()}"))
 
 // Bytes that something else has too.
+let (one, two) = (1, 2)
 var bytes_a = bytes("ab")
 let bytes_b = bytes_a
-bytes_a.push_str("{1}{2}")
+bytes_a.push_str("{one}{two}")
 bytes_a.push_str("cd".byte_slice(start: 1, end: 2))
 bytes_a.push_bytes(bytes_a)
 print(bytes_a.utf8(), bytes_b.utf8())
 
 // Strings of parts by themselves.
-print("{text}" == text, "{1}", "{1}{2}", "{1}{'x'}{2.0}", "{""}{""}", "{"a"}{"b{"c"}"}d", "{text}{text}{text}{1}".byte_len())
+print("{text}" == text, "{one}", "{one}{two}", "{one}{'x'}{float(two)}", "{""}{""}", "{"a"}{"b{"c"}"}d", "{text}{text}{text}{one}".byte_len())
 print(Some("a").ok_or("none in {text} or {word}"))
 
 // UTF-8, with what is not ASCII in every place of a step of 16 bytes.

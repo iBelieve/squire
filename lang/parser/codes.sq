@@ -1202,6 +1202,20 @@ const CODES: List<Code> = [
         ],
     },
     Code {
+        name: "number-in-string",
+        title: "a string whose braces hold only a number",
+        patterns: ["the braces only put the number"],
+        explain: [
+            r#"What braces in a string hold is code, so "a{2}" is the text a2. It was likely meant as a"#,
+            "pattern, or as text with braces in it. In a raw string they are only text, and in any",
+            "other, two of them stand for one. A number that is text needs no braces.",
+            "",
+            r#"regex(r"a{2}")   // a pattern"#,
+            r#""a{{2}}"         // the text a{2}"#,
+            r#""a2"             // the text a2"#,
+        ],
+    },
+    Code {
         name: "string-units",
         title: "a string length or index without saying bytes or characters",
         patterns: ["a string counts in bytes or in characters"],

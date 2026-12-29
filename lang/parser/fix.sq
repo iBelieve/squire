@@ -327,6 +327,7 @@ fn Code.fix(self, code: Str, message: Str) -> Option<Changes> {
         }
         "not-exhaustive" => self.missing_arm(message),
         "undefined" => self.case_dot(message),
+        "number-in-string" => self.bare_number(message),
         _ => None,
     }
 }
@@ -395,6 +396,22 @@ fn Code.in_pattern(self, from: Int, name: Str) -> Option<(List<Int>, Int, Int)> 
         end = self.end(end + 1, ends)?
     }
     Some((names, first, end))
+}
+
+/// `"{2} items"` is `"2 items"`. Not where the braces come after something that a pattern could
+/// repeat, as in `"a{2}"`: that may be a mistake.
+fn Code.bare_number(self, message: Str) -> Option<Changes> {
+    let number = between(text: message, before: "put the number ", after: " in this string")?
+    // No other code has a string's braces around it.
+    let is_alone = self.tokens.len() == if self.is_a(self.here, .Minus) { 3 } else { 2 }
+    let open = self.text.byte_slice(start: 0, end: self.start_of(self.here)).rsplit_once("{{")?.0.byte_len()
+    let close = self.text.byte_find_from("}}", self.start_of(self.here))?
+    let before = self.text.byte_slice(start: 0, end: open)
+    let is_apart = before.ends_with(" ") || (before.ends_with("\"") && !before.ends_with("\\\""))
+    if !is_alone || !is_apart {
+        return None
+    }
+    Some(Changes { title: "write {number} without braces", changes: [Change { start: open, end: close + 1, new: number }] })
 }
 
 fn Code.make_var(self, at: Int) -> Option<Changes> { Some(Changes { title: "make it a var", changes: [self.instead(at, "var")] }) }

@@ -3020,9 +3020,25 @@ fn Parser.interpolation(self, pieces: List<Piece>) -> Result<ExprKind, SyntaxErr
     Ok(.Interp(parts))
 }
 
+/// Whether they are what a pattern has in braces to say how often something comes: `2,3`, `2,`
+/// or `,3`.
+fn repeats(tokens: List<Token>) -> Bool {
+    let parts = tokens.iter().map(fn(token) { token.tok }).to_list()
+    match parts.len() {
+        3 => (parts[0] is .Int(_) && parts[1] == .Comma) || (parts[0] == .Comma && parts[1] is .Int(_)),
+        4 => parts[0] is .Int(_) && parts[1] == .Comma && parts[2] is .Int(_),
+        _ => false,
+    }
+}
+
 /// The code in a string from byte `start` to byte `end`, which starts at `at`.
 fn Parser.code(self, start: U32, end: U32, at: Pos) -> Result<Expr, SyntaxError> {
-    let parser = Parser.new(self.source, lex_code(self.source, start, end, at)?, shared: false)
+    var tokens = lex_code(self.source, start, end, at)?
+    if repeats(tokens) {
+        let code = self.source.byte_slice(start: int(start), end: int(end))
+        return Err(wrong_at(at, "{code} is no code. If the string is a pattern, make it a raw string, like r\"a{{{code}}}\", or write {{{{{code}}}}} for text in braces"))
+    }
+    let parser = Parser.new(self.source, tokens, shared: false)
     parser.same = self.same.copy()
     parser.knows(self.interface_names)
     if let Some(block) = self.block {
