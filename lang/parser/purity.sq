@@ -79,6 +79,10 @@ pub class Summary {
     var calls: Map<Seen, Why>,
     /// The Iters it was passed that it asks for items, which runs their code.
     var pulls: Map<Seen, Why>,
+    /// What was there already that it surely can change: arguments, and `Outside` for the
+    /// rest. What it may do that nothing here tells, such as call a function from elsewhere,
+    /// counts in the others only.
+    var alters: Map<Seen, Why>,
     /// Whether it ends something of a type parameter's type, which can have a `drop`.
     /// Not its callers' concern: what made or took that counted its `drop`.
     var ends_any: Bool,
@@ -92,7 +96,7 @@ pub class Summary {
 }
 
 pub fn Summary.new() -> Summary {
-    Summary { does: None, changes: Map(), calls: Map(), pulls: Map(), ends_any: false, result: Set(), new_holds: Set(), new_parts: Set(), puts: Set() }
+    Summary { does: None, changes: Map(), calls: Map(), pulls: Map(), alters: Map(), ends_any: false, result: Set(), new_holds: Set(), new_parts: Set(), puts: Set() }
 }
 
 /// The reasons in `known`, and those in `more` for what it has none for.
@@ -108,7 +112,7 @@ fn with_more(known: Map<Seen, Why>, more: Map<Seen, Why>) -> Map<Seen, Why> {
 
 /// How much it says.
 fn Summary.size(self) -> Int {
-    let reasons = self.changes.len() + self.calls.len() + self.pulls.len()
+    let reasons = self.changes.len() + self.calls.len() + self.pulls.len() + self.alters.len()
     let values = self.result.len() + self.new_holds.len() + self.new_parts.len() + self.puts.len()
     reasons + values + if self.does is Some(_) { 1 } else { 0 } + if self.ends_any { 1 } else { 0 }
 }
@@ -122,6 +126,7 @@ fn Summary.add(self, other: Summary) -> Bool {
     self.changes = with_more(known: self.changes, more: other.changes)
     self.calls = with_more(known: self.calls, more: other.calls)
     self.pulls = with_more(known: self.pulls, more: other.pulls)
+    self.alters = with_more(known: self.alters, more: other.alters)
     self.ends_any = self.ends_any || other.ends_any
     self.result = self.result.union(other.result)
     self.new_holds = self.new_holds.union(other.new_holds)
@@ -245,6 +250,8 @@ fn Known.held_in(self, ty: Ty) -> Holds {
 /// input.
 pub class Purity {
     checker: Checker,
+    /// The functions of fakes.
+    fakes: Set<Str>,
     /// What types can hold, by `Ty.unique`.
     var held: Map<Ty, Holds>,
     /// What is known so far.
@@ -257,7 +264,7 @@ pub class Purity {
     var done: Set<Str>,
 }
 
-pub fn Purity.new(checker: Checker) -> Purity { Purity { checker, held: Map(), summaries: Map(), users: Map(), next: [], done: Set() } }
+pub fn Purity.new(checker: Checker, fakes: List<Str> = []) -> Purity { Purity { checker, fakes: Set.from(fakes.iter()), held: Map(), summaries: Map(), users: Map(), next: [], done: Set() } }
 
 pub fn Purity.holds(self, ty: Ty) -> Holds {
     if let Some(known) = self.held.get(ty) {
@@ -266,6 +273,19 @@ pub fn Purity.holds(self, ty: Ty) -> Holds {
     let holds = self.checker.known.held_in(ty)
     self.held.insert(ty, holds)
     holds
+}
+
+/// Whether what is `wanted` can come from a value of type `ty`: it is one, or is in it, or an
+/// Iter gives it.
+pub fn Purity.can_give(self, ty: Ty, wanted: Ty) -> Bool {
+    match ty {
+        .Iter { item, .. } => self.can_give(ty: item, wanted),
+        .Fn { .. } => false,
+        _ => {
+            let holds = self.holds(ty)
+            holds.has_functions || holds.types.contains(wanted)
+        }
+    }
 }
 
 /// Whether the field `field` of a record, class or resource is part of it: a list,
@@ -321,10 +341,17 @@ pub fn Purity.changes_self(self, name: Str) -> Bool {
 /// of them is refused, as nothing says that one is pure.
 ///
 /// The reason reads after "it": `calls save, which prints`.
-pub fn Purity.why_not(self, names: List<(Str, Ty)>, expr: Expr) -> Option<Why> {
+pub fn Purity.why_not(self, names: List<(Str, Ty)>, expr: Expr) -> Option<Why> { self.why(names, expr, only_changes: false) }
+
+/// How `expr` changes something that was there before it, if it surely can: one of `names`,
+/// a global, or something in one. That a function in one of them, or another component, may
+/// change something does not count.
+pub fn Purity.why_changes(self, names: List<(Str, Ty)>, expr: Expr) -> Option<Why> { self.why(names, expr, only_changes: true) }
+
+fn Purity.why(self, names: List<(Str, Ty)>, expr: Expr, only_changes: Bool) -> Option<Why> {
     // First which functions it needs to know of, then with what they do.
     while true {
-        let found = Walk.new(self, None, names.iter().map(fn(one) { one.1 }).to_list()).of_expr(names, expr)
+        let found = Walk.new(self, None, names.iter().map(fn(one) { one.1 }).to_list()).of_expr(names, expr, only_changes: only_changes)
         if self.next.len() == 0 {
             return found
         }

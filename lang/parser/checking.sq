@@ -181,7 +181,7 @@ fn Session.check(self, program: List<Placed>, sources: Option<Sources>, wants_al
     writer.places(checker.todos)
     // The types in the tree's notes are solved now.
     // Copies in place of the functions with comptime type parameters, whose code is not checked.
-    let purity = Purity.new(checker)
+    let purity = Purity.new(checker, fakes: fakes_of(placed))
     match purity.keepers(placed.iter().map(fn(one) { one.stmt }).to_list()) {
         Ok(keepers) => {
             writer.names(keepers)
@@ -198,6 +198,11 @@ fn Session.check(self, program: List<Placed>, sources: Option<Sources>, wants_al
     self.purity = Some(purity)
     self.own_code = sources.map(fn(files) { OwnCode.new(files, program: placed, originals: originals(program, checker), holding: holding(program, checker), passed_on, types: if files.library { types(program, checker) } else { Map() }) })
     Ok(writer)
+}
+
+/// The functions of the fakes in `program`.
+fn fakes_of(program: List<Placed>) -> List<Str> {
+    program.iter().filter(fn(one) { one.in_fake }).map(fn(one) { match one.stmt.kind { .Fn(def) => Some(def.title()), _ => None } }).flatten().to_list()
 }
 
 /// The program's functions with comptime parameters, as they are written: a copy has not all

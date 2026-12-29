@@ -175,6 +175,15 @@ fn wrong_fake(code: Str, imports: List<Import>) -> Str {
     wrong_with([("", file)], world: Some(World { preamble: "record Clock {{}}", waits: [], optional: [], imports, ..clock() }))
 }
 
+test "an until can call a fake that keeps count of its calls" {
+    let waits = "var n = 0\nfn now() -> Int {{ n += 1; n }}\n}}\nfn g() {{ await until Clock.now() > 3 }}\nvar m = 0\nfn more() -> Int {{ m += Clock.now(); m }}"
+    let file = fn(code: Str) { "use a:b/Clock\nfake Clock {{\n{waits}\n{code}\nfn f() -> Int {{ Clock.now() }}\ntest \"t\" {{ assert(f() == 5, \"5\") }}" }
+    let world = World { preamble: "record Clock {{}}", waits: [], optional: [], imports: [import("Clock.now")], ..clock() }
+    assert_eq(wrong_with([("", file(""))], world: Some(world)), "nothing")
+    // What the program's own code changes is no fake's.
+    assert_eq(wrong_with([("", file("fn h() {{ await until more() > 3 }}"))], world: Some(world)).starts_with("9:22: the condition of an until only looks, but this calls more, which changes m"), true)
+}
+
 test "a fake's functions are as the interface has them" {
     let add = import("Clock.add", takes: "from: Int, to: Int = 2", named: ["from"])
     for (code, imports, why) in [

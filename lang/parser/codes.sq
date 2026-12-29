@@ -494,6 +494,20 @@ const CODES: List<Code> = [
         ],
     },
     Code {
+        name: "until-changes",
+        title: "a condition of await until that changes something",
+        patterns: ["the condition of an until only looks, but"],
+        explain: [
+            "await until looks at its condition again each time another task ran, so how often it runs is",
+            "up to the other tasks, and nothing tells tasks that wait for what it changes that it did. So",
+            "it can read anything, but not change a variable or an object, also not in a function that it",
+            "calls. Make the change after the wait: nothing else runs between the two.",
+            "",
+            "await until jobs.len() > 0",
+            "let job = jobs.pop()",
+        ],
+    },
+    Code {
         name: "time-limit",
         title: "a time limit with no timer",
         patterns: [

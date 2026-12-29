@@ -7,6 +7,7 @@ use @/lending/Held
 use @/loans/{Hold, LentPlace}
 use @/notes/Note
 use @/own/{LoopMoves, collection}
+use @/parser/FIRST_LOOK
 use @/places/{ITEM, Place, last_value}
 use @/scope/{Local, Moves}
 use @/tree/{Arm, CaseName, Expr, ExprKind, Form, Name, Pattern, Stmt}
@@ -399,6 +400,14 @@ fn Checker.count_loop(self, more: Int) {
     }
 }
 
+/// Whether the loop with this body is an `await until`, as the parser makes one.
+fn is_until(body: List<Stmt>) -> Bool {
+    match body.last() {
+        Some(Stmt { kind: .Assign { target: Expr { kind: .Var(name), .. }, .. }, .. }) => name.means == FIRST_LOOK,
+        _ => false,
+    }
+}
+
 /// `while cond { body }`, whose note is `note`.
 pub fn Checker.while_type(self, cond: Expr, body: List<Stmt>, note: Note) -> Result<Ty, Str> {
     // The condition runs again each time round, like the body; but a break or continue in
@@ -406,6 +415,9 @@ pub fn Checker.while_type(self, cond: Expr, body: List<Stmt>, note: Note) -> Res
     let this = self.new_loop()
     self.heads.push(this)
     let known = self.condition(cond)?
+    if is_until(body) {
+        self.note_looks(cond)
+    }
     let _ = self.heads.pop()
     self.loops.push(this)
     if !(cond.kind is .Bool(true)) {

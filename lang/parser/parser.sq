@@ -2699,7 +2699,7 @@ fn Parser.until(self, at: Pos) -> Result<Expr, SyntaxError> {
 }
 
 /// The var that says whether an `until` looks for the first time: a name that no program can write.
-let FIRST_LOOK = "(first)"
+pub let FIRST_LOOK = "(first)"
 
 /// Whether the word `start` here starts a call as a task: one is after it. It is a name
 /// anywhere else.

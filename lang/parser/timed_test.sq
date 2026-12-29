@@ -1,5 +1,6 @@
 // Tests of `within limit { ... } [else { ... }]` (timed.sq), and of `await until condition`.
-use @/checks_test/all_answer
+use @/checking/Session
+use @/checks_test/{MAPS, all_answer, begun, shown_problems}
 
 let TIMER = "fn __wait(ns: Int) {{ print(ns); await yield_now() }}\nresource File {{ n: Int }}\nfn send(own file: File) {{ await yield_now(); print(file.n) }}\nfn get(n: Int) -> Result<Int, Str> {{ await yield_now(); if n > 9 {{ Err(\"no\") }} else {{ Ok(n) }} }}\n"
 let SHOWN = "__wait: fn(Int), suspends; resource File; send: fn(File), suspends; get: fn(Int) -> Result<Int, Str>, suspends"
@@ -77,4 +78,63 @@ test "an until waits for a condition" {
         ("fn f() {{ await until get(1) == Ok(1) }}", "5:22: get can suspend, so its call needs `await` before it: other tasks may run while it waits"),
         ("let until = 1\nprint(until + 1)", "until: Int"),
     ])
+}
+
+/// Jobs, and functions that change something or only look.
+let JOBS = "class Job {{ var n: Int }}\nfn Job.poll(self) -> Bool {{ self.n += 1; self.n > 3 }}\nfn Job.is_done(self) -> Bool {{ self.n > 3 }}\nvar seen = 0\nvar jobs = [Job {{ n: 1 }}]\nfn bump() -> Bool {{ seen = seen + 1; seen > 3 }}\nfn again() -> Bool {{ bump() }}\n"
+
+/// What is wrong with `source`, which comes after `JOBS` (seven lines).
+fn wrong_after_jobs(session: Session, source: Str) -> Str {
+    match session.code(JOBS + source, 1, None) {
+        Ok(_) => {
+            session.undo()
+            "nothing"
+        }
+        Err(refusal) => shown_problems(refusal.problems),
+    }
+}
+
+test "what an until waits for changes nothing" {
+    let session = begun(more: MAPS)
+    for (source, at, does) in [
+        ("await until bump()", "8:13", "calls bump, which changes seen"),
+        ("await until 1 > 2 || again()", "8:22", "calls again, which calls bump, which changes seen"),
+        ("await until {{ seen += 1; false }}", "8:15", "changes seen"),
+        ("fn f(job: Job) {{ await until job.poll() }}", "8:34", "calls Job.poll, which changes self"),
+        ("fn f(job: Job) {{ await until {{ job.n = 2; true }} }}", "8:32", "changes job"),
+        ("fn f() {{ var tries = 0; await until {{ tries += 1; tries > 3 }} }}", "8:39", "changes tries"),
+        ("fn f() {{ var tries = 0; await until {{ let next = fn() {{ tries += 1 }}; next(); tries > 3 }} }}", "8:57", "changes tries"),
+        ("fn f(own xs: List<Int>) {{ await until {{ xs.push(1); xs.len() > 3 }} }}", "8:44", "changes xs"),
+        ("fn f() {{ var due = Some(1); await until take(due) is Some(_) }}", "8:41", "changes due"),
+        ("fn f() {{ let _ = fn() {{ await until bump() }} }}", "8:37", "calls bump, which changes seen"),
+        ("await until jobs.iter().filter(fn(job) {{ job.poll() }}).count() > 0", "8:46", "calls Job.poll, which changes self"),
+        ("await until jobs.iter().filter(Job.poll).count() > 0", "8:25", "calls Job.poll, which changes self"),
+        ("fn done(some: List<Job>) -> Int {{ some.iter().filter(fn(job) {{ job.poll() }}).count() }}\nawait until done(jobs) > 0", "9:13", "calls done, which calls Job.poll, which changes self"),
+    ] {
+        assert_eq((source, wrong_after_jobs(session, source)), (source, "{at}: the condition of an until only looks, but this {does}: it runs at every look, and other tasks that wait do not hear of the change"))
+    }
+}
+
+test "what an until waits for can read anything, and change what it made" {
+    let session = begun(more: MAPS)
+    for source in [
+        "await until seen > 3 && jobs[0].is_done()",
+        "await until jobs.iter().filter(Job.is_done).count() > 0",
+        "fn f(ready: sync fn() -> Bool) {{ await until ready() }}",
+        "await until {{ print(seen); true }}",
+        "await until {{ var n = 0; for i in 0..3 {{ n += i }}; n > 2 }}",
+        "fn fresh() -> Bool {{ let job = Job {{ n: 1 }}; job.poll() }}\nawait until fresh()",
+        "fn fill(put: sync fn(Job) -> Bool) -> Bool {{ put(Job {{ n: 1 }}) }}\nawait until fill(fn(job) {{ job.poll() }})",
+        "fn marks(all: List<Str>) -> Bool {{ var marked: Set<Str> = Set(); for one in all {{ marked.insert(one) }}; marked.contains(\"a\") }}\nawait until marks([\"a\"])",
+        "while bump() {{ }}",
+    ] {
+        assert_eq((source, wrong_after_jobs(session, source)), (source, "nothing"))
+    }
+}
+
+test "a function that an until calls cannot be defined again as one that changes something" {
+    let session = begun()
+    assert_eq(session.code("var n = 0\nfn ready() -> Bool {{ n > 3 }}\nfn f() {{ await until ready() }}", 1, None) is Ok(_), true)
+    let told = match session.code("fn ready() -> Bool {{ n += 1; n > 3 }}", 1, None) { Ok(_) => "", Err(refusal) => shown_problems(refusal.problems) }
+    assert_eq(told, "1:1: the condition of an until only looks, but this calls ready, which changes n: it runs at every look, and other tasks that wait do not hear of the change")
 }
