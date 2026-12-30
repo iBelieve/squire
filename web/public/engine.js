@@ -87,8 +87,4 @@ export class WorkerEngine {
       this.worker.postMessage({ id, ...message });
     });
   }
-
-  get busy() {
-    return this.waiting.size > 0;
-  }
 }
