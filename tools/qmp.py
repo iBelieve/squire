@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Drive QEMU through its QMP socket, for tools/qemu-test.sh's graphics test.
+"""Drive QEMU through its QMP socket, for tools/qemu-test.sh and
+tools/pi-test.sh.
 
     tools/qmp.py SOCKET key QCODE              press and release a key
     tools/qmp.py SOCKET type TEXT              press and release the keys of
@@ -15,6 +16,9 @@
                                                save the screen (of the
                                                display device with the id
                                                DEVICE) as a PPM
+    tools/qmp.py SOCKET powerdown              press the power button
+    tools/qmp.py SOCKET status                 print what state the machine is
+                                               in, such as running or shutdown
     tools/qmp.py pixel FILE X Y                print the colour at (X, Y) of a
                                                PPM, as rrggbb
     tools/qmp.py dark FILE X Y W H             print how many pixels of the
@@ -28,9 +32,8 @@ the size in SQUIRE_SCREEN (WIDTHxHEIGHT). QEMU's tablet has its own range,
 each rounded down.
 """
 
-import os
-
 import json
+import os
 import socket
 import sys
 import time
@@ -39,6 +42,7 @@ import time
 class Qmp:
     def __init__(self, path):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(30)
         self.sock.connect(path)
         self.file = self.sock.makefile("rw")
         self.read()  # the greeting
@@ -175,6 +179,10 @@ def main(args):
     elif command == "screendump" and len(rest) in (1, 2):
         device = {"device": rest[1]} if len(rest) == 2 else {}
         qmp.call("screendump", filename=rest[0], **device)
+    elif command == "powerdown" and not rest:
+        qmp.call("system_powerdown")
+    elif command == "status" and not rest:
+        print(qmp.call("query-status")["status"])
     else:
         raise SystemExit(__doc__)
 

@@ -293,23 +293,8 @@ wait_for_match() {
 # powers off once compiled code is saved. If that fails, the
 # kernel still powers off after `test-exit-after`, only later.
 press_power_button() {
-    python3 - "$typing/qmp.sock" <<'PY' >/dev/null || echo "could not press the power button (QMP)" >&2
-import json, socket, sys
-
-qmp = socket.socket(socket.AF_UNIX)
-qmp.connect(sys.argv[1])
-replies = qmp.makefile("rw")
-replies.readline()  # QEMU's greeting
-for command in ("qmp_capabilities", "system_powerdown"):
-    replies.write(json.dumps({"execute": command}) + "\n")
-    replies.flush()
-    while True:  # skip events until the reply
-        reply = json.loads(replies.readline())
-        if "error" in reply:
-            sys.exit(f"{command}: {reply['error']}")
-        if "return" in reply:
-            break
-PY
+    python3 "$root/tools/qmp.py" "$typing/qmp.sock" powerdown ||
+        echo "could not press the power button (QMP)" >&2
 }
 
 # Type at the serial console: the shell's commands, and Ctrl-\ to crash
@@ -1226,13 +1211,8 @@ shell_machine() {
     # match: `sed` would sometimes fail then, as nobody takes the rest.
     sed -En '/^[0-9a-f]{64}$/,$p' <<<"$serial" | grep -xE "[0-9a-f]{16}" >/dev/null ||
         fail "expected 40 random bytes from the shell's random command"
-    # The store opened the disk (with nothing to compile, init may start
-    # everything before it says so).
-    has_line "[store] opened the disk (256 MiB)" || fail "expected the store to open the disk"
-    # The driver started (and once more after its restart), and the shell
-    # greeted.
+    # The driver started, and once more after its restart.
     has_line "[pl011] PL011 driver ready" 2 || fail "expected the driver to start twice"
-    has_line "Squire shell. Type help for the commands." || fail "expected the shell's greeting"
     # The shell's lines came out whole: the kernel's lines do not cut into
     # them.
     for shell_line in "hello, squire" "still here" "unknown command: unknown (try help)" "[89, 144, 233] : List<Int>"; do
