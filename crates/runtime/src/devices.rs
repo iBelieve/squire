@@ -361,23 +361,9 @@ impl<T> irq::HostLineWithStore<T> for HasSelf<Guest> {
 #[cfg(test)]
 mod tests {
     use super::{Claim, Device, DeviceIo, Interrupt, Kind, Listening, Register};
+    use crate::instances::tests::Nothing;
     use core::sync::atomic::{AtomicU32, Ordering};
     use squire_sched::Signal;
-
-    struct NoPlatform;
-
-    impl crate::Platform for NoPlatform {
-        fn now_ns(&self) -> u64 {
-            0
-        }
-        fn log(&self, _: core::fmt::Arguments<'_>) {}
-        fn guest_line(&self, _: &str, _: &str) {}
-        fn report(&self, _: &str, _: &str) {}
-        fn unix_time(&self) -> u64 {
-            0
-        }
-        fn set_unix_time(&self, _: u64) {}
-    }
 
     struct FakeIo {
         masked: AtomicU32,
@@ -436,9 +422,9 @@ mod tests {
 
     #[test]
     fn a_device_has_one_driver_at_a_time() {
-        let claim = Claim::new(&DEVICE, &NoPlatform).unwrap();
+        let claim = Claim::new(&DEVICE, &Nothing).unwrap();
         assert_eq!(IO.masked.load(Ordering::Relaxed), 1);
-        let Err(e) = Claim::new(&DEVICE, &NoPlatform) else {
+        let Err(e) = Claim::new(&DEVICE, &Nothing) else {
             panic!("claimed twice");
         };
         assert_eq!(e, "the device fake has a driver already");
@@ -448,7 +434,7 @@ mod tests {
         drop(claim);
         assert_eq!(IO.masked.load(Ordering::Relaxed), 1);
         assert!(!IRQ.is_raised());
-        drop(Claim::new(&DEVICE, &NoPlatform).unwrap());
+        drop(Claim::new(&DEVICE, &Nothing).unwrap());
     }
 
     #[test]

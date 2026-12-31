@@ -35,7 +35,6 @@ semver = { workspace = true }
 
 [dev-dependencies]
 wasmtime = { workspace = true, features = ["cranelift", "runtime", "gc", "gc-copying", "std", "component-model", "component-model-async", "async"] }
-wasmparser = { workspace = true }
 
 [features]
 # The REPL component (`services/language/lang.wasm`). Off for the host tools, which

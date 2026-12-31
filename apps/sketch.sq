@@ -1,5 +1,5 @@
-// Sketch, written in Squire: draw with the pointer (the graphics
-// milestone's demo of a canvas).
+// Sketch, written in Squire: draw with the pointer (a demo of a
+// canvas).
 //
 // Its window holds a canvas, which it paints itself, and a row of buttons
 // under it, through `squire:ui/Windows` (system/ui.sq). Dragging over the

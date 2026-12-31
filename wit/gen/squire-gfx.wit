@@ -2,7 +2,7 @@
 // change system/display.sq and run it again.
 package squire:gfx@0.1.0;
 
-/// A screen: pixels in, nothing out (the graphics milestone).
+/// A screen: pixels in, nothing out.
 ///
 /// A GPU's driver serves it. Whatever draws on it sees nothing of the
 /// device: no resources, no queues, only a rectangle of pixels to show.

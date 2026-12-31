@@ -8,42 +8,16 @@ the kernel's font (kernel/font) in it, where the kernel draws them
 (kernel/src/terminal.rs). Fails if there is anything else on the screen.
 """
 
-import json
 import os
 import re
-import socket
 import sys
 import tempfile
+
+from qmp import Qmp, read_ppm
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FONT = os.path.join(ROOT, "kernel/font/spleen-8x16.bdf")
 WIDTH, HEIGHT = 8, 16
-
-
-def screenshot(qmp_socket, path):
-    """Have QEMU write what the screen shows to `path`, as a PPM."""
-    with socket.socket(socket.AF_UNIX) as qmp:
-        qmp.settimeout(30)
-        qmp.connect(qmp_socket)
-        replies = qmp.makefile("rw")
-        json.loads(replies.readline())  # the greeting
-        for command, arguments in (("qmp_capabilities", {}), ("screendump", {"filename": path})):
-            replies.write(json.dumps({"execute": command, "arguments": arguments}) + "\n")
-            replies.flush()
-            # Events can come before the reply.
-            while "return" not in (reply := json.loads(replies.readline())):
-                if "error" in reply:
-                    sys.exit(f"QEMU refused {command}: {reply['error']['desc']}")
-
-
-def read_ppm(path):
-    """The image's width and height, and its pixels as RGB bytes."""
-    with open(path, "rb") as file:
-        data = file.read()
-    header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
-    if not header:
-        sys.exit(f"{path} is not a screenshot")
-    return int(header[1]), int(header[2]), data[header.end() :]
 
 
 def read_font():
@@ -86,7 +60,7 @@ def main():
         sys.exit(__doc__)
     with tempfile.TemporaryDirectory() as directory:
         path = sys.argv[2] if len(sys.argv) == 3 else os.path.join(directory, "screen.ppm")
-        screenshot(sys.argv[1], os.path.abspath(path))
+        Qmp(sys.argv[1]).call("screendump", filename=os.path.abspath(path))
         print("\n".join(read_text(*read_ppm(path))))
 
 

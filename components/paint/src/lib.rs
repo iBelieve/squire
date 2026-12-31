@@ -1,5 +1,4 @@
-//! Paint: shapes and text into pixels, for the compositor (the graphics
-//! milestone).
+//! Paint: shapes and text into pixels, for the compositor.
 //!
 //! It serves `squire:paint/paint` (system/paint.sq): vello_cpu fills
 //! rectangles, rounded or not, and glyphs; parley shapes and lays out text

@@ -1,5 +1,5 @@
 //! A GPU's driver that misbehaves on purpose, for the end-to-end test
-//! (`system/tests/virtio.graph`): a GPU's one request with addresses,
+//! (`system/tests/virtio.sqd`): a GPU's one request with addresses,
 //! attaching memory to a resource, only the kernel makes.
 //!
 //! It is a console app with a GPU linked to it, and its argument says what

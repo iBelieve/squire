@@ -437,7 +437,7 @@ fn protect(
     let mut space = SPACE.lock();
     let space = space.as_mut().expect("mmu::init not called");
     cores::with_others_stopped(|| {
-        let result = space.protect_as_far_as_it_can(range.start, range.len(), perms, &mut CpuTlb { base: 0 });
+        let result = space.protect(range.start, range.len(), perms, &mut CpuTlb { base: 0 });
         then();
         result
     })

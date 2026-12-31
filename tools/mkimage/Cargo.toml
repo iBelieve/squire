@@ -30,4 +30,4 @@ wasm-encoder = { workspace = true, features = ["wasmparser", "component-model"] 
 wasmparser.workspace = true
 wit-parser.workspace = true
 # Hand-written test components, in the WebAssembly text format.
-wat = "1.264.0"
+wat.workspace = true

@@ -82,18 +82,5 @@ echo >>"$work/expected"
 sleep 1
 "$root/tools/read-screen.py" "$work/qmp.sock" >"$work/screen" || fail "could not read the screen"
 diff "$work/expected" "$work/screen" >&2 || fail "the screen (>) does not show the end of the log (<)"
-python3 - "$work/qmp.sock" <<'PY' || fail "the kernel did not power the machine off"
-import json, socket, sys
-
-qmp = socket.socket(socket.AF_UNIX)
-qmp.connect(sys.argv[1])
-replies = qmp.makefile("rw")
-replies.readline()  # QEMU's greeting
-for command in ("qmp_capabilities", "query-status"):
-    replies.write(json.dumps({"execute": command}) + "\n")
-    replies.flush()
-    while "return" not in (reply := json.loads(replies.readline())):
-        pass
-sys.exit(reply["return"]["status"] != "shutdown")
-PY
+[[ "$("$root/tools/qmp.py" "$work/qmp.sock" status)" == shutdown ]] || fail "the kernel did not power the machine off"
 echo "PASS: booted on an emulated Raspberry Pi 4 (serial log: $log)"

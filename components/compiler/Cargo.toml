@@ -26,4 +26,4 @@ winch-codegen = { version = "=52.0.1", default-features = false, features = ["ar
 squire-compose.workspace = true
 
 [dev-dependencies]
-wat = "1"
+wat.workspace = true
